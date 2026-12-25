@@ -75,6 +75,11 @@ final class WebSocketListenerProvider: NetworkProvider {
     }
 
     private func accept(_ socket: NWConnection) {
+        // Bound handshakes separately so established peers keep their connections.
+        guard sockets.count - peers.count < 16 else {
+            socket.cancel()
+            return
+        }
         let id = UUID()
         sockets[id] = socket
         socket.stateUpdateHandler = { [weak self] state in
