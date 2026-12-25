@@ -2,6 +2,7 @@ import Automerge
 import AutomergeRepo
 import Foundation
 import TodoDocument
+import TodoModel
 
 @AutomergeRepo private final class Files: StorageProvider {
     nonisolated let id: String
@@ -43,13 +44,15 @@ import TodoDocument
 
 @AutomergeRepo public final class RepoHost {
     private let repo: Repo
-    private let listener: WebSocketListenerProvider
-    public nonisolated let document: TodoDocument
+    private let listener: WebSocketListenerProvider?
+    private var startupError: Error?
+    private nonisolated let live: TodoDocument
+    public nonisolated var document: TodoDocument.Reader { live.reader }
     public nonisolated let pairing: PairingStore
     private nonisolated let checkpointURL: URL
-    public var peers: Int { listener.peeredConnections.count }
-    public var port: UInt16? { listener.port }
-    public var failure: Error? { listener.failure }
+    public var peers: Int { listener?.peeredConnections.count ?? 0 }
+    public var port: UInt16? { listener?.port }
+    public var failure: Error? { startupError ?? listener?.failure }
 
     public init(directory: URL, ephemeral: Bool = false) async throws {
         try FileManager.default.createDirectory(
@@ -67,29 +70,51 @@ import TodoDocument
             throw LANError.storage
         }
         pairing = try PairingStore(directory: directory)
-        let identity = try TLSIdentityStore(directory: directory, ephemeral: ephemeral)
-        listener = WebSocketListenerProvider(document: id.id, pairing: pairing, identity: identity)
-        repo = Repo(sharePolicy: .agreeable, storage: Files(directory: directory, id: id.id), networks: [listener])
+        do {
+            let identity = try TLSIdentityStore(directory: directory, ephemeral: ephemeral)
+            listener = WebSocketListenerProvider(document: id.id, pairing: pairing, identity: identity)
+        } catch {
+            listener = nil
+            startupError = NSError(
+                domain: "TodosSync.LAN", code: 1,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "LAN unavailable. Check Keychain access and restart Todos Sync.", NSUnderlyingErrorKey: error])
+        }
+        repo = Repo(sharePolicy: .agreeable, storage: Files(directory: directory, id: id.id),
+            networks: listener.map { [$0] } ?? [])
         if exists {
             let saved = try Document(Data(contentsOf: checkpointURL))
             let handle = try await repo.find(id: id)
             try handle.doc.merge(other: saved)
-            document = try TodoDocument(handle.doc)
+            live = try TodoDocument(handle.doc)
         } else {
             let fresh = try TodoDocument()
             let handle = try await repo.import(handle: DocHandle(id: id, doc: fresh.raw))
-            document = try TodoDocument(handle.doc)
+            live = try TodoDocument(handle.doc)
             try checkpoint()
             try id.id.write(to: file, atomically: true, encoding: .utf8)
         }
-        try await listener.connect(to: 0)
+        do { try await listener?.connect(to: 0) }
+        catch { startupError = error }
     }
 
-    public nonisolated func checkpoint() throws {
-        try document.raw.fork().save().write(to: checkpointURL, options: .atomic)
+    public func edit(_ change: @Sendable (inout DocumentSnapshot) throws -> Void) throws {
+        try live.edit(change)
+        try checkpoint()
+    }
+
+    public func publish(_ branch: TodoDocument) throws {
+        try live.merge(branch)
+        try checkpoint()
+    }
+
+    public func checkpoint() throws {
+        try live.raw.fork().save().write(to: checkpointURL, options: .atomic)
     }
 
     public func issue() throws -> String {
+        if let failure { throw failure }
+        guard let listener else { throw LANError.identity }
         let token = try pairing.issue()
         return
             "todos-sync://pair?fingerprint=\(listener.identity.fingerprint)&secret=\(token)&document=automerge:\(listener.document)"
@@ -97,8 +122,8 @@ import TodoDocument
 
     public func revoke(_ id: String) async throws {
         try pairing.update(id, nil)
-        await listener.dropConnections()
+        await listener?.dropConnections()
     }
 
-    public func stop() async { await listener.disconnect() }
+    public func stop() async { await listener?.disconnect() }
 }

@@ -3,12 +3,38 @@ import Foundation
 import Network
 import Security
 
+struct PendingHandshakes {
+    private var entries: [(id: UUID, source: NWEndpoint.Host)] = []
+
+    private func network(_ source: NWEndpoint.Host) -> NWEndpoint.Host {
+        guard case .ipv6(let ip) = source else { return source }
+        if ip.isIPv4Mapped, let v4 = ip.asIPv4 { return .ipv4(v4) }
+        let prefix = ip.rawValue.prefix(8) + Data(repeating: 0, count: 8)
+        return .ipv6(IPv6Address(prefix)!)
+    }
+
+    mutating func admit(_ id: UUID, from host: NWEndpoint.Host) -> UUID? {
+        let source = network(host)
+        let local = entries.filter { $0.source == source }
+        let oldest = local.count >= 4 ? local.first : (entries.count >= 16 ? entries.first : nil)
+        if let oldest { remove(oldest.id) }
+        entries.append((id, source))
+        return oldest?.id
+    }
+
+    mutating func remove(_ id: UUID) {
+        entries.removeAll { $0.id == id }
+    }
+}
+
 @AutomergeRepo
 final class WebSocketListenerProvider: NetworkProvider {
     let name = "Todos Sync"
     private var delegate: (any NetworkEventReceiver)?
     private var local = ""
     private var listener: NWListener?
+    private var pending = PendingHandshakes()
+    private var deadlines: [UUID: Task<Void, Never>] = [:]
     private var sockets: [UUID: NWConnection] = [:]
     private static let maxPeers = 16
     private static let maxPeersPerDevice = 4
@@ -80,7 +106,13 @@ final class WebSocketListenerProvider: NetworkProvider {
         for id in Array(sockets.keys) { await close(id) }
     }
 
+    private func finishHandshake(_ id: UUID) {
+        pending.remove(id)
+        deadlines.removeValue(forKey: id)?.cancel()
+    }
+
     private func close(_ id: UUID) async {
+        finishHandshake(id)
         sockets.removeValue(forKey: id)?.cancel()
         if let peer = peers.removeValue(forKey: id) {
             await delegate?.receiveEvent(event: .peerDisconnect(payload: .init(peerId: peer.info.peerId)))
@@ -88,28 +120,29 @@ final class WebSocketListenerProvider: NetworkProvider {
     }
 
     private func accept(_ socket: NWConnection) {
-        // Leave room for other devices before the WebSocket upgrade authenticates a peer.
-        let pending = sockets.filter { peers[$0.key] == nil }
-        guard peers.count < Self.maxPeers, pending.count < 16, case .hostPort(let source, _) = socket.endpoint else {
-            socket.cancel()
-            return
-        }
-        let fromSource = pending.values.filter { connection in
-            guard case .hostPort(let host, _) = connection.endpoint else { return false }
-            return host == source
-        }
-        guard fromSource.count < 4 else {
+        guard case .hostPort(let source, _) = socket.endpoint else {
             socket.cancel()
             return
         }
         let id = UUID()
+        if let oldest = pending.admit(id, from: source) {
+            deadlines.removeValue(forKey: oldest)?.cancel()
+            sockets.removeValue(forKey: oldest)?.cancel()
+        }
         sockets[id] = socket
         socket.stateUpdateHandler = { [weak self] state in
             if case .failed = state { Task { @AutomergeRepo in await self?.close(id) } }
         }
-        Task { [weak self] in
-            try? await Task.sleep(for: .seconds(15))
-            if self?.peers[id] == nil { await self?.close(id) }
+        deadlines[id] = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(3))
+                // Ready means TLS and the authenticated WebSocket upgrade completed.
+                if case .ready = self?.sockets[id]?.state {
+                    try await Task.sleep(for: .seconds(12))
+                }
+                guard !Task.isCancelled, self?.peers[id] == nil else { return }
+                await self?.close(id)
+            } catch { /* Joined, disconnected or evicted. */ }
         }
         socket.start(queue: .global())
         receive(id)
@@ -135,21 +168,27 @@ final class WebSocketListenerProvider: NetworkProvider {
 
     private func handle(_ message: SyncV1Msg, id: UUID) async throws {
         guard let connection = sockets[id] else { return }
-        if case .join(let join) = message, peers[id] == nil, join.senderId != local,
-            !peers.values.contains(where: { $0.info.peerId == join.senderId })
-        {
+        if case .join(let join) = message, peers[id] == nil, join.senderId != local {
             // Recheck at join because several sockets can upgrade concurrently.
             let metadata = connection.metadata(definition: NWProtocolWebSocket.definition)
                 as? NWProtocolWebSocket.Metadata
+            guard let deviceID = metadata?.additionalServerHeaders?.first(where: {
+                $0.0.caseInsensitiveCompare(Self.deviceHeader) == .orderedSame
+            })?.1 else { throw LANError.protocolViolation }
+            if let previous = peers.first(where: { $0.value.info.peerId == join.senderId }) {
+                guard previous.value.deviceID == deviceID else { throw LANError.protocolViolation }
+                await close(previous.key)
+                // Disconnect notification can yield to another join or a revocation.
+                guard sockets[id] != nil, !peers.values.contains(where: { $0.info.peerId == join.senderId })
+                else { throw LANError.disconnected }
+            }
             guard peers.count < Self.maxPeers,
-                let deviceID = metadata?.additionalServerHeaders?.first(where: {
-                    $0.0.caseInsensitiveCompare(Self.deviceHeader) == .orderedSame
-                })?.1,
                 peers.values.filter({ $0.deviceID == deviceID }).count < Self.maxPeersPerDevice
             else { throw LANError.protocolViolation }
             let peer = PeerConnectionInfo(
                 peerId: join.senderId, peerMetadata: join.peerMetadata,
                 endpoint: String(describing: connection.endpoint), initiated: false, peered: true)
+            finishHandshake(id)
             peers[id] = (peer, deviceID)
             await send(
                 message: .peer(

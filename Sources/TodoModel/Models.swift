@@ -15,7 +15,13 @@ public struct DueDate: RawRepresentable, Codable, Equatable, Sendable {
             ) != nil
         else { return nil }
         self.rawValue = rawValue
-        guard components.isValidDate, !rawValue.contains("[") || components.timeZone != nil else { return nil }
+        // Validate wall-clock fields independently of gaps in the local DST calendar.
+        var fields = components
+        guard !rawValue.contains("[") || fields.timeZone != nil,
+            (0...23).contains(fields.hour ?? 0), (0...59).contains(fields.minute ?? 0)
+        else { return nil }
+        fields.timeZone = TimeZone(secondsFromGMT: 0)
+        guard fields.isValidDate else { return nil }
     }
 
     public var components: DateComponents {

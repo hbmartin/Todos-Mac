@@ -17,7 +17,7 @@ enum Filter: String, CaseIterable, Hashable {
     }
 }
 
-public typealias TodoStoreClient = @MainActor @Sendable (Mutation) throws -> Void
+public typealias TodoStoreClient = @MainActor @Sendable (Mutation) async throws -> Void
 public enum BridgeCommand: Sendable {
     case access, disk, refresh
     case toggle(String, Bool)

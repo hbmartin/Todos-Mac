@@ -41,10 +41,10 @@ public struct BridgeStatus: Equatable, Sendable {
 
 @MainActor public final class BridgeCoordinator {
     let gateway: RemindersGateway
-    let document: TodoDocument
+    let document: TodoDocument.Reader
     let store: ShadowStore
     let watcher = ReminderStoreWatcher()
-    let checkpoint: () throws -> Void
+    let publish: (TodoDocument) async throws -> Void
     var shadow: Shadow
     var running = false
     var scheduled = false
@@ -58,22 +58,32 @@ public struct BridgeStatus: Equatable, Sendable {
     public var changed: (BridgeStatus) -> Void = { _ in }
 
     public convenience init(
-        gateway: EventKitGateway, document: TodoDocument, directory: URL,
-        checkpoint: @escaping () throws -> Void
+        gateway: EventKitGateway, document: TodoDocument.Reader, directory: URL,
+        publish: @escaping (TodoDocument) async throws -> Void
     ) throws {
         try self.init(
             gateway: gateway, document: document,
-            store: ShadowStore(url: directory.appendingPathComponent("shadow.json")), checkpoint: checkpoint)
+            store: ShadowStore(url: directory.appendingPathComponent("shadow.json")), publish: publish)
     }
 
-    init(
+    convenience init(
         gateway: RemindersGateway, document: TodoDocument, store: ShadowStore,
         checkpoint: @escaping () throws -> Void = {}
+    ) throws {
+        try self.init(gateway: gateway, document: document.reader, store: store) { branch in
+            try document.merge(branch)
+            try checkpoint()
+        }
+    }
+
+    private init(
+        gateway: RemindersGateway, document: TodoDocument.Reader, store: ShadowStore,
+        publish: @escaping (TodoDocument) async throws -> Void
     ) throws {
         self.gateway = gateway
         self.document = document
         self.store = store
-        self.checkpoint = checkpoint
+        self.publish = publish
         shadow = try store.load()
     }
 
@@ -114,7 +124,11 @@ public struct BridgeStatus: Equatable, Sendable {
     }
 
     private func failure(_ error: Error) {
-        status.error = String(describing: error)
+        if case BridgeError.incompleteSnapshot = error {
+            status.error = "Reminders unavailable. Restore access or disable unavailable lists to resume sync."
+        } else {
+            status.error = String(describing: error)
+        }
         changed(status)
     }
 
@@ -135,10 +149,11 @@ public struct BridgeStatus: Equatable, Sendable {
         }
     }
 
-    private func finishUnlinks() throws {
+    private func finishUnlinks() async throws {
         for id in shadow.unlinking {
-            try document.edit { $0.unlink(id) }
-            try checkpoint()
+            let branch = try document.fork()
+            try branch.edit { $0.unlink(id) }
+            try await publish(branch)
             for item in shadow.snapshot.todos.values where item.listId == id {
                 shadow.identifiers[item.id] = nil
             }
@@ -152,15 +167,18 @@ public struct BridgeStatus: Equatable, Sendable {
 
     private func history() -> Bool {
         var changed = false
-        do {
-            for probe in watcher.probes {
+        for probe in watcher.probes {
+            do {
                 let file = probe.url.lastPathComponent
                 let batch = try probe.read(after: shadow.marks[file] ?? 0)
                 if !batch.changed.isEmpty || batch.mark != shadow.marks[file] { changed = true }
                 shadow.marks[file] = batch.mark
                 shadow.rows.merge(batch.rowKeys) { _, new in new }
+            } catch {
+                watcher.disable(probe, error: error)
+                changed = true
             }
-        } catch { watcher.fallback(error) }
+        }
         status.mode = watcher.mode
         status.diagnostics = watcher.diagnostics
         return changed || watcher.probes.isEmpty
@@ -171,14 +189,15 @@ public struct BridgeStatus: Equatable, Sendable {
         if historyOnly && !hasHistory { return }
         let calendars = try gateway.calendars()
         status.lists = calendars
-        try finishUnlinks()
-        for (identifier, enabled) in toggles {
+        try await finishUnlinks()
+        let requests = toggles
+        for (identifier, enabled) in requests {
             if let id = shadow.calendars.first(where: { $0.value == identifier })?.key {
                 if !enabled {
                     // Persist intent before the document deletion can reach another replica.
                     shadow.unlinking.insert(id)
                     try store.save(shadow)
-                    try finishUnlinks()
+                    try await finishUnlinks()
                 }
             } else if enabled, calendars.contains(where: { $0.id == identifier }) {
                 let id = newID()
@@ -186,8 +205,8 @@ public struct BridgeStatus: Equatable, Sendable {
                 shadow.linked[id] = Date()
             }
             try store.save(shadow)
+            if toggles[identifier] == enabled { toggles[identifier] = nil }
         }
-        toggles.removeAll()
         var apple = DocumentSnapshot()
         for (id, name) in shadow.pendingLists {
             let matches = calendars.filter { $0.name == name && shadow.existingLists[id]?.contains($0.id) != true }
@@ -195,13 +214,20 @@ public struct BridgeStatus: Equatable, Sendable {
             if let match = matches.first { shadow.calendars[id] = match.id }
         }
         for (id, identifier) in shadow.calendars {
-            if let calendar = calendars.first(where: { $0.id == identifier }) {
-                apple.lists[id] = TodoList(
-                    id: id, name: calendar.name,
-                    createdAt: shadow.snapshot.lists[id]?.createdAt ?? shadow.linked[id] ?? Date())
+            guard let calendar = calendars.first(where: { $0.id == identifier }) else {
+                // EventKit cannot distinguish a deleted calendar from a disabled account.
+                let name = shadow.snapshot.lists[id]?.name ?? "Linked list"
+                status.lists.append(AppleList(id: identifier, name: name + " (unavailable)"))
+                continue
             }
+            apple.lists[id] = TodoList(
+                id: id, name: calendar.name,
+                createdAt: shadow.snapshot.lists[id]?.createdAt ?? shadow.linked[id] ?? Date())
         }
         status.enabled = Set(shadow.calendars.values)
+        guard apple.lists.count == shadow.calendars.count else {
+            throw BridgeError.incompleteSnapshot
+        }
         let selected = apple.lists.keys.compactMap { shadow.calendars[$0] }
         let reminders = try await gateway.fetch(selected)
         guard toggles.isEmpty, calendars == (try gateway.calendars()) else {
@@ -209,7 +235,7 @@ public struct BridgeStatus: Equatable, Sendable {
             return
         }
         let branch = try document.fork()
-        var remote = try branch.snapshot()
+        var remote = try branch.snapshot(dueFallback: shadow.snapshot.todos)
         // A late add loses to an unlink. For a move to an unknown list, retain
         // the last synced membership so a bad reference cannot delete a reminder.
         for item in remote.todos.values
@@ -309,7 +335,7 @@ public struct BridgeStatus: Equatable, Sendable {
                 plan.target.todos[id]?.notes = merged.todos[id]!.notes
             }
         }
-        try apply(&plan, apple: apple, identifiers: &ids)
+        let failures = try apply(&plan, apple: apple, identifiers: &ids)
         try branch.write(plan.target)
         // Keep newly assigned UUIDs stable if the Mac stops after publishing the
         // import but before the final snapshot and heads reach disk.
@@ -318,26 +344,38 @@ public struct BridgeStatus: Equatable, Sendable {
             shadow.identifiers.merge(imported) { _, identifier in identifier }
             try store.save(shadow)
         }
-        try document.merge(branch)
-        try checkpoint()
+        try await publish(branch)
         shadow.snapshot = try branch.snapshot()
         shadow.heads = branch.heads
         shadow.identifiers = imported
         shadow.calendars = shadow.calendars.filter { plan.target.lists[$0.key] != nil }
         shadow.linked = shadow.linked.filter { plan.target.lists[$0.key] != nil }
-        shadow.existingItems.removeAll()
-        shadow.existingLists.removeAll()
-        shadow.pending.removeAll()
-        shadow.pendingLists.removeAll()
+        // Unconfirmed creates remain document-only. Treating them as synced
+        // would turn their absence in EventKit into a deletion on the next pass.
+        shadow.snapshot.todos = shadow.snapshot.todos.filter { imported[$0.key] != nil }
+        shadow.snapshot.lists = shadow.snapshot.lists.filter { shadow.calendars[$0.key] != nil }
+        shadow.pending = shadow.pending.filter { plan.target.todos[$0.key] != nil && imported[$0.key] == nil }
+        shadow.pendingLists = shadow.pendingLists.filter {
+            plan.target.lists[$0.key] != nil && shadow.calendars[$0.key] == nil
+        }
+        shadow.existingItems = shadow.existingItems.filter { shadow.pending[$0.key] != nil }
+        shadow.existingLists = shadow.existingLists.filter { shadow.pendingLists[$0.key] != nil }
         try store.save(shadow)
         status.enabled = Set(shadow.calendars.values)
         status.lists = try gateway.calendars()
         status.lastSync = Date()
-        status.error = nil
+        status.error = failures.first.map { "Reminders rejected \(failures.count) change(s): " + $0 }
         changed(status)
     }
 
-    private func apply(_ plan: inout Plan, apple: DocumentSnapshot, identifiers: inout [String: String]) throws {
+    private func apply(_ plan: inout Plan, apple: DocumentSnapshot, identifiers: inout [String: String]) throws -> [String] {
+        var failures = [String]()
+        var protectedLists = Set<String>()
+        func restore(_ id: String) {
+            guard let local = apple.todos[id] else { return }
+            plan.target.todos[id] = local
+            protectedLists.insert(local.listId)
+        }
         for list in plan.target.lists.values where apple.lists[list.id]?.name != list.name {
             if shadow.calendars[list.id] == nil {
                 shadow.existingLists[list.id] = Set(try gateway.calendars().map(\.id))
@@ -345,18 +383,36 @@ public struct BridgeStatus: Equatable, Sendable {
                 shadow.linked[list.id] = Date()
                 try store.save(shadow)
             }
-            shadow.calendars[list.id] = try gateway.saveList(list.name, identifier: shadow.calendars[list.id])
+            do {
+                shadow.calendars[list.id] = try gateway.saveList(list.name, identifier: shadow.calendars[list.id])
+            } catch {
+                failures.append(error.localizedDescription)
+                if let local = apple.lists[list.id] { plan.target.lists[list.id] = local }
+                continue
+            }
             shadow.pendingLists[list.id] = nil
             try store.save(shadow)
         }
         for item in plan.target.todos.values where apple.todos[item.id]?.sameFields(as: item) != true {
-            guard let calendar = shadow.calendars[item.listId] else { throw BridgeError.missingObject }
+            guard let calendar = shadow.calendars[item.listId] else {
+                restore(item.id)
+                continue
+            }
             if identifiers[item.id] == nil {
                 shadow.existingItems[item.id] = Set(identifiers.values)
                 shadow.pending[item.id] = item
                 try store.save(shadow)
             }
-            let saved = try gateway.save(item, calendar: calendar, identifier: identifiers[item.id])
+            let saved: AppleItem
+            do {
+                saved = try gateway.save(item, calendar: calendar, identifier: identifiers[item.id])
+            } catch BridgeError.access {
+                throw BridgeError.access
+            } catch {
+                failures.append(error.localizedDescription)
+                restore(item.id)
+                continue
+            }
             identifiers[item.id] = saved.identifier
             shadow.identifiers[item.id] = saved.identifier
             shadow.pending[item.id] = nil
@@ -369,10 +425,26 @@ public struct BridgeStatus: Equatable, Sendable {
             plan.target.todos[item.id] = actual
         }
         for id in plan.deleteTodos {
-            if let key = identifiers[id] { try gateway.delete(key, list: false) }
+            guard let key = identifiers[id] else { continue }
+            do { try gateway.delete(key, list: false) }
+            catch {
+                failures.append(error.localizedDescription)
+                restore(id)
+            }
         }
         for id in plan.deleteLists {
-            if let key = shadow.calendars[id] { try gateway.delete(key, list: true) }
+            guard let key = shadow.calendars[id] else { continue }
+            if !protectedLists.contains(id) {
+                do {
+                    try gateway.delete(key, list: true)
+                    continue
+                } catch { failures.append(error.localizedDescription) }
+            }
+            plan.target.lists[id] = apple.lists[id]
+            for item in apple.todos.values where item.listId == id && plan.target.todos[item.id] == nil {
+                if shadow.snapshot.todos[item.id] != nil { restore(item.id) }
+            }
         }
+        return failures
     }
 }

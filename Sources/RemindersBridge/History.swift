@@ -28,7 +28,13 @@ private final class Database {
             case SQLITE_ROW:
                 rows.append(
                     (0..<sqlite3_column_count(statement)).map {
-                        sqlite3_column_text(statement, $0).map { String(cString: $0) } ?? ""
+                        if sqlite3_column_type(statement, $0) == SQLITE_BLOB {
+                            guard sqlite3_column_bytes(statement, $0) == 16,
+                                let bytes = sqlite3_column_blob(statement, $0)
+                            else { return "" }
+                            return UUID(uuid: bytes.loadUnaligned(as: uuid_t.self)).uuidString
+                        }
+                        return sqlite3_column_text(statement, $0).map { String(cString: $0) } ?? ""
                     })
             case SQLITE_DONE: return rows
             default: throw ProbeFailure(String(cString: sqlite3_errmsg(db)))
@@ -67,15 +73,25 @@ struct SchemaProbe {
         transaction = try table(["ATRANSACTION", "ZATRANSACTION"], ["Z_PK"])
         change = try table(["ACHANGE", "ZACHANGE"], ["ZTRANSACTIONID", "ZENTITYPK"])
         reminder = try table(["ZREMCDREMINDER", "ZREMINDER", "ZREMCDOBJECT"], ["Z_PK"])
-        list = try table(["ZREMCDLIST", "ZLIST"], ["Z_PK"])
+        list = try table(["ZREMCDLIST", "ZREMCDBASELIST", "ZLIST"], ["Z_PK"])
         for column in ["ZCKIDENTIFIER", "ZIDENTIFIER", "ZEXTERNALIDENTIFIER"]
         where tables[reminder]?.contains(column) == true && tables[list]?.contains(column) == true {
-            var valid = true
+            var hasRows = false
+            var verified = false
             for (name, isList) in [(reminder, false), (list, true)] {
-                let samples = try db.query("SELECT \(column) FROM \(name) WHERE \(column) IS NOT NULL LIMIT 3")
-                if samples.isEmpty || !samples.allSatisfy({ resolves($0[0], isList) }) { valid = false }
+                let active = tables[name]?.contains("ZMARKEDFORDELETION") == true
+                    ? "coalesce(ZMARKEDFORDELETION, 0) = 0" : "1"
+                let samples = try db.query(
+                    "SELECT \(column) FROM \(name) WHERE \(active) AND \(column) IS NOT NULL LIMIT 32")
+                if !hasRows {
+                    hasRows = try !db.query("SELECT 1 FROM \(name) WHERE \(active) LIMIT 1").isEmpty
+                }
+                if samples.contains(where: { !$0[0].isEmpty && resolves($0[0], isList) }) {
+                    verified = true
+                    break
+                }
             }
-            if valid {
+            if verified || !hasRows {
                 identifier = column
                 return
             }
@@ -114,7 +130,7 @@ struct SchemaProbe {
 }
 
 @MainActor final class ReminderStoreWatcher {
-    var sources: [DispatchSourceFileSystemObject] = []
+    private var sources: [URL: DispatchSourceFileSystemObject] = [:]
     var probes: [SchemaProbe] = []
     var diagnostics = ""
     var mode = "EventKit-only — waiting for access"
@@ -122,38 +138,56 @@ struct SchemaProbe {
         .appendingPathComponent("Library/Group Containers/group.com.apple.reminders/Container_v1/Stores")
 
     func start(gateway: RemindersGateway, wake: @escaping () -> Void) {
-        sources.forEach { $0.cancel() }
+        sources.values.forEach { $0.cancel() }
         sources.removeAll()
         probes.removeAll()
         do {
             let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
                 .filter { $0.lastPathComponent.hasPrefix("Data-") && $0.pathExtension == "sqlite" }
             guard !files.isEmpty else { throw ProbeFailure("No Reminders stores found") }
+            var failures = [String]()
             for file in files {
-                let probe = try SchemaProbe(url: file, resolves: gateway.resolves)
-                let fd = open(file.path + "-wal", O_EVTONLY)
-                guard fd >= 0 else { throw ProbeFailure("Cannot watch WAL\n" + probe.diagnostics) }
-                let source = DispatchSource.makeFileSystemObjectSource(
-                    fileDescriptor: fd,
-                    eventMask: [.write, .extend, .delete, .rename, .revoke], queue: .main)
-                source.setCancelHandler { close(fd) }
-                source.setEventHandler { [weak self, weak gateway] in
-                    if let gateway, !source.data.intersection([.delete, .rename, .revoke]).isEmpty {
-                        self?.start(gateway: gateway, wake: wake)
+                do {
+                    let probe = try SchemaProbe(url: file, resolves: gateway.resolves)
+                    let fd = open(file.path + "-wal", O_EVTONLY)
+                    guard fd >= 0 else { throw ProbeFailure("Cannot watch WAL\n" + probe.diagnostics) }
+                    let source = DispatchSource.makeFileSystemObjectSource(
+                        fileDescriptor: fd,
+                        eventMask: [.write, .extend, .delete, .rename, .revoke], queue: .main)
+                    source.setCancelHandler { close(fd) }
+                    source.setEventHandler { [weak self, weak gateway] in
+                        if let gateway, !source.data.intersection([.delete, .rename, .revoke]).isEmpty {
+                            self?.start(gateway: gateway, wake: wake)
+                        }
+                        wake()
                     }
-                    wake()
+                    sources[file] = source
+                    probes.append(probe)
+                    source.resume()
+                } catch {
+                    failures.append(file.lastPathComponent + ": " + error.localizedDescription)
                 }
-                sources.append(source)
-                probes.append(probe)
-                source.resume()
             }
-            mode = "Transaction watching"
-            diagnostics = probes.map(\.diagnostics).joined(separator: "\n")
+            diagnostics = (failures + probes.map(\.diagnostics)).joined(separator: "\n")
+            updateMode()
         } catch { fallback(error) }
     }
 
+    func disable(_ probe: SchemaProbe, error: Error) {
+        sources.removeValue(forKey: probe.url)?.cancel()
+        probes.removeAll { $0.url == probe.url }
+        diagnostics = probe.url.lastPathComponent + ": " + error.localizedDescription + "\n" + diagnostics
+        updateMode()
+    }
+
+    private func updateMode() {
+        mode = probes.isEmpty
+            ? "EventKit-only — " + String(diagnostics.prefix { !$0.isNewline })
+            : "Transaction watching"
+    }
+
     func fallback(_ error: Error) {
-        sources.forEach { $0.cancel() }
+        sources.values.forEach { $0.cancel() }
         sources.removeAll()
         probes.removeAll()
         diagnostics = error.localizedDescription

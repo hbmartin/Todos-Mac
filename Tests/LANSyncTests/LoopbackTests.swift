@@ -45,7 +45,7 @@ struct LoopbackTests {
         var sessions: [URLSession] = []
         defer { sessions.forEach { $0.invalidateAndCancel() } }
 
-        func join(_ credential: String) async throws -> URLSessionWebSocketTask {
+        func join(_ credential: String, sender: String = newID()) async throws -> URLSessionWebSocketTask {
             let fields = URLComponents(string: credential)!.queryItems!
             let pin = fields.first { $0.name == "fingerprint" }!.value!
             let secret = fields.first { $0.name == "secret" }!.value!
@@ -58,7 +58,7 @@ struct LoopbackTests {
             request.setValue(newID(), forHTTPHeaderField: "X-Todos-Sync-Device")
             let socket = session.webSocketTask(with: request)
             socket.resume()
-            let frame = SyncV1Msg.JoinMsg(senderId: newID())
+            let frame = SyncV1Msg.JoinMsg(senderId: sender)
             try await socket.send(.data(RepoWireCodec.encode(.join(frame))))
             guard case .data(let data) = try await socket.receive(),
                 case .peer = try RepoWireCodec.decode(data)
@@ -66,7 +66,8 @@ struct LoopbackTests {
             return socket
         }
 
-        let first = try await join(credentials[0])
+        let sender = newID()
+        _ = try await join(credentials[0], sender: sender)
         for _ in 1..<4 { _ = try await join(credentials[0]) }
         await #expect(throws: (any Error).self) { try await join(credentials[0]) }
         #expect(await host.peers == 4)
@@ -75,7 +76,10 @@ struct LoopbackTests {
         }
         await #expect(throws: (any Error).self) { try await join(credentials[4]) }
         #expect(await host.peers == 16)
-        first.cancel(with: .normalClosure, reason: nil)
+        await #expect(throws: (any Error).self) { try await join(credentials[4], sender: sender) }
+        let replacement = try await join(credentials[0], sender: sender)
+        #expect(await host.peers == 16)
+        replacement.cancel(with: .normalClosure, reason: nil)
         for _ in 0..<100 {
             if await host.peers == 15 { break }
             try await Task.sleep(for: .milliseconds(50))
@@ -92,7 +96,7 @@ struct LoopbackTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let host = try await RepoHost(directory: directory, ephemeral: true)
         let list = TodoList(name: "Shared")
-        try host.document.edit { $0.lists[list.id] = list }
+        try await host.edit { $0.lists[list.id] = list }
         let pairing = try await host.issue()
         let fields = Dictionary(
             uniqueKeysWithValues: URLComponents(string: pairing)!.queryItems!.map { ($0.name, $0.value!) })

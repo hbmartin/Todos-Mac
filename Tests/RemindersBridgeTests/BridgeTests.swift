@@ -9,6 +9,7 @@ import TodoModel
 @MainActor private final class Fake: RemindersGateway {
     var lists = [AppleList(id: "inbox", name: "Inbox")]
     var rows: [AppleItem] = []
+    var rejected = Set<String>()
     var crash = false
     var writes = 0
     func calendars() -> [AppleList] { lists }
@@ -22,6 +23,7 @@ import TodoModel
         return id
     }
     func save(_ item: TodoItem, calendar: String, identifier: String?) throws -> AppleItem {
+        if rejected.contains(item.id) { throw BridgeError.missingObject }
         writes += 1
         let key = identifier ?? newID()
         rows.removeAll { $0.identifier == key }
@@ -33,7 +35,8 @@ import TodoModel
         if crash { throw BridgeError.access }
         return row
     }
-    func delete(_ identifier: String, list: Bool) {
+    func delete(_ identifier: String, list: Bool) throws {
+        if rejected.contains(identifier) { throw BridgeError.missingObject }
         if list { lists.removeAll { $0.id == identifier } }
         rows.removeAll { list ? $0.item.listId == identifier : $0.identifier == identifier }
     }
@@ -42,6 +45,61 @@ import TodoModel
 
 @MainActor struct BridgeTests {
     let file = FileManager.default.temporaryDirectory.appendingPathComponent(newID())
+
+    @Test func unavailableCalendarPreservesLinkAndPeerEdits() async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        let document = try TodoDocument()
+        let store = ShadowStore(url: file)
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        let item = TodoItem(title: "Original", listId: "inbox")
+        fake.rows = [AppleItem(identifier: "apple", item: item)]
+        bridge.toggles["inbox"] = true
+        try await bridge.pass()
+        let lists = fake.lists
+        fake.lists = []
+        try document.edit { $0.todos[item.id]?.title = "Peer edit" }
+        let before = document.heads
+        await #expect(throws: BridgeError.self) { try await bridge.pass() }
+        #expect(document.heads == before)
+        #expect(try store.load().calendars.count == 1)
+        fake.lists = lists
+        try await bridge.pass()
+        #expect(fake.rows.first?.item.title == "Peer edit")
+    }
+
+    @Test func rejectedChangesDoNotBlockOtherItems() async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        let document = try TodoDocument()
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: .init(url: file))
+        let items = (0..<4).map { TodoItem(title: String($0), listId: "inbox") }
+        fake.rows = items.map { AppleItem(identifier: $0.id, item: $0) }
+        bridge.toggles["inbox"] = true
+        try await bridge.pass()
+        let list = try #require(bridge.shadow.calendars.keys.first)
+        let new = TodoItem(title: "Retry", listId: list)
+        fake.rejected = [items[0].id, items[1].id, new.id]
+        fake.rows[2].item.title = "Apple"
+        try document.edit {
+            $0.todos[items[0].id]?.title = "Rejected"
+            $0.todos[items[1].id] = nil
+            $0.todos[items[3].id]?.title = "Peer"
+            $0.todos[new.id] = new
+        }
+        try await bridge.pass()
+        let result = try document.snapshot()
+        #expect(bridge.status.error != nil)
+        #expect(result.todos[items[0].id]?.title == "0")
+        #expect(result.todos[items[1].id]?.title == "1")
+        #expect(result.todos[items[2].id]?.title == "Apple")
+        #expect(fake.rows.contains { $0.item.title == "Peer" })
+        #expect(result.todos[new.id] != nil)
+        fake.rejected = []
+        try await bridge.pass()
+        try await bridge.pass()
+        #expect(fake.rows.filter { $0.item.title == "Retry" }.count == 1)
+    }
 
     @Test func crashRecovery() async throws {
         defer { try? FileManager.default.removeItem(at: file) }
@@ -151,6 +209,43 @@ import TodoModel
         #expect(throws: ProbeFailure.self) { try SchemaProbe(url: file) { _, _ in false } }
         sqlite3_exec(db, "DROP TABLE ACHANGE", nil, nil, nil)
         #expect(throws: ProbeFailure.self) { try SchemaProbe(url: file) { _, _ in true } }
+    }
+
+    @Test func independentStores() throws {
+        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let watcher = ReminderStoreWatcher()
+        watcher.directory = file
+        try Data().write(to: file.appendingPathComponent("Data-broken.sqlite"))
+        let url = file.appendingPathComponent("Data-good.sqlite")
+        var db: OpaquePointer?
+        try #require(sqlite3_open(url.path, &db) == SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let sql = """
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE ATRANSACTION(Z_PK INTEGER PRIMARY KEY);
+            CREATE TABLE ACHANGE(ZTRANSACTIONID INTEGER, ZENTITYPK INTEGER);
+            CREATE TABLE ZREMCDREMINDER(Z_PK INTEGER, ZIDENTIFIER TEXT);
+            CREATE TABLE ZREMCDBASELIST(Z_PK INTEGER, ZIDENTIFIER TEXT, ZMARKEDFORDELETION INTEGER);
+            """
+        try #require(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
+        watcher.start(gateway: Fake()) {}
+        #expect(watcher.probes.count == 1)
+        #expect(watcher.diagnostics.contains("Data-broken"))
+        #expect(watcher.mode == "Transaction watching")
+        let insert = """
+            INSERT INTO ZREMCDBASELIST VALUES(1,'gone',1),(2,'group',0),(3,X'00112233445566778899AABBCCDDEEFF',0);
+            INSERT INTO ATRANSACTION VALUES(1);
+            INSERT INTO ACHANGE VALUES(1,3);
+            """
+        try #require(sqlite3_exec(db, insert, nil, nil, nil) == SQLITE_OK)
+        let expected = "00112233-4455-6677-8899-AABBCCDDEEFF"
+        let probe = try SchemaProbe(url: url) { identifier, _ in
+            #expect(identifier != "gone")
+            return identifier == expected
+        }
+        #expect(try probe.read(after: 0).rowKeys[expected] != nil)
+        watcher.fallback(BridgeError.access)
     }
 
     @Test func fallback() throws {
