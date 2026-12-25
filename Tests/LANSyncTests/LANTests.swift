@@ -25,11 +25,11 @@ struct LANTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = try PairingStore(directory: directory)
         let token = try store.issue()
-        #expect(!store.accepts(nil))
-        #expect(!store.accepts("Bearer garbage"))
-        #expect(store.accepts("Bearer " + token))
+        #expect(store.deviceID(for: nil) == nil)
+        #expect(store.deviceID(for: "Bearer garbage") == nil)
+        #expect(store.deviceID(for: "Bearer " + token) == store.devices.first)
         try store.update(store.devices[0], nil)
-        #expect(!store.accepts("Bearer " + token))
+        #expect(store.deviceID(for: "Bearer " + token) == nil)
     }
 
     @Test func reloadHost() async throws {

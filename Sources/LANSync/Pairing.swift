@@ -84,9 +84,9 @@ public final class PairingStore: @unchecked Sendable {
         }
     }
 
-    func accepts(_ header: String?) -> Bool {
-        guard let header, header.hasPrefix("Bearer ") else { return false }
+    func deviceID(for header: String?) -> String? {
+        guard let header, header.hasPrefix("Bearer ") else { return nil }
         let hash = hex(SHA256.hash(data: Data(header.dropFirst(7).utf8)))
-        return lock.withLock { hashes.values.contains(hash) }
+        return lock.withLock { hashes.first { $0.value == hash }?.key }
     }
 }

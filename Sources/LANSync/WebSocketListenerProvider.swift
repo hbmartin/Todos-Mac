@@ -10,8 +10,11 @@ final class WebSocketListenerProvider: NetworkProvider {
     private var local = ""
     private var listener: NWListener?
     private var sockets: [UUID: NWConnection] = [:]
-    private var peers: [UUID: PeerConnectionInfo] = [:]
-    var peeredConnections: [PeerConnectionInfo] { Array(peers.values) }
+    private static let maxPeers = 16
+    private static let maxPeersPerDevice = 4
+    private nonisolated static let deviceHeader = "X-Todos-Sync-Device"
+    private var peers: [UUID: (info: PeerConnectionInfo, deviceID: String)] = [:]
+    var peeredConnections: [PeerConnectionInfo] { peers.values.map(\.info) }
     let document: String
     let pairing: PairingStore
     let identity: TLSIdentityStore
@@ -38,9 +41,19 @@ final class WebSocketListenerProvider: NetworkProvider {
         ws.maximumMessageSize = 16 * 1024 * 1024
         ws.setClientRequestHandler(.global()) { [pairing] _, headers in
             let auth = headers.first { $0.name.lowercased() == "authorization" }?.value
-            return .init(status: pairing.accepts(auth) ? .accept : .reject, subprotocol: nil)
+            guard let deviceID = pairing.deviceID(for: auth) else {
+                return .init(status: .reject, subprotocol: nil)
+            }
+            // Network exposes our own response on the connection after upgrade.
+            return .init(status: .accept, subprotocol: nil, additionalHeaders: [(Self.deviceHeader, deviceID)])
         }
-        let parameters = NWParameters(tls: tls)
+        // Detect silently lost Wi-Fi connections even while the document is idle.
+        let tcp = NWProtocolTCP.Options()
+        tcp.enableKeepalive = true
+        tcp.keepaliveIdle = 60
+        tcp.keepaliveInterval = 10
+        tcp.keepaliveCount = 3
+        let parameters = NWParameters(tls: tls, tcp: tcp)
         parameters.defaultProtocolStack.applicationProtocols.insert(ws, at: 0)
         let listener = try NWListener(using: parameters, on: NWEndpoint.Port(rawValue: port) ?? .any)
         self.listener = listener
@@ -70,14 +83,14 @@ final class WebSocketListenerProvider: NetworkProvider {
     private func close(_ id: UUID) async {
         sockets.removeValue(forKey: id)?.cancel()
         if let peer = peers.removeValue(forKey: id) {
-            await delegate?.receiveEvent(event: .peerDisconnect(payload: .init(peerId: peer.peerId)))
+            await delegate?.receiveEvent(event: .peerDisconnect(payload: .init(peerId: peer.info.peerId)))
         }
     }
 
     private func accept(_ socket: NWConnection) {
         // Leave room for other devices before the WebSocket upgrade authenticates a peer.
         let pending = sockets.filter { peers[$0.key] == nil }
-        guard pending.count < 16, case .hostPort(let source, _) = socket.endpoint else {
+        guard peers.count < Self.maxPeers, pending.count < 16, case .hostPort(let source, _) = socket.endpoint else {
             socket.cancel()
             return
         }
@@ -123,12 +136,21 @@ final class WebSocketListenerProvider: NetworkProvider {
     private func handle(_ message: SyncV1Msg, id: UUID) async throws {
         guard let connection = sockets[id] else { return }
         if case .join(let join) = message, peers[id] == nil, join.senderId != local,
-            !peers.values.contains(where: { $0.peerId == join.senderId })
+            !peers.values.contains(where: { $0.info.peerId == join.senderId })
         {
+            // Recheck at join because several sockets can upgrade concurrently.
+            let metadata = connection.metadata(definition: NWProtocolWebSocket.definition)
+                as? NWProtocolWebSocket.Metadata
+            guard peers.count < Self.maxPeers,
+                let deviceID = metadata?.additionalServerHeaders?.first(where: {
+                    $0.0.caseInsensitiveCompare(Self.deviceHeader) == .orderedSame
+                })?.1,
+                peers.values.filter({ $0.deviceID == deviceID }).count < Self.maxPeersPerDevice
+            else { throw LANError.protocolViolation }
             let peer = PeerConnectionInfo(
                 peerId: join.senderId, peerMetadata: join.peerMetadata,
                 endpoint: String(describing: connection.endpoint), initiated: false, peered: true)
-            peers[id] = peer
+            peers[id] = (peer, deviceID)
             await send(
                 message: .peer(
                     .init(
@@ -140,10 +162,10 @@ final class WebSocketListenerProvider: NetworkProvider {
         guard let peer = peers[id] else { throw LANError.protocolViolation }
         switch message {
         case .request(let msg)
-        where msg.senderId == peer.peerId && msg.targetId == local && msg.documentId == document:
+        where msg.senderId == peer.info.peerId && msg.targetId == local && msg.documentId == document:
             break
         case .sync(let msg)
-        where msg.senderId == peer.peerId && msg.targetId == local && msg.documentId == document:
+        where msg.senderId == peer.info.peerId && msg.targetId == local && msg.documentId == document:
             break
         case .unknown, .unavailable: return
         default: throw LANError.protocolViolation
@@ -153,7 +175,7 @@ final class WebSocketListenerProvider: NetworkProvider {
 
     func send(message: SyncV1Msg, to target: PEER_ID?) async {
         guard let data = try? RepoWireCodec.encode(message) else { return }
-        for (id, peer) in peers where target == nil || target == peer.peerId {
+        for (id, peer) in peers where target == nil || target == peer.info.peerId {
             let meta = NWProtocolWebSocket.Metadata(opcode: .binary)
             let context = NWConnection.ContentContext(identifier: "repo", metadata: [meta])
             sockets[id]?.send(

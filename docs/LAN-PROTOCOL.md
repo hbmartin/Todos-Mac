@@ -14,4 +14,6 @@ todos-sync://pair?fingerprint=<64-hex>&secret=<64-hex>&document=automerge:<base5
 4. Send `join` with senderId and supportedProtocolVersions (array containing string 1 or the scalar string 1). The host responds with `peer`, senderId, targetId, selectedProtocolVersion (string 1) and peerMetadata. Metadata includes storageId and isEphemeral.
 5. Exchange automerge-repo v1 `request` and `sync` messages with senderId, targetId, documentId and data (Automerge binary sync message as CBOR bytes). The host can initiate sync immediately after peering. Use a separate sync state per connection and document. Only the paired document is served. Reconnect with a fresh join after disconnect.
 
+The host accepts up to 16 established peers, with at most four per pairing credential across all sender IDs. The upgrade response includes the non-secret device ID in `X-Todos-Sync-Device`. Excess connections close before peering. Disconnecting releases capacity. Pending handshakes have separate limits of 16 overall and four per source address, with a 15-second timeout.
+
 The Kotlin peer uses automerge-java 0.0.9 Repo and WebSocketDialer. Its in-memory two-repo test records actual frames in `Tests/LANSyncTests/Fixtures`. See [schema](SCHEMA.md) for operations.

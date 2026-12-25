@@ -65,28 +65,24 @@ class Pairing(value: String) {
 
 // A second, empty replica can only learn the edit through the host. Merging the
 // local snapshot into a fork must leave the verifier's heads unchanged.
-private fun confirm(dialer: Dialer, pairing: Pairing, edited: ByteArray) {
+private fun confirm(copy: DocHandle, edited: ByteArray) {
     val expected = Document.load(edited)
     try {
-        Repo.load().use { verifier ->
-            verifier.dial(dialer).onEstablished().get(15, SECONDS)
-            val copy = verifier.find(pairing.document).get(20, SECONDS).orElseThrow()
-            val deadline = System.nanoTime() + SECONDS.toNanos(10)
-            while (System.nanoTime() < deadline) {
-                val synced = copy.withDocument { doc ->
-                    val fork = doc.fork()
-                    try {
-                        fork.merge(expected)
-                        fork.heads.toSet() == doc.heads.toSet()
-                    } finally {
-                        fork.free()
-                    }
-                }.get(5, SECONDS)
-                if (synced) return
-                Thread.sleep(100)
-            }
-            error("Host did not confirm the edit")
+        val deadline = System.nanoTime() + SECONDS.toNanos(10)
+        while (System.nanoTime() < deadline) {
+            val synced = copy.withDocument { doc ->
+                val fork = doc.fork()
+                try {
+                    fork.merge(expected)
+                    fork.heads.toSet() == doc.heads.toSet()
+                } finally {
+                    fork.free()
+                }
+            }.get(5, SECONDS)
+            if (synced) return
+            Thread.sleep(100)
         }
+        error("Host did not confirm the edit")
     } finally {
         expected.free()
     }
@@ -132,11 +128,14 @@ private fun runCommand(pairing: Pairing, args: Array<String>) {
                     if (events.poll(1, SECONDS) == true) show()
                 }
             }
-            else -> {
+            else -> Repo.load().use { verifier ->
+                // Obtain both peer slots before publishing a non-idempotent edit.
+                verifier.dial(dialer).onEstablished().get(15, SECONDS)
+                val copy = verifier.find(pairing.document).get(20, SECONDS).orElseThrow()
                 val (id, edited) = handle.withDocument {
                     it.applyCommand(args.toList()) to it.save()
                 }.get(5, SECONDS)
-                confirm(dialer, pairing, edited)
+                confirm(copy, edited)
                 println(id)
             }
         }
