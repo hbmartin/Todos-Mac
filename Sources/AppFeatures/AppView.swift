@@ -17,8 +17,8 @@ import TodoModel
 
     public func update(_ snapshot: DocumentSnapshot) { store.send(.snapshot(snapshot)) }
     public func update(_ status: BridgeStatus) { store.send(.status(status)) }
-    public func update(peers: Int, devices: [String], pairing: String?, message: String?) {
-        store.send(.network(peers, devices, pairing, message))
+    public func update(peers: Int, devices: [String], pairing: String?, message: String?, storageFailure: String?) {
+        store.send(.network(peers, devices, pairing, message, storageFailure))
     }
     public func report(_ error: Error) { store.send(.failure(error.localizedDescription)) }
 }
@@ -26,6 +26,8 @@ import TodoModel
 public struct AppView: View {
     @Bindable private var store: StoreOf<Todos>
     @State private var settings = false
+    @State private var issuingLink = false
+    @State private var revoking: String?
 
     public init(_ controller: MenuController) { store = controller.store }
 
@@ -46,12 +48,16 @@ public struct AppView: View {
                     Image(systemName: "gearshape")
                 }
             }
+            Text(store.bridge.healthy ? "Reminders healthy" : "Reminders needs attention").font(.caption)
             Text(store.bridge.mode).font(.caption).fixedSize(horizontal: false, vertical: true)
             if let date = store.bridge.lastSync {
                 Text("Last sync \(date.formatted())").font(.caption).foregroundStyle(.secondary)
             }
             if let message = store.networkMessage {
                 Text(message).foregroundStyle(.orange).textSelection(.enabled)
+            }
+            if let error = store.storageFailure {
+                Text(error).foregroundStyle(.red).textSelection(.enabled)
             }
             if let error = store.bridge.error {
                 Text(error).foregroundStyle(.red).textSelection(.enabled)
@@ -80,7 +86,7 @@ public struct AppView: View {
                     TextField("Add a reminder", text: $store.quickAdd).onSubmit {
                         store.send(.addTodoButtonTapped)
                     }
-                    Button("Add") { store.send(.addTodoButtonTapped) }.disabled(store.quickAdd.isEmpty)
+                    Button("Add") { store.send(.addTodoButtonTapped) }.disabled(store.quickAdd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
                 List {
                     let visible = store.filteredTodos
@@ -91,9 +97,18 @@ public struct AppView: View {
             }
             HStack {
                 Button("Copy diagnostics") {
-                    copy(
-                        [store.bridge.mode, store.bridge.diagnostics, store.bridge.error, store.error, store.networkMessage]
-                            .compactMap { $0 }.joined(separator: "\n"))
+                    // Error descriptions may include user data and filesystem paths.
+                    let mode = store.bridge.mode.hasPrefix("EventKit-only") ? "EventKit-only" :
+                        (store.bridge.mode == "Waiting for access" ? "Waiting for access" : "Transaction watching")
+                    copy([
+                        mode, store.bridge.healthy ? "Bridge healthy" : "Bridge needs attention",
+                        store.bridge.held > 0 ? "Deletion review pending" : nil,
+                        store.bridge.error == nil ? nil : "Reminders error",
+                        store.error == nil ? nil : "Action failed",
+                        store.storageFailure == nil ? nil : "Checkpoint failed",
+                        store.networkMessage == nil ? "LAN ready" : "LAN warning",
+                        store.bridge.fallbackReason,
+                    ].compactMap { $0 }.joined(separator: "\n"))
                 }
                 Spacer()
                 Button("Quit") { NSApp.terminate(nil) }.keyboardShortcut("q")
@@ -107,7 +122,11 @@ public struct AppView: View {
                 Button("Allow Reminders") { store.send(.bridge(.access)) }
                 Button("Full Disk Access") { store.send(.bridge(.disk)) }
             }
+            Text("Optional disk access enables transaction watching. Relaunch after granting it. EventKit works without it.")
+                .font(.caption)
             Text("Sync lists").font(.headline)
+            Text("Turning off sharing leaves Apple reminders intact. Paired devices may keep shared history.")
+                .font(.caption)
             ForEach(store.bridge.lists, id: \.id) { list in
                 Toggle(
                     list.name,
@@ -117,12 +136,21 @@ public struct AppView: View {
             }
             Divider()
             Toggle("Launch at login", isOn: Binding(get: { store.login }, set: { store.send(.login($0)) }))
+            Text("Local Network lets paired devices find this Mac and sync shared lists.")
+                .font(.caption)
             ForEach(store.devices, id: \.self) { device in
                 HStack {
                     Text("Device \(device)")
                     Spacer()
-                    Button("Revoke") { store.send(.lan(.revoke(device))) }
+                    Button("Revoke") { revoking = device }
                 }
+            }
+            .confirmationDialog("Revoke access for \(revoking ?? "")?", isPresented: Binding(
+                get: { revoking != nil }, set: { if !$0 { revoking = nil } }
+            ), presenting: revoking) { device in
+                Button("Revoke", role: .destructive) { store.send(.lan(.revoke(device))) }
+            } message: { _ in
+                Text("This stops future access. Copies already on the device cannot be erased.")
             }
             if let pairing = store.pairing {
                 HStack {
@@ -132,8 +160,12 @@ public struct AppView: View {
             } else {
                 Button("Pair device") { store.send(.lan(.pair)) }
             }
-            Button("Copy pairing link") { store.send(.lan(.copyLink)) }
-                .help("Copy a bearer credential for the command-line peer")
+            Button("Create and copy CLI pairing link…") { issuingLink = true }
+                .confirmationDialog("Create a new full-access credential?", isPresented: $issuingLink) {
+                    Button("Create and copy link") { store.send(.lan(.copyLink)) }
+                } message: {
+                    Text("Anyone with this link can read and edit all shared lists. Earlier links stay valid until revoked.")
+                }
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
 

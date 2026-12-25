@@ -30,3 +30,34 @@ The host accepts up to 16 established peers, with at most four per pairing crede
 The Kotlin peer uses automerge-java 0.0.9 Repo and WebSocketDialer. Its in-memory two-repo test records actual frames in `Tests/LANSyncTests/Fixtures`. See [schema](SCHEMA.md) for operations.
 
 The Kotlin sync-core module tracks heads in each incoming request or sync for the paired document. The first byte is 0x42 or 0x43, followed by an unsigned LEB128 count and that many 32-byte hashes. Report synced only on exact set equality with local heads. Forget remote heads on disconnect.
+
+## Android v1 capabilities
+
+On the authenticated upgrade send `X-Todos-Features: reminders-v1,revocation-v1`. Header names are case insensitive. The Mac trims comma-separated values and returns one header containing the intersection of exact lowercase tokens. It omits the header for legacy clients and empty intersections. The flags apply only to this socket. Android requires both, while older CLI peers can still sync.
+
+Each connection stages incoming changes across messages, including changes waiting for dependencies. The Mac validates and atomically checkpoints the resulting document before publishing its heads. If that write fails the socket closes. Reconnect with fresh sync state and retain pending local edits.
+
+### Reminders health
+
+With `reminders-v1`, the next binary CBOR map after `peer` has this shape, shown in JSON.
+
+```json
+{"type":"todos-bridge-v1","documentId":"<bare-id>","state":"attention"}
+```
+
+The Mac sends subsequent transitions between `attention` and `healthy`. Start with attention until reconciliation succeeds. Pending writes, missing calendars, lost access and held deletes require attention. EventKit-only mode can be healthy. Forget the current report on disconnect. Handle these maps separately from Automerge messages. Matching heads confirm durable delivery to the Mac even while Reminders needs attention.
+
+### Revocation
+
+Revoking a pairing persists its digest before disconnecting all sockets for that credential. With `revocation-v1`, the Mac sends WebSocket close code 4003 and UTF-8 reason `revoked`. A reconnect with a known revoked secret and that feature gets the following response over pinned TLS, with CRLF line endings and a final blank line.
+
+```http
+HTTP/1.1 403 Forbidden
+X-Todos-Revoked: 1
+Content-Length: 0
+
+```
+
+Unknown secrets and legacy requests receive an unmarked rejection. Only the exact close or marked response signals revocation. Retain local edits for re-pairing. The Mac reads legacy device maps and atomically writes version 2 active and revoked records on the next change.
+
+The listener handles HTTP and binary framing over Network.framework TLS. Upgraded PIN sockets have until the pairing window closes to finish the exchange. Sync join deadlines do not apply to PIN entry.

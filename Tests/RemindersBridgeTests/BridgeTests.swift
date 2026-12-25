@@ -9,11 +9,15 @@ import TodoModel
 @MainActor private final class Fake: RemindersGateway {
     var lists = [AppleList(id: "inbox", name: "Inbox")]
     var rows: [AppleItem] = []
+    var access = true
     var rejected = Set<String>()
     var missingOnDelete = false
     var crash = false
     var writes = 0
-    func calendars() -> [AppleList] { lists }
+    func calendars() throws -> [AppleList] {
+        guard access else { throw BridgeError.access }
+        return lists
+    }
     func fetch(_ calendars: [String]) async -> [AppleItem] {
         rows.filter { calendars.contains($0.item.listId) }
     }
@@ -69,6 +73,22 @@ import TodoModel
         #expect(restarted.shadow.snapshot.lists.isEmpty)
     }
 
+    @Test func healthTracksAccessAndEmptySelection() async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        let bridge = try BridgeCoordinator(gateway: fake, document: TodoDocument(), store: .init(url: file))
+        #expect(!bridge.status.healthy)
+        try await bridge.pass()
+        #expect(bridge.status.healthy)
+        fake.access = false
+        await #expect(throws: BridgeError.self) { try await bridge.pass() }
+        #expect(!bridge.status.healthy)
+        fake.access = true
+        bridge.watcher.fallback(BridgeError.access)
+        try await bridge.pass()
+        #expect(bridge.status.healthy)
+    }
+
     @Test func unavailableCalendarPreservesLinkAndPeerEdits() async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
@@ -84,6 +104,7 @@ import TodoModel
         try document.edit { $0.todos[item.id]?.title = "Peer edit" }
         let before = document.heads
         await #expect(throws: BridgeError.self) { try await bridge.pass() }
+        #expect(!bridge.status.healthy)
         #expect(document.heads == before)
         #expect(try store.load().calendars.count == 1)
         fake.lists = lists
@@ -113,6 +134,7 @@ import TodoModel
         try await bridge.pass()
         let result = try document.snapshot()
         #expect(bridge.status.error != nil)
+        #expect(!bridge.status.healthy)
         #expect(result.todos[items[0].id]?.title == "Rejected")
         #expect(result.todos[items[1].id] == nil)
         #expect(result.todos[items[2].id]?.title == "Apple")
@@ -122,6 +144,7 @@ import TodoModel
         try await bridge.pass()
         try await bridge.pass()
         #expect(bridge.status.error != nil)
+        #expect(bridge.status.healthy)
         #expect(fake.rows.contains { $0.item.title == "Rejected" })
         #expect(!fake.rows.contains { $0.identifier == items[1].id })
         #expect(fake.rows.filter { $0.item.title == "Retry" }.count == 1)
@@ -214,6 +237,7 @@ import TodoModel
         try document.edit { $0.todos.removeAll() }
         try await coordinator.pass()
         #expect(coordinator.status.held == 6)
+        #expect(!coordinator.status.healthy)
         #expect(fake.rows.count == 6)
         coordinator.decision = apply
         try await coordinator.pass()

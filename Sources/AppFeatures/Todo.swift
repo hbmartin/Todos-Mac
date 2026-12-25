@@ -22,6 +22,7 @@ public enum Mutation: Equatable, Sendable {
             snapshot.todos[id]?.title = title
         case .complete(let key, let value):
             id = key
+            guard snapshot.todos[id]?.completed != value else { return }
             snapshot.todos[id]?.completed = value
             snapshot.todos[id]?.completedAt = value ? Date() : nil
         case .priority(let key, let priority):
