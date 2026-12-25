@@ -109,10 +109,22 @@ import TodoModel
         try await coordinator.pass()
         #expect(document.heads == heads)
         #expect(fake.writes == 1)
+        let oldList = try #require(document.snapshot().todos[item.id]?.listId)
         coordinator.toggles["inbox"] = false
         try await coordinator.pass()
         #expect(fake.rows.count == 1)
         #expect(try document.snapshot() == DocumentSnapshot())
+
+        let late = TodoItem(title: "Offline add", listId: oldList)
+        let other = TodoList(name: "Other")
+        try document.edit {
+            $0.todos[late.id] = late
+            $0.lists[other.id] = other
+        }
+        try await coordinator.pass()
+        #expect(try document.snapshot().todos.isEmpty)
+        #expect(fake.rows.count == 1)
+        #expect(fake.lists.contains { $0.name == other.name })
     }
 
     @Test func history() throws {

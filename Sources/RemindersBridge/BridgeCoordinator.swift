@@ -209,12 +209,16 @@ public struct BridgeStatus: Equatable, Sendable {
             return
         }
         let branch = try document.fork()
-        let remote = try branch.snapshot()
-        // A dangling foreign key must never be interpreted as an instruction
-        // to delete an Apple reminder. A removed list can still have old members.
+        var remote = try branch.snapshot()
+        // A late add loses to an unlink. For a move to an unknown list, retain
+        // the last synced membership so a bad reference cannot delete a reminder.
         for item in remote.todos.values
         where remote.lists[item.listId] == nil && shadow.snapshot.lists[item.listId] == nil {
-            throw SchemaError.invalid("listId")
+            if let previous = shadow.snapshot.todos[item.id] {
+                remote.todos[item.id]?.listId = previous.listId
+            } else {
+                remote.todos[item.id] = nil
+            }
         }
         var sizes = [String: Int]()
         var ids = shadow.identifiers
