@@ -75,8 +75,17 @@ final class WebSocketListenerProvider: NetworkProvider {
     }
 
     private func accept(_ socket: NWConnection) {
-        // Bound handshakes separately so established peers keep their connections.
-        guard sockets.count - peers.count < 16 else {
+        // Leave room for other devices before the WebSocket upgrade authenticates a peer.
+        let pending = sockets.filter { peers[$0.key] == nil }
+        guard pending.count < 16, case .hostPort(let source, _) = socket.endpoint else {
+            socket.cancel()
+            return
+        }
+        let fromSource = pending.values.filter { connection in
+            guard case .hostPort(let host, _) = connection.endpoint else { return false }
+            return host == source
+        }
+        guard fromSource.count < 4 else {
             socket.cancel()
             return
         }
