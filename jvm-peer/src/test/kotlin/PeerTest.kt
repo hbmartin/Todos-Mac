@@ -1,0 +1,81 @@
+import com.fasterxml.jackson.databind.ObjectMapper
+import com.fasterxml.jackson.dataformat.cbor.CBORFactory
+import org.automerge.*
+import org.automerge.repo.*
+import java.io.File
+import java.security.MessageDigest
+import java.security.cert.CertificateException
+import java.util.*
+import java.util.concurrent.*
+import kotlin.test.*
+
+class PeerTest {
+    @Test fun pin() {
+        val bytes = "certificate".toByteArray()
+        val trust = PinnedTrust(HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes)))
+        trust.verify(bytes)
+        assertFailsWith<CertificateException> { trust.verify(byteArrayOf(0)) }
+    }
+
+    @Test fun twoRepos() {
+        val list = UUID.randomUUID().toString()
+        val doc = Document()
+        doc.startTransaction().use {
+            it.set(ObjectId.ROOT, "schemaVersion", 1)
+            val lists = it.set(ObjectId.ROOT, "lists", ObjectType.MAP)
+            val row = it.set(lists, list, ObjectType.MAP)
+            it.set(row, "name", "Inbox")
+            it.set(row, "createdAt", Date())
+            it.set(row, "ext", ObjectType.MAP)
+            it.set(ObjectId.ROOT, "todos", ObjectType.MAP)
+            it.commit()
+        }
+        val id = doc.applyCommand(listOf("add", list, "example"))
+        doc.applyCommand(listOf("edit", id, "𝄞 example"))
+        doc.applyCommand(listOf("edit", id, "𝄞 update"))
+        assertTrue(doc.items().single().endsWith("𝄞 update"))
+        doc.applyCommand(listOf("edit", id, "example"))
+        val frames = ConcurrentHashMap<String, ByteArray>()
+        val mapper = ObjectMapper(CBORFactory())
+        fun record(bytes: ByteArray) {
+            val type = mapper.readTree(bytes)["type"].asText()
+            frames.putIfAbsent(type, bytes)
+        }
+        Repo.load().use { host ->
+            val original = host.create(doc.save()).get()
+            val acceptor = host.makeAcceptor("memory://test")
+            Repo.load().use { client ->
+                client.dial(object : Dialer {
+                    override fun getUrl() = "memory://test"
+                    override fun connect(): CompletableFuture<Transport> {
+                        lateinit var left: Transport
+                        val right = Transport({ record(it); left.onMessage(it) }, {})
+                        left = Transport({ record(it); right.onMessage(it) }, {})
+                        acceptor.accept(right)
+                        return CompletableFuture.completedFuture(left)
+                    }
+                }).onEstablished().get(10, TimeUnit.SECONDS)
+                val copy = client.find(original.url).get(10, TimeUnit.SECONDS).get()
+                copy.withDocument {
+                    assertTrue(it.items().single().endsWith("example"))
+                    it.applyCommand(listOf("edit", id, "updated"))
+                    it.applyCommand(listOf("complete", id))
+                }.get()
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+                while (!original.withDocument { it.items().single().endsWith("true\tupdated") }.get()) {
+                    check(System.nanoTime() < deadline)
+                    Thread.sleep(20)
+                }
+                copy.withDocument {
+                    it.applyCommand(listOf("delete", id))
+                    assertTrue(it.items().isEmpty())
+                }.get()
+            }
+        }
+        for (name in listOf("join", "peer", "request", "sync")) {
+            val data = frames.getValue(name)
+            val file = File("../Tests/LANSyncTests/Fixtures/$name.cbor")
+            if (!file.exists() || System.getenv("CAPTURE") == "1") file.writeBytes(data)
+        }
+    }
+}

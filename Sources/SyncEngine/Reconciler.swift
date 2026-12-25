@@ -1,0 +1,85 @@
+import Foundation
+import TodoModel
+
+public struct Plan {
+    public var target = DocumentSnapshot()
+    public var mergeTitles: Set<String> = []
+    public var mergeNotes: Set<String> = []
+    public var deleteLists: Set<String> = []
+    public var deleteTodos: Set<String> = []
+    public var deletionCount = 0
+    public var needsApproval: Bool { deletionCount > 5 }
+}
+
+public enum Reconciler {
+    public static func plan(
+        shadow: DocumentSnapshot, apple: DocumentSnapshot,
+        document: DocumentSnapshot, linked: [String: Date],
+        listSizes: [String: Int] = [:]
+    ) -> Plan {
+        var plan = Plan()
+        for id in Set(apple.lists.keys).union(document.lists.keys) {
+            let base = shadow.lists[id]
+            let local = apple.lists[id]
+            let remote = document.lists[id]
+            if base != nil && (local == nil || remote == nil) {
+                if local != nil {
+                    plan.deleteLists.insert(id)
+                    plan.deletionCount += listSizes[id] ?? apple.todos.values.filter { $0.listId == id }.count
+                }
+                continue
+            }
+            // EventKit exposes no calendar modification date. Prefer a concurrent document rename.
+            plan.target.lists[id] = remote?.name == base?.name ? local : remote ?? local
+        }
+        for id in Set(apple.todos.keys).union(document.todos.keys) {
+            let base = shadow.todos[id]
+            let local = apple.todos[id]
+            let remote = document.todos[id]
+            var result: TodoItem?
+            switch (base, local, remote) {
+            case (_, let a?, let d?):
+                var merged = d
+                func choose<Value: Equatable>(_ field: KeyPath<TodoItem, Value>) -> Value {
+                    let left = a[keyPath: field]
+                    let right = d[keyPath: field]
+                    let old = base?[keyPath: field]
+                    return left != old && (right == old || a.updatedAt > d.updatedAt) ? left : right
+                }
+                merged.priority = choose(\.priority)
+                merged.listId = choose(\.listId)
+                merged.due = choose(\.due)
+                merged.completed = choose(\.completed)
+                merged.completedAt = merged.completed ? (d.completed ? d.completedAt : a.completedAt) : nil
+                if let base {
+                    if d.title == base.title {
+                        merged.title = a.title
+                    } else if a.title != base.title && a.title != d.title {
+                        plan.mergeTitles.insert(id)
+                    }
+                    if d.notes == base.notes {
+                        merged.notes = a.notes
+                    } else if a.notes != base.notes && a.notes != d.notes {
+                        plan.mergeNotes.insert(id)
+                    }
+                }
+                if !merged.sameFields(as: d) || plan.mergeTitles.contains(id) || plan.mergeNotes.contains(id) {
+                    merged.updatedAt = max(a.updatedAt, d.updatedAt)
+                }
+                merged.externalID = a.externalID
+                result = merged
+            case (nil, let a?, nil):
+                if !a.completed || a.updatedAt > (linked[a.listId] ?? .distantFuture) { result = a }
+            case (nil, nil, let d?): result = d
+            default: break  // A missing previously synced object wins over edits.
+            }
+            if let result, plan.target.lists[result.listId] != nil {
+                plan.target.todos[id] = result
+            } else if let local, base != nil, !plan.deleteLists.contains(local.listId) {
+                plan.deleteTodos.insert(id)
+                plan.deletionCount += 1
+            }
+        }
+        return plan
+    }
+}
