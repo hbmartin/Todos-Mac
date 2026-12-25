@@ -75,10 +75,20 @@ public struct TodoItem: Codable, Equatable, Identifiable, Sendable {
         updatedAt = now
     }
 
+    public func sameCompletion(as other: Self) -> Bool {
+        completed == other.completed
+            && completedAt?.timeIntervalSince1970.milliseconds == other.completedAt?.timeIntervalSince1970.milliseconds
+    }
+
     public func sameFields(as other: Self) -> Bool {
-        title == other.title && notes == other.notes && completed == other.completed && due == other.due
+        title == other.title && notes == other.notes && sameCompletion(as: other) && due == other.due
             && priority == other.priority && listId == other.listId
     }
+}
+
+private extension TimeInterval {
+    // Automerge timestamps have millisecond precision.
+    var milliseconds: Double { (self * 1000).rounded(.towardZero) }
 }
 
 public struct DocumentSnapshot: Equatable, Codable, Sendable {

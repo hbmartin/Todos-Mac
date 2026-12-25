@@ -49,8 +49,14 @@ public enum Reconciler {
                 merged.priority = choose(\.priority)
                 merged.listId = choose(\.listId)
                 merged.due = choose(\.due)
-                merged.completed = choose(\.completed)
-                merged.completedAt = merged.completed ? (d.completed ? d.completedAt : a.completedAt) : nil
+                // Completion and its timestamp describe one action.
+                let appleChanged = base?.sameCompletion(as: a) != true
+                let peerChanged = base?.sameCompletion(as: d) != true
+                if appleChanged && (!peerChanged || a.updatedAt > d.updatedAt) {
+                    merged.completed = a.completed
+                    merged.completedAt = a.completedAt
+                }
+                if !merged.completed { merged.completedAt = nil }
                 if let base {
                     if d.title == base.title {
                         merged.title = a.title

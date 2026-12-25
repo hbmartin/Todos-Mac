@@ -127,7 +127,9 @@ enum BridgeError: Error {
         }
         if previous.completed != item.completed {
             reminder.isCompleted = item.completed
-            if let completed = item.completedAt, item.completed { reminder.completionDate = completed }
+        }
+        if item.completed, let completed = item.completedAt, previous.completedAt != completed {
+            reminder.completionDate = completed
         }
         try store.save(reminder, commit: true)
         return read(store.calendarItem(withIdentifier: reminder.calendarItemIdentifier) as? EKReminder ?? reminder)

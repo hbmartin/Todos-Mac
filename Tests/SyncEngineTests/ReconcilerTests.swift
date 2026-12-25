@@ -32,6 +32,19 @@ struct ReconcilerTests {
         #expect(target(original, edited) == edited)
     }
 
+    @Test(arguments: [true, false]) func recompletion(_ appleChanged: Bool) {
+        var original = base
+        original.todos["a"]?.completed = true
+        original.todos["a"]?.completedAt = list.createdAt
+        var edited = original
+        edited.todos["a"]?.completedAt = list.createdAt.addingTimeInterval(60)
+        let plan = Reconciler.plan(
+            shadow: original, apple: appleChanged ? edited : original,
+            document: appleChanged ? original : edited, linked: [:])
+        #expect(plan.target == edited)
+        #expect(!edited.todos["a"]!.sameFields(as: original.todos["a"]!))
+    }
+
     @Test func conflicts() {
         var apple = base
         var doc = base
