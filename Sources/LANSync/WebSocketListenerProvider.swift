@@ -13,13 +13,24 @@ struct PendingHandshakes {
         return .ipv6(IPv6Address(prefix)!)
     }
 
-    mutating func admit(_ id: UUID, from host: NWEndpoint.Host) -> UUID? {
+    // Return the socket to cancel, including the arrival itself when every
+    // candidate has already authenticated and is waiting for its join.
+    mutating func admit(
+        _ id: UUID, from host: NWEndpoint.Host, authenticated: Set<UUID> = []
+    ) -> UUID? {
         let source = network(host)
         let local = entries.filter { $0.source == source }
-        let oldest = local.count >= 4 ? local.first : (entries.count >= 16 ? entries.first : nil)
-        if let oldest { remove(oldest.id) }
+        var evicted: UUID?
+        if local.count >= 4 || entries.count >= 16 {
+            let candidates = local.count >= 4 ? local : entries
+            guard let oldest = candidates.first(where: { !authenticated.contains($0.id) }) else {
+                return id
+            }
+            evicted = oldest.id
+            remove(oldest.id)
+        }
         entries.append((id, source))
-        return oldest?.id
+        return evicted
     }
 
     mutating func remove(_ id: UUID) {
@@ -125,9 +136,17 @@ final class WebSocketListenerProvider: NetworkProvider {
             return
         }
         let id = UUID()
-        if let oldest = pending.admit(id, from: source) {
-            deadlines.removeValue(forKey: oldest)?.cancel()
-            sockets.removeValue(forKey: oldest)?.cancel()
+        let authenticated = Set(deadlines.keys.filter { candidate in
+            if case .ready = sockets[candidate]?.state { return true }
+            return false
+        })
+        if let rejected = pending.admit(id, from: source, authenticated: authenticated) {
+            guard rejected != id else {
+                socket.cancel()
+                return
+            }
+            deadlines.removeValue(forKey: rejected)?.cancel()
+            sockets.removeValue(forKey: rejected)?.cancel()
         }
         sockets[id] = socket
         socket.stateUpdateHandler = { [weak self] state in

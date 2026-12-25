@@ -28,9 +28,11 @@ struct LANTests {
             let address = NWEndpoint.Host("2001:db8:\(index / 4)::\(index + 1)")
             #expect(pending.admit(id, from: address) == nil)
         }
+        let arrival = UUID()
+        #expect(pending.admit(arrival, from: "192.0.2.1", authenticated: Set(ids)) == arrival)
         #expect(pending.admit(UUID(), from: "2001:db8:2::ff") == ids[8])
-        #expect(pending.admit(UUID(), from: "192.0.2.1") == ids[0])
-        pending.remove(ids[1])
+        #expect(pending.admit(UUID(), from: "192.0.2.1", authenticated: [ids[0]]) == ids[1])
+        pending.remove(ids[0])
         #expect(pending.admit(UUID(), from: "192.0.2.2") == nil)
     }
 
