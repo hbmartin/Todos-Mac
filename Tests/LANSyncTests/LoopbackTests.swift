@@ -79,6 +79,9 @@ struct LoopbackTests {
         await #expect(throws: (any Error).self) { try await join(credentials[4], sender: sender) }
         let replacement = try await join(credentials[0], sender: sender)
         #expect(await host.peers == 16)
+        guard case .data(let fresh) = try await replacement.receive(),
+            case .sync = try RepoWireCodec.decode(fresh)
+        else { throw LANError.protocolViolation }
         replacement.cancel(with: .normalClosure, reason: nil)
         for _ in 0..<100 {
             if await host.peers == 15 { break }
@@ -87,6 +90,44 @@ struct LoopbackTests {
         #expect(await host.peers == 15)
         _ = try await join(credentials[0])
         #expect(await host.peers == 16)
+        await host.stop()
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func pairingIsIsolatedAndClosesAfterThreeFailures() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(newID())
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let host = try await RepoHost(directory: directory, ephemeral: true, preferredPort: 0)
+        let port = try #require(await host.port)
+        let credential = try await host.issue()
+        let fingerprint = URLComponents(string: credential)!.queryItems!.first { $0.name == "fingerprint" }!.value!
+        let session = URLSession(configuration: .ephemeral, delegate: Pin(fingerprint), delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        var request = URLRequest(url: URL(string: "wss://127.0.0.1:\(port)/")!)
+        request.setValue("1", forHTTPHeaderField: "X-Todos-Pair")
+        try await host.openPairing()
+        let oversized = session.webSocketTask(with: request)
+        oversized.resume()
+        try await oversized.send(.data(Data(repeating: 65, count: 8192)))
+        await #expect(throws: (any Error).self) { try await oversized.receive() }
+        let invalid = session.webSocketTask(with: request)
+        invalid.resume()
+        try await invalid.send(.data(RepoWireCodec.encode(.join(.init(senderId: newID())))))
+        await #expect(throws: (any Error).self) { try await invalid.receive() }
+        #expect(await host.peers == 0)
+        for _ in 0..<3 {
+            #expect(await host.pairingStatus != nil)
+            let socket = session.webSocketTask(with: request)
+            socket.resume()
+            try await socket.send(.data(Data("Pixel-8".utf8)))
+            guard case .data(let bytes) = try await socket.receive(), bytes.count == 400 else {
+                throw LANError.protocolViolation
+            }
+            try await socket.send(.data(Data(repeating: 1, count: 416)))
+            await #expect(throws: (any Error).self) { try await socket.receive() }
+        }
+        #expect(await host.pairingStatus == nil)
+        #expect(host.pairing.devices.count == 1)
         await host.stop()
     }
 

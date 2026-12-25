@@ -50,6 +50,7 @@ public struct BridgeStatus: Equatable, Sendable {
     var scheduled = false
     private var historyOnly = true
     var toggles: [String: Bool] = [:]
+    private var rejectionUntil = Date.distantPast
     var heldPlan: Plan?
     var heldItems = Set<String>()
     var decision: Bool?
@@ -208,8 +209,15 @@ public struct BridgeStatus: Equatable, Sendable {
             if toggles[identifier] == enabled { toggles[identifier] = nil }
         }
         var apple = DocumentSnapshot()
-        for (id, name) in shadow.pendingLists {
-            let matches = calendars.filter { $0.name == name && shadow.existingLists[id]?.contains($0.id) != true }
+        // Never let a journal entry claim another list's successful create.
+        guard Set(shadow.calendars.values).count == shadow.calendars.count else {
+            throw BridgeError.ambiguousCreate
+        }
+        for (id, name) in shadow.pendingLists where shadow.calendars[id] == nil {
+            let matches = calendars.filter {
+                $0.name == name && !shadow.calendars.values.contains($0.id)
+                    && shadow.existingLists[id]?.contains($0.id) != true
+            }
             guard matches.count <= 1 else { throw BridgeError.ambiguousCreate }
             if let match = matches.first { shadow.calendars[id] = match.id }
         }
@@ -249,17 +257,23 @@ public struct BridgeStatus: Equatable, Sendable {
         var sizes = [String: Int]()
         var ids = shadow.identifiers
         let inverse = Dictionary(grouping: ids.keys, by: { ids[$0]! })
-        // Recover only objects absent before the interrupted create. Ambiguity pauses
-        // the pass instead of claiming a pre-existing reminder with the same title.
+        // Quarantine ambiguous interrupted creates without blocking other rows.
+        var ambiguous = Set<String>()
+        var reserved = Set<String>()
         var recovered = [String: String]()
-        for (id, pending) in shadow.pending {
+        for (id, pending) in shadow.pending where ids[id] == nil {
             let candidates = reminders.filter { value in
-                guard shadow.existingItems[id]?.contains(value.identifier) != true else { return false }
+                guard inverse[value.identifier] == nil, recovered[value.identifier] == nil,
+                    shadow.existingItems[id]?.contains(value.identifier) != true else { return false }
                 var item = value.item
                 item.listId = pending.listId
                 return value.item.listId == shadow.calendars[pending.listId] && pending.sameFields(as: item)
             }
-            guard candidates.count <= 1 else { throw BridgeError.ambiguousCreate }
+            if candidates.count > 1 {
+                ambiguous.insert(id)
+                reserved.formUnion(candidates.map(\.identifier))
+                continue
+            }
             if let match = candidates.first { recovered[match.identifier] = id }
         }
         let externalIDs = Dictionary(
@@ -272,6 +286,7 @@ public struct BridgeStatus: Equatable, Sendable {
                 throw BridgeError.incompleteSnapshot
             }
             sizes[list, default: 0] += 1
+            if reserved.contains(value.identifier) { continue }
             var item = value.item
             item.listId = list
             var key = inverse[value.identifier]?.first ?? recovered[value.identifier]
@@ -321,25 +336,60 @@ public struct BridgeStatus: Equatable, Sendable {
         heldPlan = nil
         status.held = 0
         if !plan.mergeTitles.isEmpty || !plan.mergeNotes.isEmpty {
-            let fork = try document.fork(at: shadow.heads)
-            try fork.edit { state in
-                for id in plan.mergeTitles { state.todos[id]?.title = apple.todos[id]!.title }
-                for id in plan.mergeNotes { state.todos[id]?.notes = apple.todos[id]!.notes }
+            let historical = try document.fork(at: shadow.heads)
+            let base = try historical.snapshot()
+            func mergeText(
+                titles: Set<String>, notes: Set<String>, fork: TodoDocument, destination: TodoDocument
+            ) throws {
+                guard !titles.isEmpty || !notes.isEmpty else { return }
+                try fork.edit { state in
+                    for id in titles { state.todos[id]?.title = apple.todos[id]!.title }
+                    for id in notes { state.todos[id]?.notes = apple.todos[id]!.notes }
+                }
+                try destination.merge(fork)
+                let merged = try destination.snapshot()
+                for id in titles where plan.target.todos[id] != nil {
+                    plan.target.todos[id]?.title = merged.todos[id]!.title
+                }
+                for id in notes where plan.target.todos[id] != nil {
+                    plan.target.todos[id]?.notes = merged.todos[id]!.notes
+                }
             }
-            try branch.merge(fork)
-            let merged = try branch.snapshot()
-            for id in plan.mergeTitles where plan.target.todos[id] != nil {
-                plan.target.todos[id]?.title = merged.todos[id]!.title
-            }
-            for id in plan.mergeNotes where plan.target.todos[id] != nil {
-                plan.target.todos[id]?.notes = merged.todos[id]!.notes
+
+            let titles = plan.mergeTitles.filter { base.todos[$0]?.title != shadow.snapshot.todos[$0]?.title }
+            let notes = plan.mergeNotes.filter { base.todos[$0]?.notes != shadow.snapshot.todos[$0]?.notes }
+            try mergeText(
+                titles: plan.mergeTitles.subtracting(titles), notes: plan.mergeNotes.subtracting(notes),
+                fork: historical, destination: branch)
+            if !titles.isEmpty || !notes.isEmpty {
+                // Failed writes leave the peer ahead of the last Apple text.
+                // Recreate both sides of the three-way merge on that common
+                // text. Only the resulting strings go into the live branch.
+                let ancestor = try TodoDocument()
+                var common = DocumentSnapshot()
+                for id in titles.union(notes) {
+                    common.todos[id] = shadow.snapshot.todos[id]
+                }
+                try ancestor.write(common)
+                let fork = try ancestor.fork()
+                let destination = try ancestor.fork()
+                try destination.edit { state in
+                    for id in titles { state.todos[id]?.title = remote.todos[id]!.title }
+                    for id in notes { state.todos[id]?.notes = remote.todos[id]!.notes }
+                }
+                try mergeText(titles: titles, notes: notes, fork: fork, destination: destination)
             }
         }
-        let failures = try apply(&plan, apple: apple, identifiers: &ids)
+        var retry = Retry()
+        retry.ambiguous = ambiguous.intersection(plan.target.todos.keys)
+        if !retry.ambiguous.isEmpty {
+            retry.errors.append("Multiple reminders match an interrupted create.")
+        }
+        try apply(&plan, apple: apple, identifiers: &ids, retry: &retry)
         try branch.write(plan.target)
         // Keep newly assigned UUIDs stable if the Mac stops after publishing the
         // import but before the final snapshot and heads reach disk.
-        let imported = ids.filter { plan.target.todos[$0.key] != nil }
+        let imported = ids.filter { plan.target.todos[$0.key] != nil || retry.items.contains($0.key) }
         if imported != shadow.identifiers {
             shadow.identifiers.merge(imported) { _, identifier in identifier }
             try store.save(shadow)
@@ -347,9 +397,13 @@ public struct BridgeStatus: Equatable, Sendable {
         try await publish(branch)
         shadow.snapshot = try branch.snapshot()
         shadow.heads = branch.heads
+        // Keep the observed Apple values as the merge base for pending writes.
+        // The document retains the peer's intent, including absent (deleted) rows.
+        for id in retry.items { shadow.snapshot.todos[id] = apple.todos[id] }
+        for id in retry.lists { shadow.snapshot.lists[id] = apple.lists[id] }
         shadow.identifiers = imported
-        shadow.calendars = shadow.calendars.filter { plan.target.lists[$0.key] != nil }
-        shadow.linked = shadow.linked.filter { plan.target.lists[$0.key] != nil }
+        shadow.calendars = shadow.calendars.filter { shadow.snapshot.lists[$0.key] != nil }
+        shadow.linked = shadow.linked.filter { shadow.snapshot.lists[$0.key] != nil }
         // Unconfirmed creates remain document-only. Treating them as synced
         // would turn their absence in EventKit into a deletion on the next pass.
         shadow.snapshot.todos = shadow.snapshot.todos.filter { imported[$0.key] != nil }
@@ -364,18 +418,26 @@ public struct BridgeStatus: Equatable, Sendable {
         status.enabled = Set(shadow.calendars.values)
         status.lists = try gateway.calendars()
         status.lastSync = Date()
-        status.error = failures.first.map { "Reminders rejected \(failures.count) change(s): " + $0 }
+        if let first = retry.errors.first {
+            status.error = "Reminders rejected \(retry.errors.count) change(s), retrying: " + first
+            rejectionUntil = Date().addingTimeInterval(30)
+        } else if Date() >= rejectionUntil {
+            status.error = nil
+        }
         changed(status)
     }
 
-    private func apply(_ plan: inout Plan, apple: DocumentSnapshot, identifiers: inout [String: String]) throws -> [String] {
-        var failures = [String]()
+    private struct Retry {
+        var errors = [String]()
+        var ambiguous = Set<String>()
+        var lists = Set<String>()
+        var items = Set<String>()
+    }
+
+    private func apply(
+        _ plan: inout Plan, apple: DocumentSnapshot, identifiers: inout [String: String], retry: inout Retry
+    ) throws {
         var protectedLists = Set<String>()
-        func restore(_ id: String) {
-            guard let local = apple.todos[id] else { return }
-            plan.target.todos[id] = local
-            protectedLists.insert(local.listId)
-        }
         for list in plan.target.lists.values where apple.lists[list.id]?.name != list.name {
             if shadow.calendars[list.id] == nil {
                 shadow.existingLists[list.id] = Set(try gateway.calendars().map(\.id))
@@ -386,16 +448,20 @@ public struct BridgeStatus: Equatable, Sendable {
             do {
                 shadow.calendars[list.id] = try gateway.saveList(list.name, identifier: shadow.calendars[list.id])
             } catch {
-                failures.append(error.localizedDescription)
-                if let local = apple.lists[list.id] { plan.target.lists[list.id] = local }
+                retry.errors.append(error.localizedDescription)
+                retry.lists.insert(list.id)
+                shadow.pendingLists[list.id] = nil
+                try store.save(shadow)
                 continue
             }
             shadow.pendingLists[list.id] = nil
             try store.save(shadow)
         }
         for item in plan.target.todos.values where apple.todos[item.id]?.sameFields(as: item) != true {
+            if retry.ambiguous.contains(item.id) { continue }
             guard let calendar = shadow.calendars[item.listId] else {
-                restore(item.id)
+                retry.items.insert(item.id)
+                if let source = apple.todos[item.id]?.listId { protectedLists.insert(source) }
                 continue
             }
             if identifiers[item.id] == nil {
@@ -409,8 +475,12 @@ public struct BridgeStatus: Equatable, Sendable {
             } catch BridgeError.access {
                 throw BridgeError.access
             } catch {
-                failures.append(error.localizedDescription)
-                restore(item.id)
+                // The save returned a failure. Only interrupted saves need recovery.
+                shadow.pending[item.id] = nil
+                try store.save(shadow)
+                retry.errors.append(error.localizedDescription)
+                retry.items.insert(item.id)
+                if let source = apple.todos[item.id]?.listId { protectedLists.insert(source) }
                 continue
             }
             identifiers[item.id] = saved.identifier
@@ -427,9 +497,10 @@ public struct BridgeStatus: Equatable, Sendable {
         for id in plan.deleteTodos {
             guard let key = identifiers[id] else { continue }
             do { try gateway.delete(key, list: false) }
+            catch BridgeError.missingObject { continue }
             catch {
-                failures.append(error.localizedDescription)
-                restore(id)
+                retry.errors.append(error.localizedDescription)
+                retry.items.insert(id)
             }
         }
         for id in plan.deleteLists {
@@ -438,19 +509,18 @@ public struct BridgeStatus: Equatable, Sendable {
                 do {
                     try gateway.delete(key, list: true)
                     shadow.calendars[id] = nil
-                } catch { failures.append(error.localizedDescription) }
+                } catch BridgeError.missingObject {
+                    shadow.calendars[id] = nil
+                } catch { retry.errors.append(error.localizedDescription) }
                 if shadow.calendars[id] == nil {
-                    // A later publish failure must not turn our own deletion
-                    // into a missing-account hold on restart.
                     try store.save(shadow)
                     continue
                 }
             }
-            plan.target.lists[id] = apple.lists[id]
-            for item in apple.todos.values where item.listId == id && plan.target.todos[item.id] == nil {
-                if shadow.snapshot.todos[item.id] != nil { restore(item.id) }
+            retry.lists.insert(id)
+            for item in apple.todos.values where item.listId == id && shadow.snapshot.todos[item.id] != nil {
+                if plan.target.todos[item.id] == nil { retry.items.insert(item.id) }
             }
         }
-        return failures
     }
 }

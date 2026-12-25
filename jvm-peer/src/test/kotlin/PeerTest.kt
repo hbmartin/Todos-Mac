@@ -17,6 +17,14 @@ class PeerTest {
         assertFailsWith<CertificateException> { trust.verify(byteArrayOf(0)) }
     }
 
+    @Test fun dueDates() {
+        val day = java.time.LocalDate.parse("2026-03-08")
+        val time = java.time.LocalTime.of(2, 30)
+        assertEquals("2026-03-08T02:30", dueString(day, time, "+04:00"))
+        assertEquals("2026-03-08T02:30", dueString(day, time, "Invalid/Zone"))
+        assertEquals("2026-03-08T02:30[America/Phoenix]", dueString(day, time, "America/Phoenix"))
+    }
+
     @Test fun twoRepos() {
         val list = UUID.randomUUID().toString()
         val doc = Document()
@@ -34,6 +42,25 @@ class PeerTest {
         doc.applyCommand(listOf("edit", id, "𝄞 example"))
         doc.applyCommand(listOf("edit", id, "𝄞 update"))
         assertTrue(doc.items().single().endsWith("𝄞 update"))
+        doc.applyCommand(listOf("edit", id, "example"))
+        val before = doc.heads.toSet()
+        assertFails { doc.applyCommand(listOf("due", id, "2026-02-30")) }
+        assertFails { doc.applyCommand(listOf("priority", id, "4")) }
+        assertEquals(before, doc.heads.toSet())
+        val row = doc.map(doc.map(ObjectId.ROOT, "todos"), id)
+        doc.startTransaction().use {
+            it.set(row, "due", "2026-03-08T02:30[UTC]")
+            it.commit()
+        }
+        doc.applyCommand(listOf("priority", id, "2"))
+        assertEquals("2026-03-08T02:30[UTC]", (doc.get(row, "due").get() as AmValue.Str).value)
+        val editing = doc.beginTextEdit(id)
+        val mac = doc.fork()
+        mac.applyCommand(listOf("edit", id, "Mac example"))
+        doc.merge(mac)
+        mac.free()
+        editing.commit(doc, "example phone")
+        assertTrue(doc.items().single().endsWith("Mac example phone"))
         doc.applyCommand(listOf("edit", id, "example"))
         val frames = ConcurrentHashMap<String, ByteArray>()
         val mapper = ObjectMapper(CBORFactory())

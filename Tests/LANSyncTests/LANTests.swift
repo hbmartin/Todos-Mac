@@ -25,15 +25,29 @@ struct LANTests {
         var pending = PendingHandshakes()
         let ids = (0..<16).map { _ in UUID() }
         for (index, id) in ids.enumerated() {
-            let address = NWEndpoint.Host("2001:db8:\(index / 4)::\(index + 1)")
+            let address = NWEndpoint.Host("2001:db8:\(index / 4)::1")
             #expect(pending.admit(id, from: address) == nil)
         }
         let arrival = UUID()
         #expect(pending.admit(arrival, from: "192.0.2.1", authenticated: Set(ids)) == arrival)
-        #expect(pending.admit(UUID(), from: "2001:db8:2::ff") == ids[8])
-        #expect(pending.admit(UUID(), from: "192.0.2.1", authenticated: [ids[0]]) == ids[1])
+        #expect(pending.admit(UUID(), from: "2001:db8:2::1") == ids[8])
+        #expect(pending.admit(arrival, from: "192.0.2.1") == arrival)
         pending.remove(ids[0])
-        #expect(pending.admit(UUID(), from: "192.0.2.2") == nil)
+        #expect(pending.admit(UUID(), from: "2001:db8:2::ff") == nil)
+    }
+
+    @Test func rotatingAddressesLeaveCapacity() {
+        var pending = PendingHandshakes()
+        let start = ContinuousClock.now
+        let first = UUID()
+        for index in 1...8 {
+            let address = NWEndpoint.Host("2001:db8::\(index)")
+            #expect(pending.admit(index == 1 ? first : UUID(), from: address, now: start) == nil)
+        }
+        let phone = UUID()
+        #expect(pending.admit(phone, from: "2001:db8::9", now: start) == phone)
+        #expect(pending.admit(phone, from: "2001:db8::9", now: start.advanced(by: .seconds(1))) == first)
+        #expect(pending.admit(UUID(), from: "2001:db8:1::1") == nil)
     }
 
     @Test func auth() throws {
@@ -103,5 +117,37 @@ struct LANTests {
         let second = try await RepoHost(directory: directory, ephemeral: true)
         #expect(try second.document.snapshot().lists[list.id]?.name == list.name)
         await second.stop()
+    }
+}
+
+struct PairingTests {
+    @Test func windowBudget() throws {
+        let window = PairingWindow()
+        #expect(window.current == nil)
+        window.open()
+        let first = try #require(window.current)
+        #expect(first.pin.count == 6)
+        window.reject(first.id)
+        window.reject(first.id)
+        #expect(window.current != nil)
+        window.reject(first.id)
+        #expect(window.current == nil)
+        window.open()
+        #expect(window.current?.id != first.id)
+    }
+
+    @Test func portConflict() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(newID())
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let first = try await RepoHost(directory: directory, ephemeral: true, preferredPort: 0)
+        let port = try #require(await first.port)
+        let other = try await RepoHost(directory: directory.appendingPathComponent("other"),
+            ephemeral: true, preferredPort: port)
+        let fallback = try #require(await other.port)
+        #expect(await other.warning != nil)
+        #expect(fallback != port)
+        #expect(try await other.issue().hasSuffix("&port=\(fallback)"))
+        await first.stop()
+        await other.stop()
     }
 }

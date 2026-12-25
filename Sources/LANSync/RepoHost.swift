@@ -54,7 +54,21 @@ import TodoModel
     public var port: UInt16? { listener?.port }
     public var failure: Error? { startupError ?? listener?.failure }
 
-    public init(directory: URL, ephemeral: Bool = false) async throws {
+    public private(set) var warning: String?
+    public var pairingStatus: (pin: String, seconds: Int)? {
+        guard let current = listener?.window.current else { return nil }
+        return (current.pin, Int(ContinuousClock.now.duration(to: current.deadline).components.seconds) + 1)
+    }
+
+    public func openPairing() throws {
+        if let failure { throw failure }
+        guard let listener, listener.port != nil else { throw LANError.disconnected }
+        listener.window.open()
+    }
+
+    public func closePairing() { listener?.window.close() }
+
+    public init(directory: URL, ephemeral: Bool = false, preferredPort: UInt16 = 47321) async throws {
         try FileManager.default.createDirectory(
             at: directory, withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700])
@@ -72,7 +86,8 @@ import TodoModel
         pairing = try PairingStore(directory: directory)
         do {
             let identity = try TLSIdentityStore(directory: directory, ephemeral: ephemeral)
-            listener = WebSocketListenerProvider(document: id.id, pairing: pairing, identity: identity)
+            listener = WebSocketListenerProvider(
+                document: id.id, pairing: pairing, identity: identity, checkpointURL: checkpointURL)
         } catch {
             listener = nil
             startupError = NSError(
@@ -81,7 +96,7 @@ import TodoModel
                     "LAN unavailable. Check Keychain access and restart Todos Sync.", NSUnderlyingErrorKey: error])
         }
         repo = Repo(sharePolicy: .agreeable, storage: Files(directory: directory, id: id.id),
-            networks: listener.map { [$0] } ?? [])
+            networks: [])
         if exists {
             let saved = try Document(Data(contentsOf: checkpointURL))
             let handle = try await repo.find(id: id)
@@ -94,8 +109,18 @@ import TodoModel
             try checkpoint()
             try id.id.write(to: file, atomically: true, encoding: .utf8)
         }
-        do { try await listener?.connect(to: 0) }
-        catch { startupError = error }
+        listener?.attach(live, peerID: repo.peerId)
+        listener?.issue = { [weak self] name in
+            guard let self else { throw LANError.disconnected }
+            return try self.issue(name: name)
+        }
+        do { try await listener?.connect(to: preferredPort) }
+        catch {
+            do {
+                try await listener?.connect(to: 0)
+                if let port { warning = "Port \(preferredPort) unavailable. Use port \(port) for VPN sync." }
+            } catch { startupError = error }
+        }
     }
 
     public func edit(
@@ -103,23 +128,25 @@ import TodoModel
     ) throws {
         try live.edit(editingDueFor: dueID, change)
         try checkpoint()
+        listener?.flush()
     }
 
     public func publish(_ branch: TodoDocument) throws {
         try live.merge(branch)
         try checkpoint()
+        listener?.flush()
     }
 
     public func checkpoint() throws {
         try live.raw.fork().save().write(to: checkpointURL, options: .atomic)
     }
 
-    public func issue() throws -> String {
+    public func issue(name: String = "CLI") throws -> String {
         if let failure { throw failure }
-        guard let listener else { throw LANError.identity }
-        let token = try pairing.issue()
+        guard let listener, let port else { throw LANError.identity }
+        let token = try pairing.issue(name: name)
         return
-            "todos-sync://pair?fingerprint=\(listener.identity.fingerprint)&secret=\(token)&document=automerge:\(listener.document)"
+            "todos-sync://pair?fingerprint=\(listener.identity.fingerprint)&secret=\(token)&document=automerge:\(listener.document)&port=\(port)"
     }
 
     public func revoke(_ id: String) async throws {

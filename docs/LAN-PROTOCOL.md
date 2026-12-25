@@ -1,11 +1,22 @@
 # Todos Sync LAN protocol
 
-The Mac advertises `_todos-sync._tcp.local.` at a dynamically assigned port. TXT entries are `version=1`, `name` (host display name) and `fp` (first 12 lowercase hex characters of the certificate fingerprint). Treat discovery as an address hint. Android can use NsdManager.
+The Mac advertises `_todos-sync._tcp.local.` on TCP 47321 by default, advertising the actual bound port. TXT entries are `version=1`, `name` (host display name) and `fp` (first 12 lowercase hex characters of the certificate fingerprint). Treat discovery as an address hint. Android can use NsdManager.
 
-The menu generates one credential per device. Scan the QR or transfer the link privately.
+## PIN exchange
+
+Pair device opens one two-minute window. Connect using a fresh TLS context, retain the actual leaf DER and send `X-Todos-Pair: 1` without authorization. This connection only accepts pairing frames. A successful proof consumes the window. Three failed proofs across sockets close it. Cancel and reopening invalidate all older challenges.
+
+Use binary WebSocket messages and SHA-256 throughout. SRP-6a uses RFC 5054 Appendix A's 3072-bit group with generator 5. Integers are unsigned big-endian padded to 384 bytes. The identity is ASCII `TodosSync` and the password is exactly six ASCII digits, including leading zeros.
+
+1. Client sends the device name (1–40 ASCII letters, digits or hyphens). Server returns a fresh 16-byte salt followed by SRP public B.
+2. Client generates fresh public A. Both sides compute SRP shared S and transcript hash T = SHA256(salt || B || A || lowercase hex SHA256(leaf DER) || device name). Derive two 32-byte keys using HKDF-SHA256 with IKM S, salt T and UTF-8 info `TodosSync proof` and `TodosSync link`.
+3. Client sends A followed by HMAC-SHA256(proof key, T). On verification the server returns the UTF-8 pairing link encrypted using AES-256-GCM with the link key, encoded as 12-byte nonce, ciphertext and 16-byte tag.
+4. Authenticate the response and compare the link fingerprint to the TLS leaf before saving. Reconnect using normal pinned TLS. The CLI can also import this link directly.
+
+## Authenticated sync
 
 ```text
-todos-sync://pair?fingerprint=<64-hex>&secret=<64-hex>&document=automerge:<base58check-id>
+todos-sync://pair?fingerprint=<64-hex>&secret=<64-hex>&document=automerge:<base58check-id>&port=<port>
 ```
 
 1. Dial `wss://<resolved-address>:<port>/`. Check validity and pin the complete SHA-256 digest of the leaf certificate DER before sending the HTTP upgrade. The Mac uses a self-signed P-256 key pair.
@@ -14,6 +25,8 @@ todos-sync://pair?fingerprint=<64-hex>&secret=<64-hex>&document=automerge:<base5
 4. Send `join` with senderId and supportedProtocolVersions (array containing string 1 or the scalar string 1). The host responds with `peer`, senderId, targetId, selectedProtocolVersion (string 1) and peerMetadata. Metadata includes storageId and isEphemeral.
 5. Exchange automerge-repo v1 `request` and `sync` messages with senderId, targetId, documentId and data (Automerge binary sync message as CBOR bytes). The host can initiate sync immediately after peering. Use a separate sync state per connection and document. Only the paired document is served. Reconnect with a fresh join after disconnect.
 
-The host accepts up to 16 established peers, with at most four per pairing credential across all sender IDs. The upgrade response includes the non-secret device ID in `X-Todos-Sync-Device`. Excess connections close before peering. Disconnecting releases capacity. A reconnect using the same sender ID and credential replaces the old connection, even at capacity. Pending handshakes have separate limits of 16 overall and four per IPv4 address or IPv6 /64. The oldest unauthenticated socket in the saturated group is evicted. If all candidates have authenticated, the new arrival is rejected. The upgrade deadline is three seconds, with up to 15 seconds total to join.
+The host accepts up to 16 established peers, with at most four per pairing credential across all sender IDs. The upgrade response includes the non-secret device ID in `X-Todos-Sync-Device`. Excess connections close before peering. Disconnecting releases capacity. A reconnect using the same sender ID and credential replaces the old connection, even at capacity. Pending handshakes have separate limits of 16 overall and four per address. Each IPv6 /64 is limited to eight pending sockets. At capacity a source may replace its own oldest unauthenticated handshake. On a saturated /64 a new address may replace an unauthenticated handshake at least one second old within that prefix. The upgrade deadline is three seconds, with up to 15 seconds total to join.
 
 The Kotlin peer uses automerge-java 0.0.9 Repo and WebSocketDialer. Its in-memory two-repo test records actual frames in `Tests/LANSyncTests/Fixtures`. See [schema](SCHEMA.md) for operations.
+
+The Kotlin sync-core module tracks heads in each incoming request or sync for the paired document. The first byte is 0x42 or 0x43, followed by an unsigned LEB128 count and that many 32-byte hashes. Report synced only on exact set equality with local heads. Forget remote heads on disconnect.

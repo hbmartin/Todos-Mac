@@ -10,6 +10,7 @@ import TodoModel
     var lists = [AppleList(id: "inbox", name: "Inbox")]
     var rows: [AppleItem] = []
     var rejected = Set<String>()
+    var missingOnDelete = false
     var crash = false
     var writes = 0
     func calendars() -> [AppleList] { lists }
@@ -23,7 +24,7 @@ import TodoModel
         return id
     }
     func save(_ item: TodoItem, calendar: String, identifier: String?) throws -> AppleItem {
-        if rejected.contains(item.id) { throw BridgeError.missingObject }
+        if rejected.contains(item.id) { throw CocoaError(.fileWriteUnknown) }
         writes += 1
         let key = identifier ?? newID()
         rows.removeAll { $0.identifier == key }
@@ -36,9 +37,10 @@ import TodoModel
         return row
     }
     func delete(_ identifier: String, list: Bool) throws {
-        if rejected.contains(identifier) { throw BridgeError.missingObject }
+        if rejected.contains(identifier) { throw CocoaError(.fileWriteUnknown) }
         if list { lists.removeAll { $0.id == identifier } }
         rows.removeAll { list ? $0.item.listId == identifier : $0.identifier == identifier }
+        if missingOnDelete { throw BridgeError.missingObject }
     }
     func resolves(_ identifier: String, list: Bool) -> Bool { true }
 }
@@ -111,15 +113,63 @@ import TodoModel
         try await bridge.pass()
         let result = try document.snapshot()
         #expect(bridge.status.error != nil)
-        #expect(result.todos[items[0].id]?.title == "0")
-        #expect(result.todos[items[1].id]?.title == "1")
+        #expect(result.todos[items[0].id]?.title == "Rejected")
+        #expect(result.todos[items[1].id] == nil)
         #expect(result.todos[items[2].id]?.title == "Apple")
         #expect(fake.rows.contains { $0.item.title == "Peer" })
         #expect(result.todos[new.id] != nil)
         fake.rejected = []
         try await bridge.pass()
         try await bridge.pass()
+        #expect(bridge.status.error != nil)
+        #expect(fake.rows.contains { $0.item.title == "Rejected" })
+        #expect(!fake.rows.contains { $0.identifier == items[1].id })
         #expect(fake.rows.filter { $0.item.title == "Retry" }.count == 1)
+    }
+
+    @Test func sameNameRecoveryAndMissingDeletes() async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        let document = try TodoDocument()
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: .init(url: file))
+        bridge.toggles["inbox"] = true
+        try await bridge.pass()
+        let other = TodoList(name: "Inbox")
+        bridge.shadow.pendingLists[other.id] = other.name
+        try document.edit { $0.lists[other.id] = other }
+        try await bridge.pass()
+        #expect(Set(bridge.shadow.calendars.values).count == 2)
+        fake.missingOnDelete = true
+        try document.edit { $0.unlink(other.id) }
+        try await bridge.pass()
+        try await bridge.pass()
+        #expect(fake.lists.map(\.id) == ["inbox"])
+        #expect(try document.snapshot().lists[other.id] == nil)
+    }
+
+    @Test func ambiguousCreateDoesNotBlockUnrelatedEdits() async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        let document = try TodoDocument()
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: .init(url: file))
+        bridge.toggles["inbox"] = true
+        try await bridge.pass()
+        let list = try #require(bridge.shadow.calendars.keys.first)
+        let pending = TodoItem(title: "Match", listId: list)
+        bridge.shadow.pending[pending.id] = pending
+        for _ in 0..<2 {
+            fake.rows.append(AppleItem(identifier: newID(), item: TodoItem(title: "Match", listId: "inbox")))
+        }
+        let other = TodoItem(title: "Other", listId: list)
+        try document.edit {
+            $0.todos[pending.id] = pending
+            $0.todos[other.id] = other
+        }
+        try await bridge.pass()
+        #expect(bridge.status.error != nil)
+        #expect(fake.rows.count == 3)
+        #expect(fake.rows.contains { $0.item.title == "Other" })
+        #expect(try document.snapshot().todos.count == 2)
     }
 
     @Test func crashRecovery() async throws {
@@ -169,6 +219,27 @@ import TodoModel
         try await coordinator.pass()
         #expect(fake.rows.count == (apply ? 0 : 6))
         #expect(try document.snapshot().todos.count == fake.rows.count)
+    }
+
+    @Test func concurrentTextAfterRetry() async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        let document = try TodoDocument()
+        let store = ShadowStore(url: file)
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        let item = TodoItem(title: "milk", listId: "inbox")
+        fake.rows = [AppleItem(identifier: "apple", item: item)]
+        bridge.toggles["inbox"] = true
+        try await bridge.pass()
+        fake.rejected = [item.id]
+        try document.edit { $0.todos[item.id]?.title = "Buy milk" }
+        try await bridge.pass()
+        fake.rows[0].item.title = "milk today"
+        fake.rejected = []
+        let restarted = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        try await restarted.pass()
+        #expect(fake.rows[0].item.title == "Buy milk today")
+        #expect(try document.snapshot().todos[item.id]?.title == "Buy milk today")
     }
 
     @Test func concurrentTextThenUnlink() async throws {

@@ -1,35 +1,58 @@
+import Automerge
 import AutomergeRepo
+import CryptoKit
 import Foundation
 import Network
 import Security
+import TodoDocument
 
 struct PendingHandshakes {
-    private var entries: [(id: UUID, source: NWEndpoint.Host)] = []
+    private struct Entry {
+        let id: UUID
+        let source: NWEndpoint.Host
+        let started: ContinuousClock.Instant
+    }
+    private var entries = [Entry]()
 
-    private func network(_ source: NWEndpoint.Host) -> NWEndpoint.Host {
+    private func address(_ source: NWEndpoint.Host) -> NWEndpoint.Host {
         guard case .ipv6(let ip) = source else { return source }
         if ip.isIPv4Mapped, let v4 = ip.asIPv4 { return .ipv4(v4) }
-        let prefix = ip.rawValue.prefix(8) + Data(repeating: 0, count: 8)
-        return .ipv6(IPv6Address(prefix)!)
+        return .ipv6(IPv6Address(ip.rawValue)!)
     }
 
     // Return the socket to cancel, including the arrival itself when every
     // candidate has already authenticated and is waiting for its join.
     mutating func admit(
-        _ id: UUID, from host: NWEndpoint.Host, authenticated: Set<UUID> = []
+        _ id: UUID, from host: NWEndpoint.Host, authenticated: Set<UUID> = [],
+        now: ContinuousClock.Instant = .now
     ) -> UUID? {
-        let source = network(host)
+        let source = address(host)
         let local = entries.filter { $0.source == source }
+        var candidates = local
+        var full = local.count >= 4 || entries.count >= 16
+        if case .ipv6(let ip) = source {
+            let subnet = entries.filter { entry in
+                guard case .ipv6(let other) = entry.source else { return false }
+                return ip.rawValue.prefix(8) == other.rawValue.prefix(8)
+            }
+            // Privacy addresses must not consume the global pool. Give a
+            // different device on this LAN time to complete its upgrade.
+            if subnet.count >= 8 {
+                full = true
+                if local.isEmpty {
+                    candidates = subnet.filter { $0.started.duration(to: now) >= .seconds(1) }
+                }
+            }
+        }
         var evicted: UUID?
-        if local.count >= 4 || entries.count >= 16 {
-            let candidates = local.count >= 4 ? local : entries
+        if full {
             guard let oldest = candidates.first(where: { !authenticated.contains($0.id) }) else {
                 return id
             }
             evicted = oldest.id
             remove(oldest.id)
         }
-        entries.append((id, source))
+        entries.append(Entry(id: id, source: source, started: now))
         return evicted
     }
 
@@ -39,9 +62,8 @@ struct PendingHandshakes {
 }
 
 @AutomergeRepo
-final class WebSocketListenerProvider: NetworkProvider {
-    let name = "Todos Sync"
-    private var delegate: (any NetworkEventReceiver)?
+final class WebSocketListenerProvider {
+    private var live: TodoDocument?
     private var local = ""
     private var listener: NWListener?
     private var pending = PendingHandshakes()
@@ -50,23 +72,29 @@ final class WebSocketListenerProvider: NetworkProvider {
     private static let maxPeers = 16
     private static let maxPeersPerDevice = 4
     private nonisolated static let deviceHeader = "X-Todos-Sync-Device"
-    private var peers: [UUID: (info: PeerConnectionInfo, deviceID: String)] = [:]
+    private var peers: [UUID: (info: PeerConnectionInfo, deviceID: String, state: SyncState)] = [:]
     var peeredConnections: [PeerConnectionInfo] { peers.values.map(\.info) }
+    let checkpointURL: URL
     let document: String
     let pairing: PairingStore
     let identity: TLSIdentityStore
     var port: UInt16? { listener?.port?.rawValue }
     var failure: Error?
+    let window = PairingWindow()
+    var issue: ((String) throws -> String)?
+    private var challenges = [UUID: PinPairing]()
+    private nonisolated static let windowHeader = "X-Todos-Window"
 
-    init(document: String, pairing: PairingStore, identity: TLSIdentityStore) {
+    init(document: String, pairing: PairingStore, identity: TLSIdentityStore, checkpointURL: URL) {
+        self.checkpointURL = checkpointURL
         self.document = document
         self.pairing = pairing
         self.identity = identity
     }
 
-    func setDelegate(_ delegate: any NetworkEventReceiver, as peer: PEER_ID, with metadata: PeerMetadata?) {
-        self.delegate = delegate
-        local = peer
+    func attach(_ live: TodoDocument, peerID: String) {
+        self.live = live
+        local = peerID
     }
 
     func connect(to port: UInt16) async throws {
@@ -76,8 +104,14 @@ final class WebSocketListenerProvider: NetworkProvider {
         let ws = NWProtocolWebSocket.Options()
         ws.autoReplyPing = true
         ws.maximumMessageSize = 16 * 1024 * 1024
-        ws.setClientRequestHandler(.global()) { [pairing] _, headers in
+        ws.setClientRequestHandler(.global()) { [pairing, window] _, headers in
             let auth = headers.first { $0.name.lowercased() == "authorization" }?.value
+            if auth == nil, let current = window.current,
+                headers.contains(where: { $0.name.lowercased() == "x-todos-pair" && $0.value == "1" })
+            {
+                return .init(status: .accept, subprotocol: nil,
+                    additionalHeaders: [(Self.windowHeader, current.id.uuidString)])
+            }
             guard let deviceID = pairing.deviceID(for: auth) else {
                 return .init(status: .reject, subprotocol: nil)
             }
@@ -101,33 +135,50 @@ final class WebSocketListenerProvider: NetworkProvider {
         listener.newConnectionHandler = { [weak self] socket in
             Task { @AutomergeRepo in self?.accept(socket) }
         }
-        listener.stateUpdateHandler = { [weak self] state in
-            if case .failed(let error) = state { Task { @AutomergeRepo in self?.failure = error } }
+        listener.stateUpdateHandler = { [weak self, weak listener] state in
+            if case .failed(let error) = state {
+                Task { @AutomergeRepo in
+                    guard let self, let listener, self.listener === listener else { return }
+                    self.failure = error
+                }
+            }
         }
+        failure = nil
         listener.start(queue: .global())
+        for _ in 0..<150 {
+            switch listener.state {
+            case .ready: return
+            case .failed(let error), .waiting(let error):
+                listener.cancel()
+                throw error
+            default: try await Task.sleep(for: .milliseconds(20))
+            }
+        }
+        listener.cancel()
+        throw LANError.disconnected
     }
 
     func disconnect() async {
+        window.close()
         listener?.cancel()
         listener = nil
         await dropConnections()
     }
 
     func dropConnections() async {
-        for id in Array(sockets.keys) { await close(id) }
+        for id in Array(sockets.keys) { close(id) }
     }
 
     private func finishHandshake(_ id: UUID) {
+        challenges[id] = nil
         pending.remove(id)
         deadlines.removeValue(forKey: id)?.cancel()
     }
 
-    private func close(_ id: UUID) async {
+    private func close(_ id: UUID) {
         finishHandshake(id)
         sockets.removeValue(forKey: id)?.cancel()
-        if let peer = peers.removeValue(forKey: id) {
-            await delegate?.receiveEvent(event: .peerDisconnect(payload: .init(peerId: peer.info.peerId)))
-        }
+        peers[id] = nil
     }
 
     private func accept(_ socket: NWConnection) {
@@ -137,38 +188,66 @@ final class WebSocketListenerProvider: NetworkProvider {
         }
         let id = UUID()
         let authenticated = Set(deadlines.keys.filter { candidate in
-            if case .ready = sockets[candidate]?.state { return true }
-            return false
+            header(Self.deviceHeader, on: candidate) != nil
         })
         if let rejected = pending.admit(id, from: source, authenticated: authenticated) {
             guard rejected != id else {
                 socket.cancel()
                 return
             }
-            deadlines.removeValue(forKey: rejected)?.cancel()
+            finishHandshake(rejected)
             sockets.removeValue(forKey: rejected)?.cancel()
         }
         sockets[id] = socket
         socket.stateUpdateHandler = { [weak self] state in
-            if case .failed = state { Task { @AutomergeRepo in await self?.close(id) } }
+            switch state {
+            case .ready: Task { @AutomergeRepo in self?.receive(id) }
+            case .failed: Task { @AutomergeRepo in self?.close(id) }
+            default: break
+            }
         }
         deadlines[id] = Task { [weak self] in
             do {
                 try await Task.sleep(for: .seconds(3))
-                // Ready means TLS and the authenticated WebSocket upgrade completed.
-                if case .ready = self?.sockets[id]?.state {
+                // Only authenticated upgrades receive extra time to join.
+                if self?.header(Self.deviceHeader, on: id) != nil {
                     try await Task.sleep(for: .seconds(12))
                 }
                 guard !Task.isCancelled, self?.peers[id] == nil else { return }
-                await self?.close(id)
+                self?.close(id)
             } catch { /* Joined, disconnected or evicted. */ }
         }
         socket.start(queue: .global())
-        receive(id)
     }
 
     private func receive(_ id: UUID) {
-        sockets[id]?.receiveMessage { [weak self] data, context, _, error in
+        guard let socket = sockets[id] else { return }
+        // The upgrade response is available once ready. Bound credential-free
+        // reads to the current SRP frame and reject incomplete messages.
+        if let windowID = header(Self.windowHeader, on: id) {
+            let limit = challenges[id] == nil ? 40 : 416
+            socket.receive(minimumIncompleteLength: 1, maximumLength: limit) {
+                [weak self] data, context, complete, error in
+                let meta = context?.protocolMetadata(definition: NWProtocolWebSocket.definition)
+                    as? NWProtocolWebSocket.Metadata
+                Task { @AutomergeRepo in
+                    guard let self, self.sockets[id] != nil else { return }
+                    do {
+                        guard error == nil, complete, meta?.opcode == .binary, let data else {
+                            throw LANError.pairing
+                        }
+                        try self.pair(data, id: id, windowID: windowID)
+                        if self.challenges[id] != nil { self.receive(id) }
+                    } catch { self.close(id) }
+                }
+            }
+            return
+        }
+        guard header(Self.deviceHeader, on: id) != nil else {
+            close(id)
+            return
+        }
+        socket.receiveMessage { [weak self] data, context, _, error in
             let meta =
                 context?.protocolMetadata(definition: NWProtocolWebSocket.definition)
                 as? NWProtocolWebSocket.Metadata
@@ -177,29 +256,54 @@ final class WebSocketListenerProvider: NetworkProvider {
                 do {
                     guard error == nil, meta?.opcode != .close else { throw LANError.disconnected }
                     if let data, meta?.opcode == .binary {
-                        try await self.handle(RepoWireCodec.decode(data), id: id)
+                        try self.handle(RepoWireCodec.decode(data), id: id)
                     }
                     self.receive(id)
-                } catch { await self.close(id) }
+                } catch { self.close(id) }
             }
         }
     }
 
-    private func handle(_ message: SyncV1Msg, id: UUID) async throws {
+    private func header(_ field: String, on id: UUID) -> String? {
+        let metadata = sockets[id]?.metadata(definition: NWProtocolWebSocket.definition)
+            as? NWProtocolWebSocket.Metadata
+        return metadata?.additionalServerHeaders?.first {
+            $0.0.caseInsensitiveCompare(field) == .orderedSame
+        }?.1
+    }
+
+    private func pair(_ data: Data, id: UUID, windowID: String) throws {
+        guard let current = window.current, current.id.uuidString == windowID else { throw LANError.pairing }
+        if let attempt = challenges.removeValue(forKey: id) {
+            let key: SymmetricKey
+            do { key = try attempt.verify(data, fingerprint: identity.fingerprint) }
+            catch {
+                window.reject(current.id)
+                throw error
+            }
+            guard window.current?.id == attempt.windowID, let issue else { throw LANError.pairing }
+            window.close()
+            let link = try issue(attempt.name)
+            guard let sealed = try AES.GCM.seal(Data(link.utf8), using: key).combined else {
+                throw LANError.pairing
+            }
+            send(sealed, id: id, final: true)
+        } else {
+            let attempt = try PinPairing(window: current, hello: data)
+            challenges[id] = attempt
+            send(attempt.challenge, id: id)
+        }
+    }
+
+    private func handle(_ message: SyncV1Msg, id: UUID) throws {
         guard let connection = sockets[id] else { return }
         if case .join(let join) = message, peers[id] == nil, join.senderId != local {
             // Recheck at join because several sockets can upgrade concurrently.
-            let metadata = connection.metadata(definition: NWProtocolWebSocket.definition)
-                as? NWProtocolWebSocket.Metadata
-            guard let deviceID = metadata?.additionalServerHeaders?.first(where: {
-                $0.0.caseInsensitiveCompare(Self.deviceHeader) == .orderedSame
-            })?.1 else { throw LANError.protocolViolation }
+            guard let deviceID = header(Self.deviceHeader, on: id), pairing.devices.contains(deviceID)
+            else { throw LANError.protocolViolation }
             if let previous = peers.first(where: { $0.value.info.peerId == join.senderId }) {
                 guard previous.value.deviceID == deviceID else { throw LANError.protocolViolation }
-                await close(previous.key)
-                // Disconnect notification can yield to another join or a revocation.
-                guard sockets[id] != nil, !peers.values.contains(where: { $0.info.peerId == join.senderId })
-                else { throw LANError.disconnected }
+                close(previous.key)
             }
             guard peers.count < Self.maxPeers,
                 peers.values.filter({ $0.deviceID == deviceID }).count < Self.maxPeersPerDevice
@@ -208,39 +312,63 @@ final class WebSocketListenerProvider: NetworkProvider {
                 peerId: join.senderId, peerMetadata: join.peerMetadata,
                 endpoint: String(describing: connection.endpoint), initiated: false, peered: true)
             finishHandshake(id)
-            peers[id] = (peer, deviceID)
-            await send(
+            peers[id] = (peer, deviceID, SyncState())
+            send(
                 message: .peer(
                     .init(
                         senderId: local, targetId: join.senderId,
-                        storageId: document, ephemeral: false)), to: join.senderId)
-            await delegate?.receiveEvent(event: .ready(payload: peer))
+                        storageId: document, ephemeral: false)), id: id)
+            flush()
             return
         }
-        guard let peer = peers[id] else { throw LANError.protocolViolation }
+        guard let live, let peer = peers[id] else { throw LANError.protocolViolation }
+        let data: Data
         switch message {
         case .request(let msg)
         where msg.senderId == peer.info.peerId && msg.targetId == local && msg.documentId == document:
-            break
+            data = msg.data
         case .sync(let msg)
         where msg.senderId == peer.info.peerId && msg.targetId == local && msg.documentId == document:
-            break
+            data = msg.data
         case .unknown, .unavailable: return
         default: throw LANError.protocolViolation
         }
-        await delegate?.receiveEvent(event: .message(payload: message))
+        // Reject invalid rows before they can interrupt the bridge. A bad
+        // frame closes this socket and discards its advanced sync state.
+        let branch = try live.fork()
+        try branch.raw.receiveSyncMessage(state: peer.state, message: data)
+        if branch.heads != live.heads {
+            _ = try branch.snapshot()
+            // Never advertise incoming heads until restart can recover them.
+            try branch.raw.save().write(to: checkpointURL, options: .atomic)
+            try live.merge(branch)
+        }
+        flush()
     }
 
-    func send(message: SyncV1Msg, to target: PEER_ID?) async {
-        guard let data = try? RepoWireCodec.encode(message) else { return }
-        for (id, peer) in peers where target == nil || target == peer.info.peerId {
-            let meta = NWProtocolWebSocket.Metadata(opcode: .binary)
-            let context = NWConnection.ContentContext(identifier: "repo", metadata: [meta])
-            sockets[id]?.send(
-                content: data, contentContext: context, isComplete: true,
-                completion: .contentProcessed { [weak self] error in
-                    if error != nil { Task { @AutomergeRepo in await self?.close(id) } }
-                })
+    // AutomergeRepo 0.3.2 retains sync state by sender ID after disconnect.
+    // Scope the single document's state to the socket instead.
+    func flush() {
+        guard let live else { return }
+        for (id, peer) in peers {
+            guard let data = live.raw.generateSyncMessage(state: peer.state) else { continue }
+            send(message: .sync(.init(documentId: document, senderId: local,
+                targetId: peer.info.peerId, sync_message: data)), id: id)
         }
+    }
+
+    private func send(message: SyncV1Msg, id: UUID) {
+        guard let data = try? RepoWireCodec.encode(message) else { return }
+        send(data, id: id)
+    }
+
+    private func send(_ data: Data, id: UUID, final: Bool = false) {
+        let meta = NWProtocolWebSocket.Metadata(opcode: .binary)
+        let context = NWConnection.ContentContext(identifier: "repo", metadata: [meta])
+        sockets[id]?.send(
+            content: data, contentContext: context, isComplete: true,
+            completion: .contentProcessed { [weak self] error in
+                if final || error != nil { Task { @AutomergeRepo in self?.close(id) } }
+            })
     }
 }

@@ -4,6 +4,7 @@ plugins {
 }
 repositories { mavenCentral() }
 dependencies {
+    implementation(project(":sync-core"))
     implementation("org.automerge:automerge:0.0.9")
     implementation("org.automerge:automerge-websocket:0.0.9")
     implementation("org.jmdns:jmdns:3.6.2")
