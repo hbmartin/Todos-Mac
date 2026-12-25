@@ -47,7 +47,13 @@ final class WebSocketListenerProvider: NetworkProvider {
             // Network exposes our own response on the connection after upgrade.
             return .init(status: .accept, subprotocol: nil, additionalHeaders: [(Self.deviceHeader, deviceID)])
         }
-        let parameters = NWParameters(tls: tls)
+        // Detect silently lost Wi-Fi connections even while the document is idle.
+        let tcp = NWProtocolTCP.Options()
+        tcp.enableKeepalive = true
+        tcp.keepaliveIdle = 60
+        tcp.keepaliveInterval = 10
+        tcp.keepaliveCount = 3
+        let parameters = NWParameters(tls: tls, tcp: tcp)
         parameters.defaultProtocolStack.applicationProtocols.insert(ws, at: 0)
         let listener = try NWListener(using: parameters, on: NWEndpoint.Port(rawValue: port) ?? .any)
         self.listener = listener
