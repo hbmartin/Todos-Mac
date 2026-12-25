@@ -75,6 +75,7 @@ struct DocumentTests {
         else { throw SchemaError.invalid("todos") }
         try doc.raw.put(obj: row, key: "due", value: .String("invalid"))
         #expect(try doc.snapshot().todos[item.id]?.title == "Keep")
+        try doc.edit { $0.todos[item.id]?.title = "Renamed" }
         #expect(try doc.snapshot(dueFallback: [item.id: item]).todos[item.id]?.due == item.due)
         try doc.edit { $0.todos[item.id]?.due = item.due }
         #expect(try doc.snapshot().todos[item.id]?.due == item.due)
