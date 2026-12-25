@@ -58,10 +58,29 @@ struct DocumentTests {
         #expect(actual.notes == "large")
     }
 
-    @Test(arguments: ["2024-02-29", "2026-01-31T21:35", "2025-05-04T02:30[Europe/Paris]"])
+    @Test(arguments: ["2026-03-08T02:30", "2026-03-08T02:30[America/Los_Angeles]", "2024-02-29", "2026-01-31T21:35", "2025-05-04T02:30[Europe/Paris]"])
     func dates(_ string: String) throws {
         let value = try #require(DueDate(rawValue: string))
         #expect(DueDate(value.components) == value)
+        #expect(try JSONDecoder().decode(DueDate.self, from: JSONEncoder().encode(value)) == value)
+    }
+
+    @Test func malformedDueIsRepairable() throws {
+        let doc = try TodoDocument()
+        var item = TodoItem(title: "Keep", listId: newID())
+        item.due = DueDate(rawValue: "2026-03-10")
+        try doc.edit { $0.todos[item.id] = item }
+        guard case .Object(let todos, _) = try doc.raw.get(obj: .ROOT, key: "todos"),
+            case .Object(let row, _) = try doc.raw.get(obj: todos, key: item.id)
+        else { throw SchemaError.invalid("todos") }
+        try doc.raw.put(obj: row, key: "due", value: .String("invalid"))
+        #expect(try doc.snapshot().todos[item.id]?.title == "Keep")
+        try doc.edit { $0.todos[item.id]?.title = "Renamed" }
+        #expect(try doc.snapshot(dueFallback: [item.id: item]).todos[item.id]?.due == item.due)
+        try doc.edit(editingDueFor: item.id) { $0.todos[item.id]?.due = nil }
+        #expect(try doc.snapshot(dueFallback: [item.id: item]).todos[item.id]?.due == nil)
+        try doc.edit { $0.todos[item.id]?.due = item.due }
+        #expect(try doc.snapshot().todos[item.id]?.due == item.due)
     }
 
     @Test(arguments: ["2025-02-29", "2025-13-01", "2026-01-01T25:00", "2026-01-01T10:00[Fake/Zone]"])

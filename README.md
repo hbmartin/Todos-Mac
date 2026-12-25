@@ -12,6 +12,8 @@ A macOS 15+ menu bar app that bridges selected Apple Reminders lists to a single
 
 All Apple reads and writes use EventKit. The non-sandboxed app opens the private databases read-only to check history. It stores the repo, checkpoint, selected calendars, shadow and pending creates under `~/Library/Application Support/com.hbmartin.TodosSync`. The signing key for LAN TLS lives in Keychain.
 
+If a linked calendar disappears, reconciliation pauses until it returns or you disable the unavailable list in settings. EventKit can hide calendars when an account is offline or disabled. A rejected edit or deletion restores the Apple value for that item. Failed creates stay in the document for retry.
+
 Disabling a list removes it from the shared document and leaves the Apple list intact. Deleting a synced todo or list on a peer deletes it in Reminders, including iCloud. More than five Apple reminder deletions in one pass pause reconciliation. **Apply** accepts the batch and **Restore** puts the Apple values back in the document. A list deletion counts all contents, including excluded completed reminders. Removing a list from sync doesn't erase its prior CRDT history from peers.
 
 ## Pair a JVM peer
@@ -30,6 +32,8 @@ peer=jvm-peer/build/install/todos-peer/bin/todos-peer
 "$peer" sync
 "$peer" watch
 ```
+
+If the TLS key is missing, the Mac creates a new identity. Pair peers again to pin the new certificate. If Keychain access fails, local Reminders sync remains available. Restore access and restart the app to resume LAN sync.
 
 The CLI opens a fresh replica per invocation. A second connection confirms writes through the Mac. Pairing data is in `~/.todos-sync` (override with `TODOS_PAIR_FILE`). The peer discovers IPv4 endpoints with JmDNS. Set `TODOS_ENDPOINT=wss://host:port/` to supply the endpoint directly. Revoking a credential disconnects all active sockets. Other paired devices can reconnect.
 

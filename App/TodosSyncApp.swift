@@ -37,11 +37,12 @@ import SwiftUI
         let gateway = EventKitGateway()
         let bridge = try BridgeCoordinator(
             gateway: gateway, document: host.document, directory: directory,
-            checkpoint: { try host.checkpoint() })
+            publish: { try await host.publish($0) })
         let menu = MenuController(
             mutate: { mutation in
-                try host.document.edit { mutation.apply(to: &$0) }
-                try host.checkpoint()
+                let dueID: String?
+                if case .due(let id, _) = mutation { dueID = id } else { dueID = nil }
+                try await host.edit(editingDueFor: dueID) { mutation.apply(to: &$0) }
             },
             bridge: { command in
                 switch command {
@@ -75,7 +76,7 @@ import SwiftUI
             do {
                 for try await snapshot in host.document.snapshots() {
                     menu.update(snapshot)
-                    try host.checkpoint()
+                    try await host.checkpoint()
                 }
             } catch { menu.report(error) }
         }

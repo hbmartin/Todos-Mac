@@ -73,6 +73,16 @@ enum BridgeError: Error {
         return AppleItem(identifier: reminder.calendarItemIdentifier, item: item)
     }
 
+    // A rejected save can leave dirty objects in the store. Discard them
+    // before committing the next independent change.
+    private func commit(_ operation: () throws -> Void) throws {
+        do { try operation() }
+        catch {
+            store.reset()
+            throw error
+        }
+    }
+
     func saveList(_ name: String, identifier: String?) throws -> String {
         let calendar: EKCalendar
         if let identifier {
@@ -88,7 +98,7 @@ enum BridgeError: Error {
             calendar.source = source
         }
         calendar.title = name
-        try store.saveCalendar(calendar, commit: true)
+        try commit { try store.saveCalendar(calendar, commit: true) }
         return calendar.calendarIdentifier
     }
 
@@ -131,7 +141,7 @@ enum BridgeError: Error {
         if item.completed, let completed = item.completedAt, previous.completedAt != completed {
             reminder.completionDate = completed
         }
-        try store.save(reminder, commit: true)
+        try commit { try store.save(reminder, commit: true) }
         return read(store.calendarItem(withIdentifier: reminder.calendarItemIdentifier) as? EKReminder ?? reminder)
     }
 
@@ -140,12 +150,12 @@ enum BridgeError: Error {
             guard let calendar = store.calendar(withIdentifier: identifier) else {
                 throw BridgeError.missingObject
             }
-            try store.removeCalendar(calendar, commit: true)
+            try commit { try store.removeCalendar(calendar, commit: true) }
         } else {
             guard let reminder = store.calendarItem(withIdentifier: identifier) as? EKReminder else {
                 throw BridgeError.missingObject
             }
-            try store.remove(reminder, commit: true)
+            try commit { try store.remove(reminder, commit: true) }
         }
     }
 }

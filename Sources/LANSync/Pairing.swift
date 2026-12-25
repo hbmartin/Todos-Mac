@@ -13,21 +13,35 @@ struct TLSIdentityStore {
     let identity: SecIdentity
     let fingerprint: String
 
-    init(directory: URL, ephemeral: Bool) throws {
+    private static func matchingKey(for certificate: SecCertificate, tag: Data) throws -> SecKey? {
+        guard let publicKey = SecCertificateCopyKey(certificate),
+            let expected = SecKeyCopyExternalRepresentation(publicKey, nil) as Data?
+        else { throw LANError.identity }
+        // A restored or recreated data directory can leave several keys under one tag.
+        let query: [CFString: Any] = [
+            kSecClass: kSecClassKey, kSecAttrApplicationTag: tag,
+            kSecAttrKeyClass: kSecAttrKeyClassPrivate, kSecReturnRef: true,
+            kSecMatchLimit: kSecMatchLimitAll,
+        ]
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess, let keys = result as? [SecKey] else { throw LANError.identity }
+        return keys.first { key in
+            guard let candidate = SecKeyCopyPublicKey(key) else { return false }
+            return SecKeyCopyExternalRepresentation(candidate, nil) as Data? == expected
+        }
+    }
+
+    init(directory: URL, ephemeral: Bool, tag: Data = Data("com.hbmartin.TodosSync.tls".utf8)) throws {
         let file = directory.appendingPathComponent("certificate.der")
-        let tag = Data("com.hbmartin.TodosSync.tls".utf8)
         let key: SecKey
         let certificate: SecCertificate
-        if !ephemeral && FileManager.default.fileExists(atPath: file.path) {
-            let query: [CFString: Any] = [
-                kSecClass: kSecClassKey, kSecAttrApplicationTag: tag,
-                kSecAttrKeyClass: kSecAttrKeyClassPrivate, kSecReturnRef: true,
-            ]
-            var result: CFTypeRef?
-            guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
-                let result, let stored = SecCertificateCreateWithData(nil, try Data(contentsOf: file) as CFData)
-            else { throw LANError.identity }
-            key = result as! SecKey
+        if !ephemeral, FileManager.default.fileExists(atPath: file.path),
+            let stored = SecCertificateCreateWithData(nil, try Data(contentsOf: file) as CFData),
+            let matching = try Self.matchingKey(for: stored, tag: tag)
+        {
+            key = matching
             certificate = stored
         } else {
             let attributes: [CFString: Any] = [

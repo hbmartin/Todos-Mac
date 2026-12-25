@@ -31,6 +31,15 @@ extension Document {
 }
 
 public final class TodoDocument: Sendable {
+    // Clients may inspect or fork the live document, but only its owner publishes changes.
+    public struct Reader: Sendable {
+        fileprivate let source: TodoDocument
+        public func snapshot() throws -> DocumentSnapshot { try source.snapshot() }
+        public func snapshots() -> AsyncThrowingStream<DocumentSnapshot, Error> { source.snapshots() }
+        public func fork(at heads: Data? = nil) throws -> TodoDocument { try source.fork(at: heads) }
+    }
+
+    public var reader: Reader { Reader(source: self) }
     public let raw: Document
     public var heads: Data { raw.heads().raw() }
 
@@ -56,7 +65,9 @@ public final class TodoDocument: Sendable {
         }
     }
 
-    public func snapshot() throws -> DocumentSnapshot {
+    public func snapshot() throws -> DocumentSnapshot { try snapshot(dueFallback: [:]) }
+
+    public func snapshot(dueFallback: [String: TodoItem]) throws -> DocumentSnapshot {
         guard try raw.scalar(.ROOT, "schemaVersion") == .Int(1) else { throw SchemaError.invalid("version") }
         var state = DocumentSnapshot()
         let lists = try raw.object(.ROOT, "lists")
@@ -90,12 +101,12 @@ public final class TodoDocument: Sendable {
             case .Null: break
             default: throw SchemaError.invalid("completedAt")
             }
-            switch try raw.scalar(row, "due") {
-            case .String(let string):
-                guard let due = DueDate(rawValue: string) else { throw SchemaError.invalid("due") }
-                item.due = due
-            case .Null: break
-            default: throw SchemaError.invalid("due")
+            // A malformed value is not an explicit request to clear an Apple due date.
+            switch try raw.get(obj: row, key: "due") {
+            case .Scalar(.String(let string)):
+                item.due = DueDate(rawValue: string) ?? dueFallback[id]?.due
+            case .Scalar(.Null): break
+            default: item.due = dueFallback[id]?.due
             }
             let ext = try raw.object(row, "ext")
             if case .Scalar(.String(let external)) = try raw.get(obj: ext, key: "apple.reminders") {
@@ -119,15 +130,22 @@ public final class TodoDocument: Sendable {
     }
 
     // Build the whole mutation on an isolated branch so observers never see half a row.
-    public func edit(_ change: (inout DocumentSnapshot) throws -> Void) throws {
+    public func edit(editingDueFor dueID: String? = nil, _ change: (inout DocumentSnapshot) throws -> Void) throws {
         let branch = try fork()
-        var target = try branch.snapshot()
+        let original = try branch.snapshot()
+        var target = original
         try change(&target)
-        try branch.write(target)
+        try branch.write(target, original: original, editingDueFor: dueID)
         try merge(branch)
     }
 
     public func write(_ state: DocumentSnapshot) throws {
+        try write(state, original: nil)
+    }
+
+    private func write(
+        _ state: DocumentSnapshot, original: DocumentSnapshot?, editingDueFor dueID: String? = nil
+    ) throws {
         let lists = try raw.object(.ROOT, "lists")
         for key in raw.keys(obj: lists) where state.lists[key] == nil { try raw.delete(obj: lists, key: key) }
         for list in state.lists.values {
@@ -146,7 +164,12 @@ public final class TodoDocument: Sendable {
             }
             try raw.assign(row, "completed", .Boolean(item.completed))
             try raw.assign(row, "completedAt", item.completedAt.map(ScalarValue.Timestamp) ?? .Null)
-            try raw.assign(row, "due", item.due.map { .String($0.rawValue) } ?? .Null)
+            // Preserve unparseable values across unrelated edits until the bridge
+            // can recover the date from the last synchronized Apple snapshot.
+            let previous = original?.todos[item.id]
+            if item.id == dueID || previous == nil || previous?.due != item.due {
+                try raw.assign(row, "due", item.due.map { .String($0.rawValue) } ?? .Null)
+            }
             try raw.assign(row, "priority", .Int(Int64(item.priority.rawValue)))
             try raw.assign(row, "listId", .String(item.listId))
             try raw.assign(row, "createdAt", .Timestamp(item.createdAt))
