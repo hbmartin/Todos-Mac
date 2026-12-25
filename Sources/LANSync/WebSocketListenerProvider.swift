@@ -200,7 +200,11 @@ final class WebSocketListenerProvider {
         }
         sockets[id] = socket
         socket.stateUpdateHandler = { [weak self] state in
-            if case .failed = state { Task { @AutomergeRepo in self?.close(id) } }
+            switch state {
+            case .ready: Task { @AutomergeRepo in self?.receive(id) }
+            case .failed: Task { @AutomergeRepo in self?.close(id) }
+            default: break
+            }
         }
         deadlines[id] = Task { [weak self] in
             do {
@@ -214,11 +218,36 @@ final class WebSocketListenerProvider {
             } catch { /* Joined, disconnected or evicted. */ }
         }
         socket.start(queue: .global())
-        receive(id)
     }
 
     private func receive(_ id: UUID) {
-        sockets[id]?.receiveMessage { [weak self] data, context, _, error in
+        guard let socket = sockets[id] else { return }
+        // The upgrade response is available once ready. Bound credential-free
+        // reads to the current SRP frame and reject incomplete messages.
+        if let windowID = header(Self.windowHeader, on: id) {
+            let limit = challenges[id] == nil ? 40 : 416
+            socket.receive(minimumIncompleteLength: 1, maximumLength: limit) {
+                [weak self] data, context, complete, error in
+                let meta = context?.protocolMetadata(definition: NWProtocolWebSocket.definition)
+                    as? NWProtocolWebSocket.Metadata
+                Task { @AutomergeRepo in
+                    guard let self, self.sockets[id] != nil else { return }
+                    do {
+                        guard error == nil, complete, meta?.opcode == .binary, let data else {
+                            throw LANError.pairing
+                        }
+                        try self.pair(data, id: id, windowID: windowID)
+                        if self.challenges[id] != nil { self.receive(id) }
+                    } catch { self.close(id) }
+                }
+            }
+            return
+        }
+        guard header(Self.deviceHeader, on: id) != nil else {
+            close(id)
+            return
+        }
+        socket.receiveMessage { [weak self] data, context, _, error in
             let meta =
                 context?.protocolMetadata(definition: NWProtocolWebSocket.definition)
                 as? NWProtocolWebSocket.Metadata
@@ -227,12 +256,7 @@ final class WebSocketListenerProvider {
                 do {
                     guard error == nil, meta?.opcode != .close else { throw LANError.disconnected }
                     if let data, meta?.opcode == .binary {
-                        if let windowID = self.header(Self.windowHeader, on: id) {
-                            try self.pair(data, id: id, windowID: windowID)
-                        } else {
-                            guard self.header(Self.deviceHeader, on: id) != nil else { throw LANError.pairing }
-                            try self.handle(RepoWireCodec.decode(data), id: id)
-                        }
+                        try self.handle(RepoWireCodec.decode(data), id: id)
                     }
                     self.receive(id)
                 } catch { self.close(id) }

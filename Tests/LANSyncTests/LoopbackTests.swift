@@ -106,6 +106,10 @@ struct LoopbackTests {
         var request = URLRequest(url: URL(string: "wss://127.0.0.1:\(port)/")!)
         request.setValue("1", forHTTPHeaderField: "X-Todos-Pair")
         try await host.openPairing()
+        let oversized = session.webSocketTask(with: request)
+        oversized.resume()
+        try await oversized.send(.data(Data(repeating: 65, count: 8192)))
+        await #expect(throws: (any Error).self) { try await oversized.receive() }
         let invalid = session.webSocketTask(with: request)
         invalid.resume()
         try await invalid.send(.data(RepoWireCodec.encode(.join(.init(senderId: newID())))))
