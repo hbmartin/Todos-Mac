@@ -46,6 +46,27 @@ import TodoModel
 @MainActor struct BridgeTests {
     let file = FileManager.default.temporaryDirectory.appendingPathComponent(newID())
 
+    @Test func interruptedListDelete() async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        let document = try TodoDocument()
+        let store = ShadowStore(url: file)
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        bridge.toggles["inbox"] = true
+        try await bridge.pass()
+        let list = try #require(bridge.shadow.calendars.keys.first)
+        try document.edit { $0.unlink(list) }
+        let failing = try BridgeCoordinator(gateway: fake, document: document, store: store) {
+            throw BridgeError.access
+        }
+        await #expect(throws: BridgeError.self) { try await failing.pass() }
+        #expect(fake.lists.isEmpty)
+        let restarted = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        try await restarted.pass()
+        #expect(restarted.shadow.calendars.isEmpty)
+        #expect(restarted.shadow.snapshot.lists.isEmpty)
+    }
+
     @Test func unavailableCalendarPreservesLinkAndPeerEdits() async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()

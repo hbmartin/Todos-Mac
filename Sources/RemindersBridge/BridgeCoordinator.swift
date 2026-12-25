@@ -437,8 +437,14 @@ public struct BridgeStatus: Equatable, Sendable {
             if !protectedLists.contains(id) {
                 do {
                     try gateway.delete(key, list: true)
-                    continue
+                    shadow.calendars[id] = nil
                 } catch { failures.append(error.localizedDescription) }
+                if shadow.calendars[id] == nil {
+                    // A later publish failure must not turn our own deletion
+                    // into a missing-account hold on restart.
+                    try store.save(shadow)
+                    continue
+                }
             }
             plan.target.lists[id] = apple.lists[id]
             for item in apple.todos.values where item.listId == id && plan.target.todos[item.id] == nil {
