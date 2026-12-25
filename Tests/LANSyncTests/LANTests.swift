@@ -36,6 +36,25 @@ struct LANTests {
         #expect(pending.admit(UUID(), from: "2001:db8:2::ff") == nil)
     }
 
+    @Test(arguments: ["192.0.2.1", "2001:db8:4::1"])
+    func globalEvictionProtectsUpgrades(_ address: String) {
+        var pending = PendingHandshakes()
+        let start = ContinuousClock.now
+        let ids = (0..<16).map { _ in UUID() }
+        for (index, id) in ids.enumerated() {
+            let source = NWEndpoint.Host("2001:db8:\(index / 4)::1")
+            #expect(pending.admit(id, from: source, now: start) == nil)
+        }
+        let host = NWEndpoint.Host(address)
+        let arrival = UUID()
+        let early = start.advanced(by: .milliseconds(999))
+        let ready = start.advanced(by: .seconds(1))
+        #expect(pending.admit(arrival, from: host, now: early) == arrival)
+        #expect(pending.admit(arrival, from: host, authenticated: Set(ids), now: ready) == arrival)
+        #expect(pending.admit(arrival, from: host, authenticated: [ids[0]], now: ready) == ids[1])
+        #expect(pending.admit(UUID(), from: "2001:db8:5::1", authenticated: [ids[0]], now: ready) == ids[2])
+    }
+
     @Test func rotatingAddressesLeaveCapacity() {
         var pending = PendingHandshakes()
         let start = ContinuousClock.now

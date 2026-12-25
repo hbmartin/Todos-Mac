@@ -28,27 +28,25 @@ struct PendingHandshakes {
     ) -> UUID? {
         let source = address(host)
         let local = entries.filter { $0.source == source }
-        var candidates = local
-        var full = local.count >= 4 || entries.count >= 16
+        // Eviction must free a slot in the narrowest saturated pool.
+        var pool = entries.count >= 16 ? entries : []
         if case .ipv6(let ip) = source {
             let subnet = entries.filter { entry in
                 guard case .ipv6(let other) = entry.source else { return false }
                 return ip.rawValue.prefix(8) == other.rawValue.prefix(8)
             }
-            // Privacy addresses must not consume the global pool. Give a
-            // different device on this LAN time to complete its upgrade.
-            if subnet.count >= 8 {
-                full = true
-                if local.isEmpty {
-                    candidates = subnet.filter { $0.started.duration(to: now) >= .seconds(1) }
-                }
-            }
+            if subnet.count >= 8 { pool = subnet }
         }
+        if local.count >= 4 { pool = local }
+
         var evicted: UUID?
-        if full {
-            guard let oldest = candidates.first(where: { !authenticated.contains($0.id) }) else {
-                return id
-            }
+        if !pool.isEmpty {
+            // Prefer replacing the caller's own handshake. Give other devices
+            // a second to authenticate even when addresses rotate rapidly.
+            let own = local.first { !authenticated.contains($0.id) }
+            guard let oldest = own ?? pool.first(where: {
+                !authenticated.contains($0.id) && $0.started.duration(to: now) >= .seconds(1)
+            }) else { return id }
             evicted = oldest.id
             remove(oldest.id)
         }
