@@ -63,7 +63,10 @@ private fun Read.validateTodo(id: String) {
     require(field("completedAt") is AmValue.Timestamp || field("completedAt") is AmValue.Null)
     require((field("priority") as AmValue.Int).value in 0L..3L)
     val due = field("due")
-    require(due is AmValue.Null || (due is AmValue.Str && normalizeDue(due.value) == due.value))
+    // Older Macs stored aliases such as UTC. Only new due writes require
+    // canonical region IDs. Other edits preserve the existing scalar.
+    require(due is AmValue.Null || due is AmValue.Str)
+    if (due is AmValue.Str) normalizeDue(due.value)
 }
 
 // Capture this value when the editor opens. A remote edit may arrive before commit.

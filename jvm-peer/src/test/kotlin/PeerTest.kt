@@ -47,6 +47,13 @@ class PeerTest {
         assertFails { doc.applyCommand(listOf("due", id, "2026-02-30")) }
         assertFails { doc.applyCommand(listOf("priority", id, "4")) }
         assertEquals(before, doc.heads.toSet())
+        val row = doc.map(doc.map(ObjectId.ROOT, "todos"), id)
+        doc.startTransaction().use {
+            it.set(row, "due", "2026-03-08T02:30[UTC]")
+            it.commit()
+        }
+        doc.applyCommand(listOf("priority", id, "2"))
+        assertEquals("2026-03-08T02:30[UTC]", (doc.get(row, "due").get() as AmValue.Str).value)
         val editing = doc.beginTextEdit(id)
         val mac = doc.fork()
         mac.applyCommand(listOf("edit", id, "Mac example"))
