@@ -336,13 +336,38 @@ public struct BridgeStatus: Equatable, Sendable {
         heldPlan = nil
         status.held = 0
         if !plan.mergeTitles.isEmpty || !plan.mergeNotes.isEmpty {
-            let fork = try document.fork(at: shadow.heads)
+            let historical = try document.fork(at: shadow.heads)
+            let base = try historical.snapshot()
+            let fork: TodoDocument
+            let destination: TodoDocument
+            if plan.mergeTitles.contains(where: { base.todos[$0]?.title != shadow.snapshot.todos[$0]?.title })
+                || plan.mergeNotes.contains(where: { base.todos[$0]?.notes != shadow.snapshot.todos[$0]?.notes })
+            {
+                // Failed writes leave the peer ahead of the last Apple text.
+                // Recreate both sides of the three-way merge on that common
+                // text. Only the resulting strings go into the live branch.
+                let ancestor = try TodoDocument()
+                var common = DocumentSnapshot()
+                for id in plan.mergeTitles.union(plan.mergeNotes) {
+                    common.todos[id] = shadow.snapshot.todos[id]
+                }
+                try ancestor.write(common)
+                fork = try ancestor.fork()
+                destination = try ancestor.fork()
+                try destination.edit { state in
+                    for id in plan.mergeTitles { state.todos[id]?.title = remote.todos[id]!.title }
+                    for id in plan.mergeNotes { state.todos[id]?.notes = remote.todos[id]!.notes }
+                }
+            } else {
+                fork = historical
+                destination = branch
+            }
             try fork.edit { state in
                 for id in plan.mergeTitles { state.todos[id]?.title = apple.todos[id]!.title }
                 for id in plan.mergeNotes { state.todos[id]?.notes = apple.todos[id]!.notes }
             }
-            try branch.merge(fork)
-            let merged = try branch.snapshot()
+            try destination.merge(fork)
+            let merged = try destination.snapshot()
             for id in plan.mergeTitles where plan.target.todos[id] != nil {
                 plan.target.todos[id]?.title = merged.todos[id]!.title
             }

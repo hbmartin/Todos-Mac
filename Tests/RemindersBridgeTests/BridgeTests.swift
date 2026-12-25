@@ -221,6 +221,27 @@ import TodoModel
         #expect(try document.snapshot().todos.count == fake.rows.count)
     }
 
+    @Test func concurrentTextAfterRetry() async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        let document = try TodoDocument()
+        let store = ShadowStore(url: file)
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        let item = TodoItem(title: "milk", listId: "inbox")
+        fake.rows = [AppleItem(identifier: "apple", item: item)]
+        bridge.toggles["inbox"] = true
+        try await bridge.pass()
+        fake.rejected = [item.id]
+        try document.edit { $0.todos[item.id]?.title = "Buy milk" }
+        try await bridge.pass()
+        fake.rows[0].item.title = "milk today"
+        fake.rejected = []
+        let restarted = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        try await restarted.pass()
+        #expect(fake.rows[0].item.title == "Buy milk today")
+        #expect(try document.snapshot().todos[item.id]?.title == "Buy milk today")
+    }
+
     @Test func concurrentTextThenUnlink() async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
