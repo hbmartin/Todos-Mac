@@ -121,7 +121,7 @@ enum BridgeError: Error {
         if previous.notes != item.notes { reminder.notes = item.notes }
         if previous.priority != item.priority { reminder.priority = [0, 9, 5, 1][item.priority.rawValue] }
         if previous.due != item.due {
-            if let old = previous.due?.components, old.hour != nil {
+            if let old = reminder.dueDateComponents, old.hour != nil {
                 for alarm in reminder.alarms ?? []
                 where alarm.absoluteDate == old.date && alarm.absoluteDate != nil {
                     reminder.removeAlarm(alarm)
