@@ -4,6 +4,17 @@ import TodoDocument
 import TodoModel
 
 struct DocumentTests {
+    @Test func recoversAfterInvalidVersion() async throws {
+        let doc = try TodoDocument()
+        var stream = doc.snapshots().makeAsyncIterator()
+        _ = try await stream.next()
+        try doc.raw.put(obj: .ROOT, key: "schemaVersion", value: .Int(2))
+        try await Task.sleep(for: .milliseconds(50))
+        try doc.raw.put(obj: .ROOT, key: "schemaVersion", value: .Int(1))
+        let repaired = try await stream.next()
+        #expect(repaired == DocumentSnapshot())
+    }
+
     @Test func roundTripAndIdempotence() throws {
         let doc = try TodoDocument()
         let list = TodoList(name: "Home", createdAt: Date(timeIntervalSince1970: 100))

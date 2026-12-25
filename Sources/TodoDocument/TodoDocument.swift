@@ -47,8 +47,9 @@ public final class TodoDocument: Sendable {
         AsyncThrowingStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
             let subscription = raw.objectDidChange.prepend(()).receive(on: DispatchQueue.main)
                 .map { self.heads }.removeDuplicates().sink { _ in
-                    do { continuation.yield(try self.fork().snapshot()) } catch {
-                        continuation.finish(throwing: error)
+                    // The bridge reports invalid data. Keep observing for a repaired revision.
+                    if let snapshot = try? self.fork().snapshot() {
+                        continuation.yield(snapshot)
                     }
                 }
             continuation.onTermination = { _ in subscription.cancel() }
