@@ -82,6 +82,13 @@ struct LANTests {
         #expect(store.deviceID(for: "Bearer " + token) == nil)
     }
 
+    @Test func pairingWindowExpiryAndPadding() {
+        #expect(PairingWindow.Window(code: 42).pin == "000042")
+        let window = PairingWindow()
+        window.open(now: .now.advanced(by: .seconds(-120)))
+        #expect(window.current == nil)
+    }
+
     @Test func certificateSelectsMatchingKey() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(newID())
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -168,5 +175,36 @@ struct PairingTests {
         #expect(try await other.issue().hasSuffix("&port=\(fallback)"))
         await first.stop()
         await other.stop()
+    }
+}
+
+struct CredentialTests {
+    @Test func migrationFailureAndRestart() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(newID())
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("devices.json")
+        let original = try PairingStore(directory: directory)
+        let header = "Bearer " + (try original.issue())
+        let id = try #require(original.deviceID(for: header))
+        let saved = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
+        let legacy = try JSONSerialization.data(withJSONObject: saved["active"]!)
+        try legacy.write(to: file)
+        let migrated = try PairingStore(directory: directory)
+        #expect(migrated.authorization(for: header) == .active(id))
+        try FileManager.default.removeItem(at: file)
+        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
+        #expect(throws: (any Error).self) { try migrated.update(id, nil) }
+        #expect(migrated.authorization(for: header) == .active(id))
+        try FileManager.default.removeItem(at: file)
+        try migrated.update(id, nil)
+        let restarted = try PairingStore(directory: directory)
+        #expect(restarted.authorization(for: header) == .revoked)
+        #expect(restarted.devices.isEmpty)
+        #expect(restarted.authorization(for: "Bearer unknown") == .unknown)
+        var invalid = saved
+        invalid["revoked"] = Array((saved["active"] as! [String: String]).values)
+        try JSONSerialization.data(withJSONObject: invalid).write(to: file)
+        #expect(throws: (any Error).self) { try PairingStore(directory: directory) }
     }
 }

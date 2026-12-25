@@ -43,9 +43,13 @@ public struct DueDate: RawRepresentable, Codable, Equatable, Sendable {
         var value = String(format: "%04d-%02d-%02d", year, month, day)
         if let hour = date.hour {
             value += String(format: "T%02d:%02d", hour, date.minute ?? 0)
-            if let zone = date.timeZone, zone.identifier.contains("/"),
-                TimeZone.knownTimeZoneIdentifiers.contains(zone.identifier) {
-                value += "[\(zone.identifier)]"
+            // Foundation folds UTC into GMT and omits IANA links (US/Pacific,
+            // Etc/UTC) from knownTimeZoneIdentifiers. Match Android's region rule.
+            if let zone = date.timeZone {
+                let id = zone.identifier == "GMT" ? "Etc/UTC" : zone.identifier
+                if id.contains("/"), !id.hasPrefix("SystemV/"), TimeZone(identifier: id) != nil {
+                    value += "[\(id)]"
+                }
             }
         }
         self.init(rawValue: value)

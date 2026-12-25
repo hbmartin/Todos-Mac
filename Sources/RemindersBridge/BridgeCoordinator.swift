@@ -29,8 +29,16 @@ struct ShadowStore {
 }
 
 public struct BridgeStatus: Equatable, Sendable {
+    public fileprivate(set) var healthy = false
     public var mode = "Waiting for access"
     public var diagnostics = ""
+    public var fallbackReason: String? {
+        guard mode.hasPrefix("EventKit-only") else { return nil }
+        if mode.contains("waiting for access") { return "Waiting for access" }
+        if mode.contains("No Reminders stores") { return "No stores found" }
+        if mode.contains("Cannot watch WAL") { return "Transaction watch failed" }
+        return "Transaction history unavailable"
+    }
     public var lists: [AppleList] = []
     public var enabled: Set<String> = []
     public var held = 0
@@ -89,6 +97,10 @@ public struct BridgeStatus: Equatable, Sendable {
     }
 
     public func start() {
+        if let eventKit = gateway as? EventKitGateway, !eventKit.authorized {
+            failure(BridgeError.access)
+            return
+        }
         watcher.start(gateway: gateway) { [weak self] in self?.schedule(historyOnly: true) }
         if jobs.isEmpty {
             jobs.append(
@@ -125,7 +137,11 @@ public struct BridgeStatus: Equatable, Sendable {
     }
 
     private func failure(_ error: Error) {
-        if case BridgeError.incompleteSnapshot = error {
+        status.healthy = false
+        rejectionUntil = .distantPast
+        if case BridgeError.access = error {
+            status.error = "Allow full Reminders access in Privacy & Security, then refresh."
+        } else if case BridgeError.incompleteSnapshot = error {
             status.error = "Reminders unavailable. Restore access or disable unavailable lists to resume sync."
         } else {
             status.error = String(describing: error)
@@ -145,7 +161,7 @@ public struct BridgeStatus: Equatable, Sendable {
                 scheduled = false
                 let walOnly = self.historyOnly
                 self.historyOnly = true
-                do { try await pass(historyOnly: walOnly) } catch { failure(error) }
+                try? await pass(historyOnly: walOnly) // pass reports failures to both observers.
             }
         }
     }
@@ -186,6 +202,14 @@ public struct BridgeStatus: Equatable, Sendable {
     }
 
     func pass(historyOnly: Bool = false) async throws {
+        do { try await reconcile(historyOnly: historyOnly) }
+        catch {
+            failure(error)
+            throw error
+        }
+    }
+
+    private func reconcile(historyOnly: Bool) async throws {
         let hasHistory = history()
         if historyOnly && !hasHistory { return }
         let calendars = try gateway.calendars()
@@ -317,6 +341,7 @@ public struct BridgeStatus: Equatable, Sendable {
             else {
                 heldItems = affected
                 heldPlan = plan
+                status.healthy = false
                 status.held = plan.deletionCount
                 changed(status)
                 return
@@ -418,6 +443,8 @@ public struct BridgeStatus: Equatable, Sendable {
         status.enabled = Set(shadow.calendars.values)
         status.lists = try gateway.calendars()
         status.lastSync = Date()
+        status.healthy = retry.errors.isEmpty && retry.items.isEmpty && retry.lists.isEmpty
+            && shadow.pending.isEmpty && shadow.pendingLists.isEmpty && shadow.unlinking.isEmpty
         if let first = retry.errors.first {
             status.error = "Reminders rejected \(retry.errors.count) change(s), retrying: " + first
             rejectionUntil = Date().addingTimeInterval(30)

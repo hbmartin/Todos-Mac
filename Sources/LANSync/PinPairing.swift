@@ -2,13 +2,17 @@ import CryptoKit
 import Foundation
 import OpenSSL
 
-// The upgrade callback runs on a Network queue. All challenge state and
-// credential issuance stay on the repo actor.
+// A replacement window invalidates every earlier challenge.
 final class PairingWindow: @unchecked Sendable {
     struct Window {
         let id = UUID()
-        let pin = String(format: "%06d", Int.random(in: 0..<1_000_000))
-        let deadline = ContinuousClock.now.advanced(by: .seconds(120))
+        let pin: String
+        let deadline: ContinuousClock.Instant
+
+        init(code: Int = Int.random(in: 0..<1_000_000), now: ContinuousClock.Instant = .now) {
+            pin = String(format: "%06d", code)
+            deadline = now.advanced(by: .seconds(120))
+        }
         var failures = 0
     }
     private let lock = NSLock()
@@ -21,7 +25,7 @@ final class PairingWindow: @unchecked Sendable {
         }
     }
 
-    func open() { lock.withLock { window = Window() } }
+    func open(now: ContinuousClock.Instant = .now) { lock.withLock { window = Window(now: now) } }
     func close() { lock.withLock { window = nil } }
     func reject(_ id: UUID) {
         lock.withLock {

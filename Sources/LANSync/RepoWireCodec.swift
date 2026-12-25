@@ -3,6 +3,13 @@ import Foundation
 import PotentCBOR
 
 enum RepoWireCodec {
+    static func bridge(document: String, healthy: Bool) throws -> Data {
+        try CBOREncoder().encode([
+            "type": "todos-bridge-v1", "documentId": document,
+            "state": healthy ? "healthy" : "attention",
+        ])
+    }
+
     static func decode(_ bytes: Data) throws -> SyncV1Msg {
         let map = try CBORSerialization.cbor(from: bytes)
         guard let type = map["type"]?.utf8StringValue, let sender = map["senderId"]?.utf8StringValue,

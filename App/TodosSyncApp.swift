@@ -76,8 +76,21 @@ import SwiftUI
                 return SMAppService.mainApp.status == .enabled
             }, enabled: SMAppService.mainApp.status == .enabled)
         controller = menu
-        bridge.changed = { [weak menu] in menu?.update($0) }
-        if gateway.authorized { bridge.start() }
+        // One consumer preserves rapid transitions across the actor boundary.
+        let health = AsyncStream<Bool>.makeStream()
+        bridge.changed = { [weak menu] status in
+            menu?.update(status)
+            health.continuation.yield(status.healthy)
+        }
+        Task {
+            for await healthy in health.stream { await host.setBridgeHealthy(healthy) }
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak bridge] _ in
+            Task { @MainActor in bridge?.start() }
+        }
+        bridge.start()
         Task {
             do {
                 for try await snapshot in host.document.snapshots() {
@@ -90,7 +103,8 @@ import SwiftUI
             let pairing = status.map { String(format: "PIN %@   %d:%02d", $0.pin, $0.seconds / 60, $0.seconds % 60) }
             let warning = await host.warning
             let message = await host.failure?.localizedDescription ?? warning
-            await menu.update(peers: host.peers, devices: host.pairing.devices, pairing: pairing, message: message)
+            await menu.update(peers: host.peers, devices: host.pairing.devices, pairing: pairing, message: message,
+                storageFailure: host.storageFailure)
             try await Task.sleep(for: .seconds(1))
         }
     }

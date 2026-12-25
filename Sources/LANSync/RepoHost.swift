@@ -1,3 +1,4 @@
+import Network
 import Automerge
 import AutomergeRepo
 import Foundation
@@ -42,6 +43,25 @@ import TodoModel
     }
 }
 
+@AutomergeRepo final class Checkpoint {
+    let url: URL
+    private(set) var failure: String?
+
+    init(directory: URL) {
+        url = directory.appendingPathComponent("checkpoint")
+    }
+
+    func save(_ document: TodoDocument) throws {
+        do {
+            try document.raw.fork().save().write(to: url, options: .atomic)
+            failure = nil
+        } catch {
+            failure = "Could not save edits. Check available disk space and permissions."
+            throw error
+        }
+    }
+}
+
 @AutomergeRepo public final class RepoHost {
     private let repo: Repo
     private let listener: WebSocketListenerProvider?
@@ -49,12 +69,17 @@ import TodoModel
     private nonisolated let live: TodoDocument
     public nonisolated var document: TodoDocument.Reader { live.reader }
     public nonisolated let pairing: PairingStore
-    private nonisolated let checkpointURL: URL
+    private let storage: Checkpoint
     public var peers: Int { listener?.peeredConnections.count ?? 0 }
     public var port: UInt16? { listener?.port }
     public var failure: Error? { startupError ?? listener?.failure }
 
-    public private(set) var warning: String?
+    private var identityWarning: String?
+    public var warning: String? {
+        let warnings = [identityWarning, listener?.warning].compactMap { $0 }
+        return warnings.isEmpty ? nil : warnings.joined(separator: " ")
+    }
+    public var storageFailure: String? { storage.failure }
     public var pairingStatus: (pin: String, seconds: Int)? {
         guard let current = listener?.window.current else { return nil }
         return (current.pin, Int(ContinuousClock.now.duration(to: current.deadline).components.seconds) + 1)
@@ -63,42 +88,64 @@ import TodoModel
     public func openPairing() throws {
         if let failure { throw failure }
         guard let listener, listener.port != nil else { throw LANError.disconnected }
+        listener.closePairing()
         listener.window.open()
     }
 
-    public func closePairing() { listener?.window.close() }
+    public func closePairing() { listener?.closePairing() }
 
-    public init(directory: URL, ephemeral: Bool = false, preferredPort: UInt16 = 47321) async throws {
+    public convenience init(directory: URL, ephemeral: Bool = false, preferredPort: UInt16 = 47321) async throws {
+        try await self.init(directory: directory, ephemeral: ephemeral, preferredPort: preferredPort,
+            identityTag: Data("com.hbmartin.TodosSync.tls".utf8))
+    }
+
+    init(directory: URL, ephemeral: Bool, preferredPort: UInt16, identityTag: Data) async throws {
         try FileManager.default.createDirectory(
             at: directory, withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700])
         let file = directory.appendingPathComponent("document-id")
-        checkpointURL = directory.appendingPathComponent("checkpoint")
+        storage = Checkpoint(directory: directory)
         let exists = FileManager.default.fileExists(atPath: file.path)
         // An empty replacement document could turn a storage failure into deletes.
-        if !exists && FileManager.default.fileExists(atPath: directory.appendingPathComponent("shadow.json").path)
-        {
+        if !exists && ["shadow.json", "checkpoint", "devices.json"].contains(where: {
+            FileManager.default.fileExists(atPath: directory.appendingPathComponent($0).path)
+        }) {
             throw LANError.storage
         }
         guard let id = exists ? DocumentId(try String(contentsOf: file, encoding: .utf8)) : DocumentId() else {
             throw LANError.storage
         }
-        pairing = try PairingStore(directory: directory)
         do {
-            let identity = try TLSIdentityStore(directory: directory, ephemeral: ephemeral)
-            listener = WebSocketListenerProvider(
-                document: id.id, pairing: pairing, identity: identity, checkpointURL: checkpointURL)
+            pairing = try PairingStore(directory: directory)
         } catch {
+            pairing = PairingStore()
+            startupError = NSError(domain: "TodosSync.LAN", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "LAN unavailable. Repair the pairing store and restart Todos Sync.",
+                NSUnderlyingErrorKey: error,
+            ])
+        }
+        if startupError != nil {
             listener = nil
-            startupError = NSError(
-                domain: "TodosSync.LAN", code: 1,
-                userInfo: [NSLocalizedDescriptionKey:
-                    "LAN unavailable. Check Keychain access and restart Todos Sync.", NSUnderlyingErrorKey: error])
+        } else {
+            do {
+                let identity = try TLSIdentityStore(directory: directory, ephemeral: ephemeral, tag: identityTag)
+                if !ephemeral && identity.generatedIdentity && !pairing.devices.isEmpty {
+                    identityWarning = "The Mac’s TLS identity changed. Revoke previous pairings and pair devices again."
+                }
+                listener = WebSocketListenerProvider(
+                    document: id.id, pairing: pairing, identity: identity, storage: storage)
+            } catch {
+                listener = nil
+                startupError = NSError(
+                    domain: "TodosSync.LAN", code: 1,
+                    userInfo: [NSLocalizedDescriptionKey:
+                        "LAN unavailable. Check Keychain access and restart Todos Sync.", NSUnderlyingErrorKey: error])
+            }
         }
         repo = Repo(sharePolicy: .agreeable, storage: Files(directory: directory, id: id.id),
             networks: [])
         if exists {
-            let saved = try Document(Data(contentsOf: checkpointURL))
+            let saved = try Document(Data(contentsOf: storage.url))
             let handle = try await repo.find(id: id)
             try handle.doc.merge(other: saved)
             live = try TodoDocument(handle.doc)
@@ -115,30 +162,29 @@ import TodoModel
             return try self.issue(name: name)
         }
         do { try await listener?.connect(to: preferredPort) }
-        catch {
-            do {
-                try await listener?.connect(to: 0)
-                if let port { warning = "Port \(preferredPort) unavailable. Use port \(port) for VPN sync." }
-            } catch { startupError = error }
-        }
+        catch { startupError = error }
     }
 
     public func edit(
         editingDueFor dueID: String? = nil, _ change: @Sendable (inout DocumentSnapshot) throws -> Void
     ) throws {
-        try live.edit(editingDueFor: dueID, change)
-        try checkpoint()
-        listener?.flush()
+        let branch = try live.fork()
+        try branch.edit(editingDueFor: dueID, change)
+        try publish(branch)
     }
 
     public func publish(_ branch: TodoDocument) throws {
-        try live.merge(branch)
-        try checkpoint()
+        // Preserve the bridge's original branch as its reconciliation base.
+        let candidate = try live.fork()
+        try candidate.merge(branch)
+        _ = try candidate.snapshot()
+        try storage.save(candidate)
+        try live.merge(candidate)
         listener?.flush()
     }
 
     public func checkpoint() throws {
-        try live.raw.fork().save().write(to: checkpointURL, options: .atomic)
+        try storage.save(live)
     }
 
     public func issue(name: String = "CLI") throws -> String {
@@ -151,8 +197,10 @@ import TodoModel
 
     public func revoke(_ id: String) async throws {
         try pairing.update(id, nil)
-        await listener?.dropConnections()
+        listener?.revoke(id)
     }
+
+    public func setBridgeHealthy(_ healthy: Bool) { listener?.setHealthy(healthy) }
 
     public func stop() async { await listener?.disconnect() }
 }

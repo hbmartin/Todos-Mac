@@ -12,6 +12,7 @@ private func hex(_ bytes: some Sequence<UInt8>) -> String {
 struct TLSIdentityStore {
     let identity: SecIdentity
     let fingerprint: String
+    let generatedIdentity: Bool
 
     private static func matchingKey(for certificate: SecCertificate, tag: Data) throws -> SecKey? {
         guard let publicKey = SecCertificateCopyKey(certificate),
@@ -49,9 +50,11 @@ struct TLSIdentityStore {
             let stored = SecCertificateCreateWithData(nil, try Data(contentsOf: file) as CFData),
             let matching = try Self.matchingKey(for: stored, tag: tag)
         {
+            generatedIdentity = false
             key = matching
             certificate = stored
         } else {
+            generatedIdentity = true
             let attributes: [CFString: Any] = [
                 kSecAttrKeyType: kSecAttrKeyTypeECSECPrimeRandom, kSecAttrKeySizeInBits: 256,
                 kSecPrivateKeyAttrs: [kSecAttrIsPermanent: !ephemeral, kSecAttrApplicationTag: tag]
@@ -80,15 +83,45 @@ struct TLSIdentityStore {
 
 public final class PairingStore: @unchecked Sendable {
     private let lock = NSLock()
-    private let file: URL
-    private var hashes: [String: String]
-    public var devices: [String] { lock.withLock { hashes.keys.sorted() } }
+    private let file: URL?
+
+    // A malformed store must disable LAN access without replacing credentials.
+    init() { file = nil }
+    private struct Records: Codable {
+        var version = 2
+        var active: [String: String] = [:]
+        var revoked: Set<String> = []
+
+        func validate() throws {
+            let hashes = Set(active.values)
+            guard version == 2, hashes.count == active.count, hashes.isDisjoint(with: revoked),
+                active.keys.allSatisfy({ !$0.isEmpty && $0.utf8.allSatisfy { (33...126).contains($0) } }),
+                hashes.union(revoked).allSatisfy({ digest in
+                    digest.utf8.count == 64 && digest.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+                })
+            else { throw LANError.storage }
+        }
+    }
+
+    enum Authorization: Equatable {
+        case active(String), revoked, unknown
+    }
+
+    private var records = Records()
+    public var devices: [String] { lock.withLock { records.active.keys.sorted() } }
 
     public init(directory: URL) throws {
-        file = directory.appendingPathComponent("devices.json")
-        hashes =
-            FileManager.default.fileExists(atPath: file.path)
-            ? try JSONDecoder().decode([String: String].self, from: Data(contentsOf: file)) : [:]
+        let file = directory.appendingPathComponent("devices.json")
+        self.file = file
+        guard FileManager.default.fileExists(atPath: file.path) else { return }
+        let bytes = try Data(contentsOf: file)
+        let decoder = JSONDecoder()
+        if let legacy = try? decoder.decode([String: String].self, from: bytes) {
+            records.active = legacy
+        } else {
+            records = try decoder.decode(Records.self, from: bytes)
+        }
+        try records.validate()
     }
 
     func issue(name: String = "CLI") throws -> String {
@@ -101,16 +134,33 @@ public final class PairingStore: @unchecked Sendable {
 
     func update(_ id: String, _ hash: String?) throws {
         try lock.withLock {
-            var updated = hashes
-            updated[id] = hash
+            guard let file else { throw LANError.storage }
+            var updated = records
+            if let hash {
+                guard updated.active[id] == nil else { throw LANError.pairing }
+                updated.active[id] = hash
+            } else if let retired = updated.active.removeValue(forKey: id) {
+                updated.revoked.insert(retired)
+            } else {
+                return
+            }
+            try updated.validate()
             try JSONEncoder().encode(updated).write(to: file, options: .atomic)
-            hashes = updated
+            records = updated
+        }
+    }
+
+    func authorization(for header: String?) -> Authorization {
+        guard let header, header.hasPrefix("Bearer ") else { return .unknown }
+        let hash = hex(SHA256.hash(data: Data(header.dropFirst(7).utf8)))
+        return lock.withLock {
+            if let id = records.active.first(where: { $0.value == hash })?.key { return .active(id) }
+            return records.revoked.contains(hash) ? .revoked : .unknown
         }
     }
 
     func deviceID(for header: String?) -> String? {
-        guard let header, header.hasPrefix("Bearer ") else { return nil }
-        let hash = hex(SHA256.hash(data: Data(header.dropFirst(7).utf8)))
-        return lock.withLock { hashes.first { $0.value == hash }?.key }
+        guard case .active(let id) = authorization(for: header) else { return nil }
+        return id
     }
 }

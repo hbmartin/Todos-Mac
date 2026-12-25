@@ -44,6 +44,7 @@ struct Todos {
         var peers = 0
         var devices: [String] = []
         var pairing: String?
+        var storageFailure: String?
         var networkMessage: String?
         var login = false
         var error: String?
@@ -57,7 +58,7 @@ struct Todos {
         case binding(BindingAction<State>)
         case snapshot(DocumentSnapshot)
         case status(BridgeStatus)
-        case network(Int, [String], String?, String?)
+        case network(Int, [String], String?, String?, String?)
         case addTodoButtonTapped
         case sortCompletedTodos
         case todos(IdentifiedActionOf<Todo>)
@@ -106,7 +107,7 @@ struct Todos {
                 }
             case .addTodoButtonTapped:
                 let title = state.quickAdd.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !title.isEmpty, !state.selection.isEmpty else { return .none }
+                guard !title.isEmpty, state.lists.contains(where: { $0.id == state.selection }) else { return .none }
                 state.quickAdd = ""
                 return write(
                     .add(TodoItem(id: uuid().uuidString.lowercased(), title: title, listId: state.selection)))
@@ -128,7 +129,8 @@ struct Todos {
                     await send(.failure(error.localizedDescription))
                 }
             case .status(let status): state.bridge = status
-            case .network(let peers, let devices, let pairing, let message):
+            case .network(let peers, let devices, let pairing, let message, let storageFailure):
+                state.storageFailure = storageFailure
                 state.pairing = pairing
                 state.networkMessage = message
                 state.peers = peers

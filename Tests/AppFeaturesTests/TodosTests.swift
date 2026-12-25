@@ -13,9 +13,27 @@ import TodoModel
         Todos(mutate: write, bridge: { _ in }, lan: { _ in }, login: { $0 })
     }
 
+    @Test func blankQuickAddAndDraftAcrossSnapshot() async {
+        var item = TodoItem(title: "One", listId: list.id)
+        let initial = Todos.State(selection: list.id, quickAdd: "  \n", lists: [list],
+            todos: [.init(item: item, draft: "Editing")])
+        let store = TestStore(initialState: initial) {
+            reducer { _ in Issue.record("Unexpected write") }
+        }
+        await store.send(.addTodoButtonTapped)
+        var snapshot = DocumentSnapshot()
+        item.title = "Remote"
+        snapshot.lists[list.id] = list
+        snapshot.todos[item.id] = item
+        await store.send(.snapshot(snapshot)) {
+            $0.todos[id: item.id]?.item = item
+        }
+        #expect(store.state.todos[id: item.id]?.draft == "Editing")
+    }
+
     @Test func add() async {
         var changes: [Mutation] = []
-        let store = TestStore(initialState: Todos.State(selection: list.id, quickAdd: " Buy milk ")) {
+        let store = TestStore(initialState: Todos.State(selection: list.id, quickAdd: " Buy milk ", lists: [list])) {
             reducer { changes.append($0) }
         } withDependencies: {
             $0.uuid = .incrementing
@@ -77,7 +95,12 @@ import TodoModel
         Mutation.due(item.id, DueDate(rawValue: "2026-05-02")).apply(to: &state)
         #expect(state.todos[item.id]?.priority == .medium)
         #expect(state.todos[item.id]?.due?.rawValue == "2026-05-02")
+        Mutation.complete(item.id, true).apply(to: &state)
+        let completed = state
+        Mutation.complete(item.id, true).apply(to: &state)
+        #expect(completed == state)
         Mutation.delete(item.id).apply(to: &state)
+        Mutation.title(item.id, "Delayed").apply(to: &state)
         #expect(state.todos.isEmpty)
     }
 }
