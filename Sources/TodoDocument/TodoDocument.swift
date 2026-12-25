@@ -130,12 +130,12 @@ public final class TodoDocument: Sendable {
     }
 
     // Build the whole mutation on an isolated branch so observers never see half a row.
-    public func edit(_ change: (inout DocumentSnapshot) throws -> Void) throws {
+    public func edit(editingDueFor dueID: String? = nil, _ change: (inout DocumentSnapshot) throws -> Void) throws {
         let branch = try fork()
         let original = try branch.snapshot()
         var target = original
         try change(&target)
-        try branch.write(target, original: original)
+        try branch.write(target, original: original, editingDueFor: dueID)
         try merge(branch)
     }
 
@@ -143,7 +143,9 @@ public final class TodoDocument: Sendable {
         try write(state, original: nil)
     }
 
-    private func write(_ state: DocumentSnapshot, original: DocumentSnapshot?) throws {
+    private func write(
+        _ state: DocumentSnapshot, original: DocumentSnapshot?, editingDueFor dueID: String? = nil
+    ) throws {
         let lists = try raw.object(.ROOT, "lists")
         for key in raw.keys(obj: lists) where state.lists[key] == nil { try raw.delete(obj: lists, key: key) }
         for list in state.lists.values {
@@ -165,7 +167,7 @@ public final class TodoDocument: Sendable {
             // Preserve unparseable values across unrelated edits until the bridge
             // can recover the date from the last synchronized Apple snapshot.
             let previous = original?.todos[item.id]
-            if previous == nil || previous?.due != item.due {
+            if item.id == dueID || previous == nil || previous?.due != item.due {
                 try raw.assign(row, "due", item.due.map { .String($0.rawValue) } ?? .Null)
             }
             try raw.assign(row, "priority", .Int(Int64(item.priority.rawValue)))

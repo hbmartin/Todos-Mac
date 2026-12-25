@@ -98,8 +98,10 @@ import TodoModel
         catch { startupError = error }
     }
 
-    public func edit(_ change: @Sendable (inout DocumentSnapshot) throws -> Void) throws {
-        try live.edit(change)
+    public func edit(
+        editingDueFor dueID: String? = nil, _ change: @Sendable (inout DocumentSnapshot) throws -> Void
+    ) throws {
+        try live.edit(editingDueFor: dueID, change)
         try checkpoint()
     }
 

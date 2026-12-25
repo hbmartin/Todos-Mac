@@ -40,7 +40,9 @@ import SwiftUI
             publish: { try await host.publish($0) })
         let menu = MenuController(
             mutate: { mutation in
-                try await host.edit { mutation.apply(to: &$0) }
+                let dueID: String?
+                if case .due(let id, _) = mutation { dueID = id } else { dueID = nil }
+                try await host.edit(editingDueFor: dueID) { mutation.apply(to: &$0) }
             },
             bridge: { command in
                 switch command {
