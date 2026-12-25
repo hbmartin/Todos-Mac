@@ -479,3 +479,44 @@ extension LoopbackTests {
         Issue.record("Missing delivery confirmation")
     }
 }
+
+extension LoopbackTests {
+    @Test(.timeLimit(.minutes(1)))
+    func completedWritesReleaseCapacityDuringBurst() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(newID())
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let host = try await RepoHost(directory: directory, ephemeral: true, preferredPort: 0)
+        let link = try await host.issue()
+        let fields = Dictionary(uniqueKeysWithValues: URLComponents(string: link)!.queryItems!.map {
+            ($0.name, $0.value!)
+        })
+        let session = URLSession(configuration: .ephemeral, delegate: Pin(fields["fingerprint"]!), delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        var request = URLRequest(url: URL(string: "wss://127.0.0.1:\(fields["port"]!)/")!)
+        request.setValue("Bearer " + fields["secret"]!, forHTTPHeaderField: "Authorization")
+        request.setValue("reminders-v1", forHTTPHeaderField: "X-Todos-Features")
+        var sockets = [URLSessionWebSocketTask]()
+        for _ in 0..<3 {
+            let socket = session.webSocketTask(with: request)
+            socket.resume()
+            try await socket.send(.data(RepoWireCodec.encode(.join(.init(senderId: newID())))))
+            for _ in 0..<3 { _ = try await socket.receive() } // peer, health, initial sync
+            sockets.append(socket)
+        }
+
+        // Keep the repo actor busy while Network.framework processes sends.
+        @AutomergeRepo func broadcast() {
+            for i in 0..<300 { host.setBridgeHealthy(i.isMultiple(of: 2)) }
+        }
+        await broadcast()
+        try #require(await host.peers == 3)
+        for socket in sockets {
+            for i in 0..<300 {
+                guard case .data(let bytes) = try await socket.receive() else { throw LANError.protocolViolation }
+                let report = try CBORDecoder().decode([String: String].self, from: bytes)
+                try #require(report["state"] == (i.isMultiple(of: 2) ? "healthy" : "attention"))
+            }
+        }
+        await host.stop()
+    }
+}
