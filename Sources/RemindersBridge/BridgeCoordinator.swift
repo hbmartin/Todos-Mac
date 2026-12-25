@@ -1,0 +1,378 @@
+import EventKit
+import Foundation
+import SyncEngine
+import TodoDocument
+import TodoModel
+
+struct Shadow: Codable {
+    var snapshot = DocumentSnapshot()
+    var heads = Data()
+    var calendars: [String: String] = [:]
+    var identifiers: [String: String] = [:]
+    var linked: [String: Date] = [:]
+    var marks: [String: Int64] = [:]
+    var rows: [String: String] = [:]
+    var unlinking: Set<String> = []
+    var existingLists: [String: Set<String>] = [:]
+    var existingItems: [String: Set<String>] = [:]
+    var pending: [String: TodoItem] = [:]
+    var pendingLists: [String: String] = [:]
+}
+
+struct ShadowStore {
+    let url: URL
+    func load() throws -> Shadow {
+        guard FileManager.default.fileExists(atPath: url.path) else { return Shadow() }
+        return try JSONDecoder().decode(Shadow.self, from: Data(contentsOf: url))
+    }
+    func save(_ shadow: Shadow) throws { try JSONEncoder().encode(shadow).write(to: url, options: .atomic) }
+}
+
+public struct BridgeStatus: Equatable, Sendable {
+    public var mode = "Waiting for access"
+    public var diagnostics = ""
+    public var lists: [AppleList] = []
+    public var enabled: Set<String> = []
+    public var held = 0
+    public var lastSync: Date?
+    public var error: String?
+    public init() {}
+}
+
+@MainActor public final class BridgeCoordinator {
+    let gateway: RemindersGateway
+    let document: TodoDocument
+    let store: ShadowStore
+    let watcher = ReminderStoreWatcher()
+    let checkpoint: () throws -> Void
+    var shadow: Shadow
+    var running = false
+    var scheduled = false
+    private var historyOnly = true
+    var toggles: [String: Bool] = [:]
+    var heldPlan: Plan?
+    var heldItems = Set<String>()
+    var decision: Bool?
+    var jobs = [Task<Void, Never>]()
+    public private(set) var status = BridgeStatus()
+    public var changed: (BridgeStatus) -> Void = { _ in }
+
+    public convenience init(
+        gateway: EventKitGateway, document: TodoDocument, directory: URL,
+        checkpoint: @escaping () throws -> Void
+    ) throws {
+        try self.init(
+            gateway: gateway, document: document,
+            store: ShadowStore(url: directory.appendingPathComponent("shadow.json")), checkpoint: checkpoint)
+    }
+
+    init(
+        gateway: RemindersGateway, document: TodoDocument, store: ShadowStore,
+        checkpoint: @escaping () throws -> Void = {}
+    ) throws {
+        self.gateway = gateway
+        self.document = document
+        self.store = store
+        self.checkpoint = checkpoint
+        shadow = try store.load()
+    }
+
+    public func start() {
+        watcher.start(gateway: gateway) { [weak self] in self?.schedule(historyOnly: true) }
+        if jobs.isEmpty {
+            jobs.append(
+                Task { [weak self] in
+                    for await _ in NotificationCenter.default.notifications(named: .EKEventStoreChanged) {
+                        self?.schedule()
+                    }
+                })
+            jobs.append(
+                Task { [weak self, document] in
+                    do {
+                        for try await _ in document.snapshots() { self?.schedule() }
+                    } catch { self?.failure(error) }
+                })
+            jobs.append(
+                Task { [weak self] in
+                    while let self {
+                        try? await Task.sleep(for: .seconds(60))
+                        self.schedule()
+                    }
+                })
+        }
+        schedule()
+    }
+
+    public func toggle(_ id: String, enabled: Bool) {
+        toggles[id] = enabled
+        schedule()
+    }
+
+    public func resolve(apply: Bool) {
+        decision = apply
+        schedule()
+    }
+
+    private func failure(_ error: Error) {
+        status.error = String(describing: error)
+        changed(status)
+    }
+
+    func schedule(historyOnly: Bool = false) {
+        self.historyOnly = self.historyOnly && historyOnly
+        scheduled = true
+        guard !running else { return }
+        running = true
+        Task {
+            defer { running = false }
+            while scheduled {
+                try? await Task.sleep(for: .milliseconds(250))
+                scheduled = false
+                let walOnly = self.historyOnly
+                self.historyOnly = true
+                do { try await pass(historyOnly: walOnly) } catch { failure(error) }
+            }
+        }
+    }
+
+    private func finishUnlinks() throws {
+        for id in shadow.unlinking {
+            try document.edit { $0.unlink(id) }
+            try checkpoint()
+            for item in shadow.snapshot.todos.values where item.listId == id {
+                shadow.identifiers[item.id] = nil
+            }
+            shadow.snapshot.unlink(id)
+            shadow.calendars[id] = nil
+            shadow.linked[id] = nil
+            shadow.unlinking.remove(id)
+            try store.save(shadow)
+        }
+    }
+
+    private func history() -> Bool {
+        var changed = false
+        do {
+            for probe in watcher.probes {
+                let file = probe.url.lastPathComponent
+                let batch = try probe.read(after: shadow.marks[file] ?? 0)
+                if !batch.changed.isEmpty || batch.mark != shadow.marks[file] { changed = true }
+                shadow.marks[file] = batch.mark
+                shadow.rows.merge(batch.rowKeys) { _, new in new }
+            }
+        } catch { watcher.fallback(error) }
+        status.mode = watcher.mode
+        status.diagnostics = watcher.diagnostics
+        return changed || watcher.probes.isEmpty
+    }
+
+    func pass(historyOnly: Bool = false) async throws {
+        let hasHistory = history()
+        if historyOnly && !hasHistory { return }
+        let calendars = try gateway.calendars()
+        status.lists = calendars
+        try finishUnlinks()
+        for (identifier, enabled) in toggles {
+            if let id = shadow.calendars.first(where: { $0.value == identifier })?.key {
+                if !enabled {
+                    // Persist intent before the document deletion can reach another replica.
+                    shadow.unlinking.insert(id)
+                    try store.save(shadow)
+                    try finishUnlinks()
+                }
+            } else if enabled, calendars.contains(where: { $0.id == identifier }) {
+                let id = newID()
+                shadow.calendars[id] = identifier
+                shadow.linked[id] = Date()
+            }
+            try store.save(shadow)
+        }
+        toggles.removeAll()
+        var apple = DocumentSnapshot()
+        for (id, name) in shadow.pendingLists {
+            let matches = calendars.filter { $0.name == name && shadow.existingLists[id]?.contains($0.id) != true }
+            guard matches.count <= 1 else { throw BridgeError.ambiguousCreate }
+            if let match = matches.first { shadow.calendars[id] = match.id }
+        }
+        for (id, identifier) in shadow.calendars {
+            if let calendar = calendars.first(where: { $0.id == identifier }) {
+                apple.lists[id] = TodoList(
+                    id: id, name: calendar.name,
+                    createdAt: shadow.snapshot.lists[id]?.createdAt ?? shadow.linked[id] ?? Date())
+            }
+        }
+        status.enabled = Set(shadow.calendars.values)
+        let selected = apple.lists.keys.compactMap { shadow.calendars[$0] }
+        let reminders = try await gateway.fetch(selected)
+        guard toggles.isEmpty, calendars == (try gateway.calendars()) else {
+            schedule()
+            return
+        }
+        let branch = try document.fork()
+        var remote = try branch.snapshot()
+        // A late add loses to an unlink. For a move to an unknown list, retain
+        // the last synced membership so a bad reference cannot delete a reminder.
+        for item in remote.todos.values
+        where remote.lists[item.listId] == nil && shadow.snapshot.lists[item.listId] == nil {
+            if let previous = shadow.snapshot.todos[item.id] {
+                remote.todos[item.id]?.listId = previous.listId
+            } else {
+                remote.todos[item.id] = nil
+            }
+        }
+        var sizes = [String: Int]()
+        var ids = shadow.identifiers
+        let inverse = Dictionary(grouping: ids.keys, by: { ids[$0]! })
+        // Recover only objects absent before the interrupted create. Ambiguity pauses
+        // the pass instead of claiming a pre-existing reminder with the same title.
+        var recovered = [String: String]()
+        for (id, pending) in shadow.pending {
+            let candidates = reminders.filter { value in
+                guard shadow.existingItems[id]?.contains(value.identifier) != true else { return false }
+                var item = value.item
+                item.listId = pending.listId
+                return value.item.listId == shadow.calendars[pending.listId] && pending.sameFields(as: item)
+            }
+            guard candidates.count <= 1 else { throw BridgeError.ambiguousCreate }
+            if let match = candidates.first { recovered[match.identifier] = id }
+        }
+        let externalIDs = Dictionary(
+            grouping: shadow.snapshot.todos.values.compactMap { item in
+                item.externalID.map { ($0, item.id) }
+            }, by: { $0.0 })
+        let currentIDs = Set(reminders.map(\.identifier))
+        for value in reminders {
+            guard let list = shadow.calendars.first(where: { $0.value == value.item.listId })?.key else {
+                throw BridgeError.incompleteSnapshot
+            }
+            sizes[list, default: 0] += 1
+            var item = value.item
+            item.listId = list
+            var key = inverse[value.identifier]?.first ?? recovered[value.identifier]
+            if key == nil, let external = item.externalID, let candidates = externalIDs[external],
+                candidates.count == 1, let previous = candidates.first?.1,
+                !currentIDs.contains(ids[previous] ?? ""), apple.todos[previous] == nil
+            {
+                key = previous
+            }
+            let id = key ?? item.id
+            guard apple.todos[id] == nil else { throw BridgeError.ambiguousCreate }
+            item.id = id
+            ids[id] = value.identifier
+            apple.todos[id] = item
+        }
+        var plan = Reconciler.plan(
+            shadow: shadow.snapshot, apple: apple, document: remote,
+            linked: shadow.linked, listSizes: sizes)
+        defer { decision = nil }
+        if plan.needsApproval {
+            let affected = Set(
+                apple.todos.values.compactMap { item in
+                    plan.deleteLists.contains(item.listId) || plan.deleteTodos.contains(item.id)
+                        ? ids[item.id] : nil
+                })
+            guard let decision, affected == heldItems, heldPlan?.deleteLists == plan.deleteLists,
+                heldPlan?.deleteTodos == plan.deleteTodos, heldPlan?.deletionCount == plan.deletionCount
+            else {
+                heldItems = affected
+                heldPlan = plan
+                status.held = plan.deletionCount
+                changed(status)
+                return
+            }
+            if !decision {
+                for id in plan.deleteLists { plan.target.lists[id] = apple.lists[id] }
+                for item in apple.todos.values
+                where plan.deleteTodos.contains(item.id)
+                    || (plan.deleteLists.contains(item.listId) && shadow.snapshot.todos[item.id] != nil)
+                {
+                    plan.target.todos[item.id] = item
+                }
+                plan.deleteTodos.removeAll()
+                plan.deleteLists.removeAll()
+            }
+        }
+        heldPlan = nil
+        status.held = 0
+        if !plan.mergeTitles.isEmpty || !plan.mergeNotes.isEmpty {
+            let fork = try document.fork(at: shadow.heads)
+            try fork.edit { state in
+                for id in plan.mergeTitles { state.todos[id]?.title = apple.todos[id]!.title }
+                for id in plan.mergeNotes { state.todos[id]?.notes = apple.todos[id]!.notes }
+            }
+            try branch.merge(fork)
+            let merged = try branch.snapshot()
+            for id in plan.mergeTitles where plan.target.todos[id] != nil {
+                plan.target.todos[id]?.title = merged.todos[id]!.title
+            }
+            for id in plan.mergeNotes where plan.target.todos[id] != nil {
+                plan.target.todos[id]?.notes = merged.todos[id]!.notes
+            }
+        }
+        try apply(&plan, apple: apple, identifiers: &ids)
+        try branch.write(plan.target)
+        // Keep newly assigned UUIDs stable if the Mac stops after publishing the
+        // import but before the final snapshot and heads reach disk.
+        let imported = ids.filter { plan.target.todos[$0.key] != nil }
+        if imported != shadow.identifiers {
+            shadow.identifiers.merge(imported) { _, identifier in identifier }
+            try store.save(shadow)
+        }
+        try document.merge(branch)
+        try checkpoint()
+        shadow.snapshot = try branch.snapshot()
+        shadow.heads = branch.heads
+        shadow.identifiers = imported
+        shadow.calendars = shadow.calendars.filter { plan.target.lists[$0.key] != nil }
+        shadow.linked = shadow.linked.filter { plan.target.lists[$0.key] != nil }
+        shadow.existingItems.removeAll()
+        shadow.existingLists.removeAll()
+        shadow.pending.removeAll()
+        shadow.pendingLists.removeAll()
+        try store.save(shadow)
+        status.enabled = Set(shadow.calendars.values)
+        status.lists = try gateway.calendars()
+        status.lastSync = Date()
+        status.error = nil
+        changed(status)
+    }
+
+    private func apply(_ plan: inout Plan, apple: DocumentSnapshot, identifiers: inout [String: String]) throws {
+        for list in plan.target.lists.values where apple.lists[list.id]?.name != list.name {
+            if shadow.calendars[list.id] == nil {
+                shadow.existingLists[list.id] = Set(try gateway.calendars().map(\.id))
+                shadow.pendingLists[list.id] = list.name
+                shadow.linked[list.id] = Date()
+                try store.save(shadow)
+            }
+            shadow.calendars[list.id] = try gateway.saveList(list.name, identifier: shadow.calendars[list.id])
+            shadow.pendingLists[list.id] = nil
+            try store.save(shadow)
+        }
+        for item in plan.target.todos.values where apple.todos[item.id]?.sameFields(as: item) != true {
+            guard let calendar = shadow.calendars[item.listId] else { throw BridgeError.missingObject }
+            if identifiers[item.id] == nil {
+                shadow.existingItems[item.id] = Set(identifiers.values)
+                shadow.pending[item.id] = item
+                try store.save(shadow)
+            }
+            let saved = try gateway.save(item, calendar: calendar, identifier: identifiers[item.id])
+            identifiers[item.id] = saved.identifier
+            shadow.identifiers[item.id] = saved.identifier
+            shadow.pending[item.id] = nil
+            shadow.existingItems[item.id] = nil
+            try store.save(shadow)
+            var actual = saved.item
+            actual.id = item.id
+            actual.listId = item.listId
+            actual.createdAt = item.createdAt
+            plan.target.todos[item.id] = actual
+        }
+        for id in plan.deleteTodos {
+            if let key = identifiers[id] { try gateway.delete(key, list: false) }
+        }
+        for id in plan.deleteLists {
+            if let key = shadow.calendars[id] { try gateway.delete(key, list: true) }
+        }
+    }
+}

@@ -1,0 +1,86 @@
+import Foundation
+import SyncEngine
+import Testing
+import TodoModel
+
+struct ReconcilerTests {
+    let list = TodoList(name: "Home")
+    var base: DocumentSnapshot {
+        var state = DocumentSnapshot()
+        state.lists[list.id] = list
+        state.todos["a"] = TodoItem(id: "a", title: "Milk", listId: list.id, now: list.createdAt)
+        return state
+    }
+
+    @Test(arguments: [true, false]) func bothDirections(_ appleChanged: Bool) {
+        let original = base
+        func target(_ shadow: DocumentSnapshot, _ change: DocumentSnapshot) -> DocumentSnapshot {
+            Reconciler.plan(
+                shadow: shadow, apple: appleChanged ? change : shadow,
+                document: appleChanged ? shadow : change, linked: [:]
+            ).target
+        }
+        #expect(target(.init(), original) == original)
+        #expect(target(original, .init()) == .init())
+        #expect(target(original, original) == original)
+        var edited = original
+        edited.lists[list.id]?.name = "New"
+        edited.todos["a"]?.title = "Two"
+        edited.todos["a"]?.priority = .high
+        #expect(target(original, edited) == edited)
+        edited.todos["a"] = nil
+        #expect(target(original, edited) == edited)
+    }
+
+    @Test(arguments: [true, false]) func recompletion(_ appleChanged: Bool) {
+        var original = base
+        original.todos["a"]?.completed = true
+        original.todos["a"]?.completedAt = list.createdAt
+        var edited = original
+        edited.todos["a"]?.completedAt = list.createdAt.addingTimeInterval(60)
+        let plan = Reconciler.plan(
+            shadow: original, apple: appleChanged ? edited : original,
+            document: appleChanged ? original : edited, linked: [:])
+        #expect(plan.target == edited)
+        #expect(!edited.todos["a"]!.sameFields(as: original.todos["a"]!))
+    }
+
+    @Test func conflicts() {
+        var apple = base
+        var doc = base
+        apple.todos["a"]?.title = "Fresh milk"
+        apple.todos["a"]?.notes = "2%"
+        apple.todos["a"]?.priority = .high
+        apple.todos["a"]?.updatedAt = list.createdAt.addingTimeInterval(10)
+        doc.todos["a"]?.title = "Soy milk"
+        doc.todos["a"]?.notes = "1L"
+        doc.todos["a"]?.priority = .low
+        doc.todos["a"]?.completed = true
+        let plan = Reconciler.plan(shadow: base, apple: apple, document: doc, linked: [:])
+        #expect(plan.mergeTitles == ["a"])
+        #expect(plan.mergeNotes == ["a"])
+        #expect(plan.target.todos["a"]?.priority == .high)
+        #expect(plan.target.todos["a"]?.completed == true)
+        doc.todos["a"] = nil
+        #expect(Reconciler.plan(shadow: base, apple: apple, document: doc, linked: [:]).deleteTodos == ["a"])
+        #expect(Reconciler.plan(shadow: base, apple: doc, document: apple, linked: [:]).target.todos.isEmpty)
+    }
+
+    @Test func firstImport() {
+        var apple = base
+        apple.todos["a"]?.completed = true
+        func imported(_ date: Date) -> Bool {
+            !Reconciler.plan(shadow: .init(), apple: apple, document: .init(), linked: [list.id: date]).target
+                .todos.isEmpty
+        }
+        #expect(!imported(list.createdAt))
+        #expect(imported(.distantPast))
+    }
+
+    @Test(arguments: [0, 5, 6]) func listCap(_ count: Int) {
+        let plan = Reconciler.plan(
+            shadow: base, apple: base, document: .init(), linked: [:], listSizes: [list.id: count])
+        #expect(plan.deletionCount == count)
+        #expect(plan.needsApproval == (count > 5))
+    }
+}

@@ -1,8 +1,49 @@
-# Todos
+# Todos Sync
 
-This simple todo application built with the Composable Architecture includes a few bells and whistles:
+A macOS 15+ menu bar app that bridges selected Apple Reminders lists to a single Automerge document. One Mac listens for paired peers. The Kotlin CLI exercises the protocol intended for Android.
 
-* Filtering and rearranging todo items.
-* Automatically sort completed todos to the bottom of the list.
-* Debouncing the sort action to allow multiple todo items to be toggled before being sorted.
-* A comprehensive test suite.
+## Run the app
+
+1. Install Xcode, XcodeGen, Gradle and JDK 17. Select the full Xcode developer directory.
+2. Copy `Config/Local.xcconfig.example` to `Config/Local.xcconfig` and set your Apple Development team ID. This file stays local.
+3. Run `xcodegen generate` at the repository root, open `TodosSync.xcodeproj` and run the TodosSync scheme with Apple Development signing. Use a consistent signing identity so macOS retains permission grants.
+4. Open the checklist menu and choose **Allow Reminders**. Enable the lists to sync. The first import includes incomplete reminders. A completed reminder joins if modified after linking.
+5. Use the gear to manage lists, pairing and launch at login. For transaction watching, grant Todos Sync Full Disk Access in System Settings, relaunch and check the mode. **Copy diagnostics** includes detected table and column names or the access error. EventKit-only mode uses change notifications and a periodic full diff.
+
+All Apple reads and writes use EventKit. The non-sandboxed app opens the private databases read-only to check history. It stores the repo, checkpoint, selected calendars, shadow and pending creates under `~/Library/Application Support/com.hbmartin.TodosSync`. The signing key for LAN TLS lives in Keychain.
+
+Disabling a list removes it from the shared document and leaves the Apple list intact. Deleting a synced todo or list on a peer deletes it in Reminders, including iCloud. More than five Apple reminder deletions in one pass pause reconciliation. **Apply** accepts the batch and **Restore** puts the Apple values back in the document. A list deletion counts all contents, including excluded completed reminders. Removing a list from sync doesn't erase its prior CRDT history from peers.
+
+## Pair a JVM peer
+
+Allow Local Network access. In the gear menu choose **Pair device**, then **Copy pairing link**. The link grants access to the whole document. On the peer, run the following, pasting the link on standard input after the pair command.
+
+```sh
+gradle -p jvm-peer installDist
+peer=jvm-peer/build/install/todos-peer/bin/todos-peer
+"$peer" pair
+"$peer" list
+"$peer" add LIST_UUID 'Buy milk'
+"$peer" edit TODO_UUID 'Buy oat milk'
+"$peer" complete TODO_UUID
+"$peer" delete TODO_UUID
+"$peer" sync
+"$peer" watch
+```
+
+The CLI opens a fresh replica per invocation. A second connection confirms writes through the Mac. Pairing data is in `~/.todos-sync` (override with `TODOS_PAIR_FILE`). The peer discovers IPv4 endpoints with JmDNS. Set `TODOS_ENDPOINT=wss://host:port/` to supply the endpoint directly. Revoking a credential disconnects all active sockets. Other paired devices can reconnect.
+
+## Verify
+
+```sh
+xcodegen generate
+swift test
+gradle -p jvm-peer test
+scripts/interop-test.sh
+```
+
+The interop script starts a temporary Swift host without EventKit, uses a pinned WebSocket on loopback, changes a Swift todo from Kotlin and verifies the host's completion update with a fresh JVM replica. To refresh the CBOR fixtures run `CAPTURE=1 gradle -p jvm-peer test --rerun-tasks`.
+
+For a signed check, toggle a real list, edit in both apps, complete a recurring reminder, check a timed alarm, pair over Bonjour, delete six synced items in one batch and exercise Restore. Revoke Full Disk Access and relaunch to verify the fallback reason. Check diagnostics if a macOS update changes the private schema.
+
+See [Schema](docs/SCHEMA.md) and [LAN protocol](docs/LAN-PROTOCOL.md).

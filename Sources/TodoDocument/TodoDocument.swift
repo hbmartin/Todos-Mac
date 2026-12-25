@@ -1,0 +1,158 @@
+import Automerge
+import Combine
+import Foundation
+import TodoModel
+
+public enum SchemaError: Error {
+    case invalid(String)
+    case stale
+}
+
+extension Document {
+    fileprivate func object(_ parent: ObjId, _ key: String, _ type: ObjType = .Map, create: Bool = false) throws
+        -> ObjId
+    {
+        let value = try get(obj: parent, key: key)
+        if case .Object(let id, type) = value { return id }
+        if create && value == nil { return try putObject(obj: parent, key: key, ty: type) }
+        throw SchemaError.invalid(key)
+    }
+
+    fileprivate func scalar(_ parent: ObjId, _ key: String) throws -> ScalarValue {
+        guard case .Scalar(let value) = try get(obj: parent, key: key) else { throw SchemaError.invalid(key) }
+        return value
+    }
+
+    fileprivate func assign(_ parent: ObjId, _ key: String, _ value: ScalarValue) throws {
+        if try get(obj: parent, key: key) != .Scalar(value) {
+            try put(obj: parent, key: key, value: value)
+        }
+    }
+}
+
+public final class TodoDocument: Sendable {
+    public let raw: Document
+    public var heads: Data { raw.heads().raw() }
+
+    public init(_ raw: Document = Document()) throws {
+        self.raw = raw
+        if raw.keys(obj: .ROOT).isEmpty {
+            try raw.put(obj: .ROOT, key: "schemaVersion", value: .Int(1))
+            for key in ["lists", "todos"] { _ = try raw.object(.ROOT, key, create: true) }
+        }
+        guard try raw.scalar(.ROOT, "schemaVersion") == .Int(1) else { throw SchemaError.invalid("schemaVersion") }
+    }
+
+    public func snapshots() -> AsyncThrowingStream<DocumentSnapshot, Error> {
+        AsyncThrowingStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
+            let subscription = raw.objectDidChange.prepend(()).receive(on: DispatchQueue.main)
+                .map { self.heads }.removeDuplicates().sink { _ in
+                    // The bridge reports invalid data. Keep observing for a repaired revision.
+                    if let snapshot = try? self.fork().snapshot() {
+                        continuation.yield(snapshot)
+                    }
+                }
+            continuation.onTermination = { _ in subscription.cancel() }
+        }
+    }
+
+    public func snapshot() throws -> DocumentSnapshot {
+        guard try raw.scalar(.ROOT, "schemaVersion") == .Int(1) else { throw SchemaError.invalid("version") }
+        var state = DocumentSnapshot()
+        let lists = try raw.object(.ROOT, "lists")
+        for id in raw.keys(obj: lists) {
+            let row = try raw.object(lists, id)
+            guard UUID(uuidString: id)?.uuidString.lowercased() == id,
+                case .String(let name) = try raw.scalar(row, "name"),
+                case .Timestamp(let created) = try raw.scalar(row, "createdAt")
+            else { throw SchemaError.invalid(id) }
+            state.lists[id] = TodoList(id: id, name: name, createdAt: created)
+        }
+        let todos = try raw.object(.ROOT, "todos")
+        for id in raw.keys(obj: todos) {
+            let row = try raw.object(todos, id)
+            guard UUID(uuidString: id)?.uuidString.lowercased() == id,
+                case .String(let list) = try raw.scalar(row, "listId"),
+                case .Timestamp(let created) = try raw.scalar(row, "createdAt"),
+                case .Timestamp(let updated) = try raw.scalar(row, "updatedAt"),
+                case .Boolean(let done) = try raw.scalar(row, "completed"),
+                case .Int(let number) = try raw.scalar(row, "priority"),
+                let priority = Priority(rawValue: Int(number))
+            else { throw SchemaError.invalid(id) }
+            let title = try raw.text(obj: raw.object(row, "title", .Text))
+            var item = TodoItem(id: id, title: title, listId: list, now: created)
+            item.updatedAt = updated
+            item.notes = try raw.text(obj: raw.object(row, "notes", .Text))
+            item.completed = done
+            item.priority = priority
+            switch try raw.scalar(row, "completedAt") {
+            case .Timestamp(let date): item.completedAt = date
+            case .Null: break
+            default: throw SchemaError.invalid("completedAt")
+            }
+            switch try raw.scalar(row, "due") {
+            case .String(let string):
+                guard let due = DueDate(rawValue: string) else { throw SchemaError.invalid("due") }
+                item.due = due
+            case .Null: break
+            default: throw SchemaError.invalid("due")
+            }
+            let ext = try raw.object(row, "ext")
+            if case .Scalar(.String(let external)) = try raw.get(obj: ext, key: "apple.reminders") {
+                item.externalID = external
+            }
+            state.todos[id] = item
+        }
+        return state
+    }
+
+    public func fork(at heads: Data? = nil) throws -> TodoDocument {
+        if let heads {
+            guard let hashes = heads.heads(), !hashes.isEmpty else { throw SchemaError.stale }
+            return try TodoDocument(raw.forkAt(heads: hashes))
+        }
+        return try TodoDocument(raw.fork())
+    }
+
+    public func merge(_ branch: TodoDocument) throws {
+        if heads != branch.heads { try raw.merge(other: branch.raw) }
+    }
+
+    // Build the whole mutation on an isolated branch so observers never see half a row.
+    public func edit(_ change: (inout DocumentSnapshot) throws -> Void) throws {
+        let branch = try fork()
+        var target = try branch.snapshot()
+        try change(&target)
+        try branch.write(target)
+        try merge(branch)
+    }
+
+    public func write(_ state: DocumentSnapshot) throws {
+        let lists = try raw.object(.ROOT, "lists")
+        for key in raw.keys(obj: lists) where state.lists[key] == nil { try raw.delete(obj: lists, key: key) }
+        for list in state.lists.values {
+            let row = try raw.object(lists, list.id, create: true)
+            try raw.assign(row, "name", .String(list.name))
+            try raw.assign(row, "createdAt", .Timestamp(list.createdAt))
+            _ = try raw.object(row, "ext", create: true)
+        }
+        let todos = try raw.object(.ROOT, "todos")
+        for key in raw.keys(obj: todos) where state.todos[key] == nil { try raw.delete(obj: todos, key: key) }
+        for item in state.todos.values {
+            let row = try raw.object(todos, item.id, create: true)
+            for (key, value) in [("title", item.title), ("notes", item.notes)] {
+                let text = try raw.object(row, key, .Text, create: true)
+                if try raw.text(obj: text) != value { try raw.updateText(obj: text, value: value) }
+            }
+            try raw.assign(row, "completed", .Boolean(item.completed))
+            try raw.assign(row, "completedAt", item.completedAt.map(ScalarValue.Timestamp) ?? .Null)
+            try raw.assign(row, "due", item.due.map { .String($0.rawValue) } ?? .Null)
+            try raw.assign(row, "priority", .Int(Int64(item.priority.rawValue)))
+            try raw.assign(row, "listId", .String(item.listId))
+            try raw.assign(row, "createdAt", .Timestamp(item.createdAt))
+            try raw.assign(row, "updatedAt", .Timestamp(item.updatedAt))
+            let ext = try raw.object(row, "ext", create: true)
+            if let external = item.externalID { try raw.assign(ext, "apple.reminders", .String(external)) }
+        }
+    }
+}
