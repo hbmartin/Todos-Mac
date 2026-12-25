@@ -43,7 +43,10 @@ public struct DueDate: RawRepresentable, Codable, Equatable, Sendable {
         var value = String(format: "%04d-%02d-%02d", year, month, day)
         if let hour = date.hour {
             value += String(format: "T%02d:%02d", hour, date.minute ?? 0)
-            if let zone = date.timeZone { value += "[\(zone.identifier)]" }
+            if let zone = date.timeZone, zone.identifier.contains("/"),
+                TimeZone.knownTimeZoneIdentifiers.contains(zone.identifier) {
+                value += "[\(zone.identifier)]"
+            }
         }
         self.init(rawValue: value)
     }

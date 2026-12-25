@@ -10,7 +10,7 @@ import TodoModel
     let list = TodoList(name: "Work")
 
     func reducer(_ write: @escaping TodoStoreClient) -> Todos {
-        Todos(mutate: write, bridge: { _ in }, lan: { _ in nil }, login: { $0 })
+        Todos(mutate: write, bridge: { _ in }, lan: { _ in }, login: { $0 })
     }
 
     @Test func add() async {

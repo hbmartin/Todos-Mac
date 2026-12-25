@@ -1,5 +1,4 @@
 import ComposableArchitecture
-import CoreImage.CIFilterBuiltins
 import RemindersBridge
 import SwiftUI
 import TodoModel
@@ -18,7 +17,9 @@ import TodoModel
 
     public func update(_ snapshot: DocumentSnapshot) { store.send(.snapshot(snapshot)) }
     public func update(_ status: BridgeStatus) { store.send(.status(status)) }
-    public func update(peers: Int, devices: [String]) { store.send(.network(peers, devices)) }
+    public func update(peers: Int, devices: [String], pairing: String?, message: String?) {
+        store.send(.network(peers, devices, pairing, message))
+    }
     public func report(_ error: Error) { store.send(.failure(error.localizedDescription)) }
 }
 
@@ -49,7 +50,13 @@ public struct AppView: View {
             if let date = store.bridge.lastSync {
                 Text("Last sync \(date.formatted())").font(.caption).foregroundStyle(.secondary)
             }
-            if let error = store.error ?? store.bridge.error {
+            if let message = store.networkMessage {
+                Text(message).foregroundStyle(.orange).textSelection(.enabled)
+            }
+            if let error = store.bridge.error {
+                Text(error).foregroundStyle(.red).textSelection(.enabled)
+            }
+            if let error = store.error {
                 Text(error).foregroundStyle(.red).textSelection(.enabled)
             }
             if store.bridge.held > 0 {
@@ -85,7 +92,7 @@ public struct AppView: View {
             HStack {
                 Button("Copy diagnostics") {
                     copy(
-                        [store.bridge.mode, store.bridge.diagnostics, store.bridge.error, store.error]
+                        [store.bridge.mode, store.bridge.diagnostics, store.bridge.error, store.error, store.networkMessage]
                             .compactMap { $0 }.joined(separator: "\n"))
                 }
                 Spacer()
@@ -114,29 +121,20 @@ public struct AppView: View {
                 HStack {
                     Text("Device \(device)")
                     Spacer()
-                    Button("Revoke") { store.send(.pair(device)) }
+                    Button("Revoke") { store.send(.lan(.revoke(device))) }
                 }
             }
             if let pairing = store.pairing {
-                qr(pairing)
-                Text(pairing).font(.caption.monospaced()).textSelection(.enabled)
                 HStack {
-                    Button("Copy pairing link") { copy(pairing) }
-                    Button("Done") { store.send(.pairing(nil)) }
+                    Text(pairing).font(.title3.monospacedDigit())
+                    Button("Cancel") { store.send(.lan(.cancel)) }
                 }
             } else {
-                Button("Pair device") { store.send(.pair(nil)) }
+                Button("Pair device") { store.send(.lan(.pair)) }
             }
+            Button("Copy pairing link") { store.send(.lan(.copyLink)) }
+                .help("Copy a bearer credential for the command-line peer")
         }.frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    @ViewBuilder private func qr(_ value: String) -> some View {
-        if let output = CIFilter(name: "CIQRCodeGenerator", parameters: ["inputMessage": Data(value.utf8)])?
-            .outputImage, let image = CIContext().createCGImage(output, from: output.extent)
-        {
-            Image(decorative: image, scale: 1).interpolation(.none).resizable()
-                .frame(width: 240, height: 240).padding().background(.white)
-        }
     }
 
     private func copy(_ value: String) {

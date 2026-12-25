@@ -14,6 +14,8 @@ while await host.port == nil {
     if let error = await host.failure { throw error }
     try await Task.sleep(for: .milliseconds(50))
 }
+try await host.openPairing()
+try await host.pairingStatus!.pin.write(to: directory.appendingPathComponent("pin"), atomically: true, encoding: .utf8)
 try await host.issue().write(to: directory.appendingPathComponent("pair"), atomically: true, encoding: .utf8)
 try await String(host.port!).write(to: directory.appendingPathComponent("port"), atomically: true, encoding: .utf8)
 for try await snapshot in host.document.snapshots() {

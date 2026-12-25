@@ -1,5 +1,5 @@
 {
-  "originHash" : "d87f0a655b26b5952dd61adff406e044ce31f0f415ad908f619dcba4bd6b2eee",
+  "originHash" : "2100ee1cf17b45c2540447e9b1c0bdbceb650d1a11b8dcaab9a7a5b7742c4f5a",
   "pins" : [
     {
       "identity" : "automerge-repo-swift",
@@ -53,6 +53,15 @@
       "state" : {
         "revision" : "936ae66adccf1c91bcaeeb9c0cddde78a13695c3",
         "version" : "1.1.1"
+      }
+    },
+    {
+      "identity" : "openssl",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/krzyzanowskim/OpenSSL.git",
+      "state" : {
+        "revision" : "0a6149bff4fb00921ce0ec1811f726b166638095",
+        "version" : "3.6.5000"
       }
     },
     {

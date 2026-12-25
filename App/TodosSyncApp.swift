@@ -33,7 +33,9 @@ import SwiftUI
 
     private func start() async throws {
         let directory = URL.applicationSupportDirectory.appending(path: "com.hbmartin.TodosSync")
-        let host = try await RepoHost(directory: directory)
+        let port = ProcessInfo.processInfo.environment["TODOS_PORT"].flatMap(UInt16.init)
+            ?? UInt16(exactly: UserDefaults.standard.integer(forKey: "SyncPort")) ?? 0
+        let host = try await RepoHost(directory: directory, preferredPort: port == 0 ? 47321 : port)
         let gateway = EventKitGateway()
         let bridge = try BridgeCoordinator(
             gateway: gateway, document: host.document, directory: directory,
@@ -54,12 +56,16 @@ import SwiftUI
                 case .resolve(let apply): bridge.resolve(apply: apply)
                 }
             },
-            lan: { revoke in
-                if let revoke {
-                    try await host.revoke(revoke)
-                    return nil
+            lan: { command in
+                switch command {
+                case .pair: try await host.openPairing()
+                case .cancel: await host.closePairing()
+                case .revoke(let device): try await host.revoke(device)
+                case .copyLink:
+                    let link = try await host.issue()
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(link, forType: .string)
                 }
-                return try await host.issue()
             },
             login: { enable in
                 if enable {
@@ -81,9 +87,12 @@ import SwiftUI
             } catch { menu.report(error) }
         }
         while true {
-            if let error = await host.failure { menu.report(error) }
-            await menu.update(peers: host.peers, devices: host.pairing.devices)
-            try await Task.sleep(for: .seconds(2))
+            let status = await host.pairingStatus
+            let pairing = status.map { String(format: "PIN %@   %d:%02d", $0.pin, $0.seconds / 60, $0.seconds % 60) }
+            let warning = await host.warning
+            let message = await host.failure?.localizedDescription ?? warning
+            await menu.update(peers: host.peers, devices: host.pairing.devices, pairing: pairing, message: message)
+            try await Task.sleep(for: .seconds(1))
         }
     }
 }

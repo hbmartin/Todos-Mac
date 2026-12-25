@@ -1,4 +1,3 @@
-import org.automerge.Document
 import org.automerge.repo.*
 import org.automerge.repo.websocket.*
 import java.net.*
@@ -14,14 +13,17 @@ import java.util.concurrent.TimeUnit.SECONDS
 import javax.jmdns.JmDNS
 import javax.net.ssl.*
 
-class PinnedTrust(private val fingerprint: String) : X509ExtendedTrustManager() {
-    fun verify(bytes: ByteArray) {
+class PinnedTrust(private val fingerprint: String) : LeafTrust() {
+    override fun verify(bytes: ByteArray) {
         val hash = MessageDigest.getInstance("SHA-256").digest(bytes)
         if (!MessageDigest.isEqual(hash, HexFormat.of().parseHex(fingerprint))) {
             throw CertificateException("Unexpected Todos Sync certificate")
         }
     }
+}
 
+abstract class LeafTrust : X509ExtendedTrustManager() {
+    abstract fun verify(bytes: ByteArray)
     override fun checkServerTrusted(chain: Array<X509Certificate>, auth: String) {
         chain.first().checkValidity()
         verify(chain.first().encoded)
@@ -48,12 +50,14 @@ class Pairing(value: String) {
         require(fields.getValue("secret").matches(Regex("[0-9a-f]{64}")))
     }
 
+    val port = fields["port"]?.toInt()?.also { require(it in 1..65535) } ?: 47321
+
     fun dialer(): WebSocketDialer {
-        val endpoint = System.getenv("TODOS_ENDPOINT") ?: JmDNS.create().use { dns ->
+        val endpoint = System.getenv("TODOS_ENDPOINT") ?: fields["endpoint"] ?: JmDNS.create().use { dns ->
             val service = dns.list("_todos-sync._tcp.local.", 4500).first {
                 it.getPropertyString("fp") == fingerprint.take(12)
             }
-            "wss://${service.inet4Addresses.first().hostAddress}:${service.port}/"
+            URI("wss", null, service.inetAddresses.first().hostAddress, service.port, "/", null, null).toString()
         }
         require(URI(endpoint).scheme == "wss")
         val context = SSLContext.getInstance("TLS")
@@ -63,35 +67,24 @@ class Pairing(value: String) {
     }
 }
 
-// A second, empty replica can only learn the edit through the host. Merging the
-// local snapshot into a fork must leave the verifier's heads unchanged.
-private fun confirm(copy: DocHandle, edited: ByteArray) {
-    val expected = Document.load(edited)
-    try {
-        val deadline = System.nanoTime() + SECONDS.toNanos(10)
-        while (System.nanoTime() < deadline) {
-            val synced = copy.withDocument { doc ->
-                val fork = doc.fork()
-                try {
-                    fork.merge(expected)
-                    fork.heads.toSet() == doc.heads.toSet()
-                } finally {
-                    fork.free()
-                }
-            }.get(5, SECONDS)
-            if (synced) return
-            Thread.sleep(100)
-        }
-        error("Host did not confirm the edit")
-    } finally {
-        expected.free()
+private fun confirm(handle: DocHandle, status: SyncStatus) {
+    val deadline = System.nanoTime() + SECONDS.toNanos(10)
+    while (System.nanoTime() < deadline) {
+        if (handle.withDocument { status.synced(it.heads) }.get(5, SECONDS)) return
+        Thread.sleep(100)
     }
+    error("Mac has not confirmed these document heads")
 }
 
 fun main(args: Array<String>) {
     val file = Path.of(System.getenv("TODOS_PAIR_FILE") ?: System.getProperty("user.home") + "/.todos-sync")
-    if (args.first() == "pair") {
-        val value = args.getOrNull(1) ?: readln()
+    if (args.first() == "pair" || args.first() == "pin") {
+        val value = if (args.first() == "pin") {
+            val manual = args.getOrNull(1) ?: System.getenv("TODOS_ENDPOINT")
+            val address = manual ?: selectMac()
+            val pin = System.console()?.readPassword("PIN: ")?.concatToString() ?: readln()
+            pairWithPin(address, args.getOrNull(2) ?: "JVM", pin, remember = manual != null)
+        } else args.getOrNull(1) ?: readln()
         Pairing(value)
         val temp = Files.createTempFile(file.toAbsolutePath().parent, ".pair", ".tmp",
             PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")))
@@ -111,7 +104,8 @@ fun main(args: Array<String>) {
 private fun runCommand(pairing: Pairing, args: Array<String>) {
     Repo.load().use { repo ->
         val dialer = pairing.dialer()
-        val connection = repo.dial(dialer)
+        val status = SyncStatus(pairing.document)
+        val connection = repo.dial(status.observe(dialer))
         connection.onEstablished().get(15, SECONDS)
         val handle = repo.find(pairing.document).get(20, SECONDS).orElseThrow()
         fun show() = handle.withDocument { doc ->
@@ -119,7 +113,12 @@ private fun runCommand(pairing: Pairing, args: Array<String>) {
             doc.items().forEach(::println)
         }.get(5, SECONDS)
         when (args.first()) {
-            "sync", "list" -> show()
+            "list" -> show()
+            "sync" -> {
+                confirm(handle, status)
+                println("synced")
+                show()
+            }
             "watch" -> {
                 val events = LinkedBlockingQueue<Boolean>()
                 handle.addChangeListener { events.offer(true) }
@@ -128,14 +127,9 @@ private fun runCommand(pairing: Pairing, args: Array<String>) {
                     if (events.poll(1, SECONDS) == true) show()
                 }
             }
-            else -> Repo.load().use { verifier ->
-                // Obtain both peer slots before publishing a non-idempotent edit.
-                verifier.dial(dialer).onEstablished().get(15, SECONDS)
-                val copy = verifier.find(pairing.document).get(20, SECONDS).orElseThrow()
-                val (id, edited) = handle.withDocument {
-                    it.applyCommand(args.toList()) to it.save()
-                }.get(5, SECONDS)
-                confirm(copy, edited)
+            else -> {
+                val id = handle.withDocument { it.applyCommand(args.toList()) }.get(5, SECONDS)
+                confirm(handle, status)
                 println(id)
             }
         }

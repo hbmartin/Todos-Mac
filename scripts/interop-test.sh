@@ -16,6 +16,18 @@ done
 export TODOS_PAIR_FILE="$tmp/client"
 export TODOS_ENDPOINT="wss://127.0.0.1:$(cat "$tmp/port")/"
 "$peer" pair < "$tmp/pair"
+"$peer" list | grep -q 'Swift seed'
+if awk '{printf "%06d\n", ($1 + 1) % 1000000}' "$tmp/pin" | "$peer" pin "$TODOS_ENDPOINT" Pixel-8 2>/dev/null; then
+    echo "Incorrect PIN accepted" >&2
+    exit 1
+fi
+"$peer" pin "$TODOS_ENDPOINT" Pixel-8 < "$tmp/pin"
+grep -q '"Pixel-8-' "$tmp/devices.json"
+if "$peer" pin "$TODOS_ENDPOINT" Replay < "$tmp/pin" 2>/dev/null; then
+    echo "Consumed PIN accepted" >&2
+    exit 1
+fi
+unset TODOS_ENDPOINT
 id=$("$peer" list | awk '/Swift seed/ {print $1}')
 test -n "$id"
 "$peer" edit "$id" "From Kotlin"

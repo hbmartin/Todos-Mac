@@ -27,10 +27,18 @@ struct TLSIdentityStore {
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         if status == errSecItemNotFound { return nil }
         guard status == errSecSuccess, let keys = result as? [SecKey] else { throw LANError.identity }
-        return keys.first { key in
-            guard let candidate = SecKeyCopyPublicKey(key) else { return false }
-            return SecKeyCopyExternalRepresentation(candidate, nil) as Data? == expected
+        var unreadable = keys.isEmpty
+        for key in keys {
+            guard let candidate = SecKeyCopyPublicKey(key),
+                let bytes = SecKeyCopyExternalRepresentation(candidate, nil) as Data?
+            else {
+                unreadable = true
+                continue
+            }
+            if bytes == expected { return key }
         }
+        guard !unreadable else { throw LANError.identity }
+        return nil
     }
 
     init(directory: URL, ephemeral: Bool, tag: Data = Data("com.hbmartin.TodosSync.tls".utf8)) throws {
@@ -83,9 +91,11 @@ public final class PairingStore: @unchecked Sendable {
             ? try JSONDecoder().decode([String: String].self, from: Data(contentsOf: file)) : [:]
     }
 
-    func issue() throws -> String {
+    func issue(name: String = "CLI") throws -> String {
         let token = SymmetricKey(size: .bits256).withUnsafeBytes { hex($0) }
-        try update(String(UUID().uuidString.prefix(8)), hex(SHA256.hash(data: Data(token.utf8))))
+        let label = name.prefix(40).filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
+        let device = (label.isEmpty ? "Phone" : label) + "-" + UUID().uuidString.prefix(8)
+        try update(String(device), hex(SHA256.hash(data: Data(token.utf8))))
         return token
     }
 

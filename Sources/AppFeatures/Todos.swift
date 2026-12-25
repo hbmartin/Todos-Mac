@@ -24,7 +24,11 @@ public enum BridgeCommand: Sendable {
     case resolve(Bool)
 }
 public typealias BridgeClient = @MainActor @Sendable (BridgeCommand) async throws -> Void
-public typealias LANSyncClient = @Sendable (String?) async throws -> String?
+public enum LANCommand: Sendable {
+    case pair, cancel, copyLink
+    case revoke(String)
+}
+public typealias LANSyncClient = @MainActor @Sendable (LANCommand) async throws -> Void
 public typealias LoginItemClient = @MainActor @Sendable (Bool) async throws -> Bool
 
 @Reducer
@@ -40,6 +44,7 @@ struct Todos {
         var peers = 0
         var devices: [String] = []
         var pairing: String?
+        var networkMessage: String?
         var login = false
         var error: String?
 
@@ -52,13 +57,12 @@ struct Todos {
         case binding(BindingAction<State>)
         case snapshot(DocumentSnapshot)
         case status(BridgeStatus)
-        case network(Int, [String])
+        case network(Int, [String], String?, String?)
         case addTodoButtonTapped
         case sortCompletedTodos
         case todos(IdentifiedActionOf<Todo>)
         case bridge(BridgeCommand)
-        case pair(String?)
-        case pairing(String?)
+        case lan(LANCommand)
         case login(Bool)
         case loginChanged(Bool)
         case failure(String?)
@@ -124,16 +128,17 @@ struct Todos {
                     await send(.failure(error.localizedDescription))
                 }
             case .status(let status): state.bridge = status
-            case .network(let peers, let devices):
+            case .network(let peers, let devices, let pairing, let message):
+                state.pairing = pairing
+                state.networkMessage = message
                 state.peers = peers
                 state.devices = devices
-            case .pair(let revoke):
-                return .run { send in
-                    try await send(.pairing(lan(revoke)))
+            case .lan(let command):
+                return .run { _ in
+                    try await lan(command)
                 } catch: { error, send in
                     await send(.failure(error.localizedDescription))
                 }
-            case .pairing(let value): state.pairing = value
             case .login(let enable):
                 return .run { send in
                     try await send(.loginChanged(login(enable)))
