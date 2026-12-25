@@ -86,7 +86,8 @@ import TodoModel
         pairing = try PairingStore(directory: directory)
         do {
             let identity = try TLSIdentityStore(directory: directory, ephemeral: ephemeral)
-            listener = WebSocketListenerProvider(document: id.id, pairing: pairing, identity: identity)
+            listener = WebSocketListenerProvider(
+                document: id.id, pairing: pairing, identity: identity, checkpointURL: checkpointURL)
         } catch {
             listener = nil
             startupError = NSError(
@@ -126,14 +127,14 @@ import TodoModel
         editingDueFor dueID: String? = nil, _ change: @Sendable (inout DocumentSnapshot) throws -> Void
     ) throws {
         try live.edit(editingDueFor: dueID, change)
-        listener?.flush()
         try checkpoint()
+        listener?.flush()
     }
 
     public func publish(_ branch: TodoDocument) throws {
         try live.merge(branch)
-        listener?.flush()
         try checkpoint()
+        listener?.flush()
     }
 
     public func checkpoint() throws {

@@ -74,6 +74,7 @@ final class WebSocketListenerProvider {
     private nonisolated static let deviceHeader = "X-Todos-Sync-Device"
     private var peers: [UUID: (info: PeerConnectionInfo, deviceID: String, state: SyncState)] = [:]
     var peeredConnections: [PeerConnectionInfo] { peers.values.map(\.info) }
+    let checkpointURL: URL
     let document: String
     let pairing: PairingStore
     let identity: TLSIdentityStore
@@ -84,7 +85,8 @@ final class WebSocketListenerProvider {
     private var challenges = [UUID: PinPairing]()
     private nonisolated static let windowHeader = "X-Todos-Window"
 
-    init(document: String, pairing: PairingStore, identity: TLSIdentityStore) {
+    init(document: String, pairing: PairingStore, identity: TLSIdentityStore, checkpointURL: URL) {
+        self.checkpointURL = checkpointURL
         self.document = document
         self.pairing = pairing
         self.identity = identity
@@ -313,6 +315,8 @@ final class WebSocketListenerProvider {
         try branch.raw.receiveSyncMessage(state: peer.state, message: data)
         if branch.heads != live.heads {
             _ = try branch.snapshot()
+            // Never advertise incoming heads until restart can recover them.
+            try branch.raw.save().write(to: checkpointURL, options: .atomic)
             try live.merge(branch)
         }
         flush()

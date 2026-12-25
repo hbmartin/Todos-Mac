@@ -82,7 +82,6 @@ import SwiftUI
             do {
                 for try await snapshot in host.document.snapshots() {
                     menu.update(snapshot)
-                    try await host.checkpoint()
                 }
             } catch { menu.report(error) }
         }
