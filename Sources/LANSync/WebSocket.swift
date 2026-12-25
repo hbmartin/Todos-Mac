@@ -2,6 +2,7 @@ import AutomergeRepo
 import CryptoKit
 import Foundation
 import Network
+import os
 
 struct Upgrade {
     static let reminders = "reminders-v1"
@@ -66,19 +67,19 @@ struct Upgrade {
 // NWConnection and process the HTTP upgrade and binary frames on one stream.
 @AutomergeRepo final class WebSocket {
     let connection: NWConnection
+    nonisolated private static let chunkSize = 65536
     private var buffer = Data()
     var device: String?
     var features: [String] = []
     var windowID: UUID?
     var closing = false
-    private var queuedBytes = 0
-    private var queuedFrames = 0
+    private let pending = OSAllocatedUnfairLock(initialState: (bytes: 0, frames: 0))
 
     init(_ connection: NWConnection) { self.connection = connection }
 
     private func fill() async throws {
         let chunk: Data = try await withCheckedThrowingContinuation { continuation in
-            connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, _, error in
+            connection.receive(minimumIncompleteLength: 1, maximumLength: Self.chunkSize) { data, _, _, error in
                 if let data, !data.isEmpty {
                     continuation.resume(returning: data)
                 } else {
@@ -97,16 +98,27 @@ struct Upgrade {
             if let range = buffer.range(of: end) {
                 guard range.lowerBound <= 16384 else { break }
                 let request = try Upgrade(buffer[..<range.lowerBound])
-                buffer.removeSubrange(..<range.upperBound)
+                Self.consume(range.upperBound, from: &buffer)
                 return request
             }
         }
         throw LANError.protocolViolation
     }
 
+    // Data.removeFirst advances the slice without releasing its prefix.
+    // Compact once per chunk at most, even for bursts of tiny frames.
+    nonisolated static func consume(_ size: Int, from buffer: inout Data) {
+        if size == buffer.count {
+            buffer = Data()
+        } else {
+            buffer.removeFirst(size)
+            if buffer.startIndex >= chunkSize { buffer = Data(buffer) }
+        }
+    }
+
     private func read(_ size: Int) async throws -> Data {
         while buffer.count < size { try await fill() }
-        defer { buffer.removeFirst(size) }
+        defer { Self.consume(size, from: &buffer) }
         return buffer.prefix(size)
     }
 
@@ -168,20 +180,27 @@ struct Upgrade {
 
     func write(_ bytes: Data, final: Bool = false) {
         guard !closing else { return }
-        // Bound outstanding writes if a client stops reading (including pongs).
-        guard final || (queuedFrames < 256 && queuedBytes + bytes.count <= 32 * 1024 * 1024) else {
+        let count = bytes.count
+        let accepted = pending.withLock { queue in
+            guard final || (queue.frames < 256 && queue.bytes + count <= 32 * 1024 * 1024) else {
+                return false
+            }
+            queue.bytes += count
+            queue.frames += 1
+            return true
+        }
+        guard accepted else {
             closing = true
             connection.cancel()
             return
         }
-        let count = bytes.count
-        queuedBytes += count
-        queuedFrames += 1
         closing = final
-        connection.send(content: bytes, completion: .contentProcessed { [weak self, connection] error in
-            Task { @AutomergeRepo in
-                self?.queuedBytes -= count
-                self?.queuedFrames -= 1
+        connection.send(content: bytes, completion: .contentProcessed { [pending, connection] error in
+            // Buffered reads can keep the repo actor busy across many sends.
+            // Release capacity immediately on the network callback queue.
+            pending.withLock { queue in
+                queue.bytes -= count
+                queue.frames -= 1
             }
             if final || error != nil { connection.cancel() }
         })

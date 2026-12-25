@@ -8,6 +8,22 @@ import TodoModel
 @testable import LANSync
 
 struct LANTests {
+    @Test func receiveBufferReleasesConsumedPrefixes() {
+        let payload = Data(repeating: 1, count: 4 * 1024 * 1024)
+        let nextHeader = Data([0x82, 0x80])
+        var buffer = Data()
+        for _ in 0..<8 {
+            buffer.append(payload)
+            buffer.append(nextHeader)
+            WebSocket.consume(payload.count, from: &buffer)
+            #expect(buffer.startIndex == 0)
+            #expect(buffer == nextHeader)
+            WebSocket.consume(nextHeader.count, from: &buffer)
+            #expect(buffer.startIndex == 0)
+            #expect(buffer.isEmpty)
+        }
+    }
+
     @Test(arguments: ["join", "peer", "request", "sync"])
     func jvmFrames(_ name: String) throws {
         let file = try #require(
