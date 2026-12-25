@@ -104,6 +104,15 @@ fun main(args: Array<String>) {
         return
     }
     val pairing = Pairing(Files.readString(file).trim())
+    do {
+        runCommand(pairing, args)
+        if (args.first() != "watch") return
+        System.err.println("Host disconnected. Reconnecting…")
+        Thread.sleep(1000)
+    } while (true)
+}
+
+private fun runCommand(pairing: Pairing, args: Array<String>) {
     Repo.load().use { repo ->
         val dialer = pairing.dialer()
         val connection = repo.dial(dialer)
@@ -119,7 +128,9 @@ fun main(args: Array<String>) {
                 val events = LinkedBlockingQueue<Boolean>()
                 handle.addChangeListener { events.offer(true) }
                 show()
-                while (events.take()) show()
+                while (connection.isConnected) {
+                    if (events.poll(1, SECONDS) == true) show()
+                }
             }
             else -> {
                 val (id, edited) = handle.withDocument {
