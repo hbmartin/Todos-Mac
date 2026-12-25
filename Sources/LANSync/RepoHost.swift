@@ -107,7 +107,7 @@ import TodoModel
         storage = Checkpoint(directory: directory)
         let exists = FileManager.default.fileExists(atPath: file.path)
         // An empty replacement document could turn a storage failure into deletes.
-        if !exists && ["shadow.json", "checkpoint", "devices.json"].contains(where: {
+        if !exists && ["shadow.json", "devices.json"].contains(where: {
             FileManager.default.fileExists(atPath: directory.appendingPathComponent($0).path)
         }) {
             throw LANError.storage
@@ -150,7 +150,17 @@ import TodoModel
             try handle.doc.merge(other: saved)
             live = try TodoDocument(handle.doc)
         } else {
-            let fresh = try TodoDocument()
+            // First launch may have stopped between checkpoint and ID writes.
+            // Only the initial empty document can be safely assigned a new ID.
+            let fresh: TodoDocument
+            if FileManager.default.fileExists(atPath: storage.url.path) {
+                let saved = try Document(Data(contentsOf: storage.url))
+                guard !saved.keys(obj: .ROOT).isEmpty else { throw LANError.storage }
+                fresh = try TodoDocument(saved)
+                guard try fresh.snapshot() == DocumentSnapshot() else { throw LANError.storage }
+            } else {
+                fresh = try TodoDocument()
+            }
             let handle = try await repo.import(handle: DocHandle(id: id, doc: fresh.raw))
             live = try TodoDocument(handle.doc)
             try checkpoint()

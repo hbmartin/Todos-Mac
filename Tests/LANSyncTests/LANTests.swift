@@ -118,6 +118,25 @@ struct LANTests {
         #expect(try load().fingerprint == replacement.fingerprint)
     }
 
+    @Test func interruptedFirstLaunchReusesCheckpoint() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(newID())
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let first = try await RepoHost(directory: directory, ephemeral: true, preferredPort: 0)
+        let initial = try first.document.fork().heads
+        await first.stop()
+        let id = directory.appendingPathComponent("document-id")
+        try FileManager.default.removeItem(at: id)
+        let recovered = try await RepoHost(directory: directory, ephemeral: true, preferredPort: 0)
+        #expect(try recovered.document.fork().heads == initial)
+        #expect(FileManager.default.fileExists(atPath: id.path))
+        _ = try await recovered.issue()
+        await recovered.stop()
+        try FileManager.default.removeItem(at: id)
+        await #expect(throws: LANError.storage) {
+            _ = try await RepoHost(directory: directory, ephemeral: true, preferredPort: 0)
+        }
+    }
+
     @Test func localDocumentSurvivesIdentityFailure() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(newID())
         defer { try? FileManager.default.removeItem(at: directory) }
