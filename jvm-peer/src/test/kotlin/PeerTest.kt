@@ -41,7 +41,11 @@ class PeerTest {
             val type = mapper.readTree(bytes)["type"].asText()
             frames.putIfAbsent(type, bytes)
         }
-        Repo.load().use { host ->
+        // Force find() to request the document before the host sends sync frames.
+        val config = RepoConfig.builder()
+            .announcePolicy { _, _ -> CompletableFuture.completedFuture(false) }
+            .build()
+        Repo.load(config).use { host ->
             val original = host.create(doc.save()).get()
             val acceptor = host.makeAcceptor("memory://test")
             Repo.load().use { client ->
