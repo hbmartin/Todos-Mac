@@ -30,6 +30,63 @@ private final class Pin: NSObject, URLSessionDelegate {
 
 struct LoopbackTests {
     @Test(.timeLimit(.minutes(1)))
+    func establishedLimitsAndReuse() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(newID())
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let host = try await RepoHost(directory: directory, ephemeral: true)
+        var credentials: [String] = []
+        for _ in 0..<5 { credentials.append(try await host.issue()) }
+        for _ in 0..<100 {
+            if await host.port != nil { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let port = await host.port
+        let url = URL(string: "wss://127.0.0.1:\(try #require(port))/")!
+        var sessions: [URLSession] = []
+        defer { sessions.forEach { $0.invalidateAndCancel() } }
+
+        func join(_ credential: String) async throws -> URLSessionWebSocketTask {
+            let fields = URLComponents(string: credential)!.queryItems!
+            let pin = fields.first { $0.name == "fingerprint" }!.value!
+            let secret = fields.first { $0.name == "secret" }!.value!
+            let config = URLSessionConfiguration.ephemeral
+            config.timeoutIntervalForRequest = 3
+            let session = URLSession(configuration: config, delegate: Pin(pin), delegateQueue: nil)
+            sessions.append(session)
+            var request = URLRequest(url: url)
+            request.setValue("Bearer " + secret, forHTTPHeaderField: "Authorization")
+            request.setValue(newID(), forHTTPHeaderField: "X-Todos-Sync-Device")
+            let socket = session.webSocketTask(with: request)
+            socket.resume()
+            let frame = SyncV1Msg.JoinMsg(senderId: newID())
+            try await socket.send(.data(RepoWireCodec.encode(.join(frame))))
+            guard case .data(let data) = try await socket.receive(),
+                case .peer = try RepoWireCodec.decode(data)
+            else { throw LANError.protocolViolation }
+            return socket
+        }
+
+        let first = try await join(credentials[0])
+        for _ in 1..<4 { _ = try await join(credentials[0]) }
+        await #expect(throws: (any Error).self) { try await join(credentials[0]) }
+        #expect(await host.peers == 4)
+        for credential in credentials[1...3] {
+            for _ in 0..<4 { _ = try await join(credential) }
+        }
+        await #expect(throws: (any Error).self) { try await join(credentials[4]) }
+        #expect(await host.peers == 16)
+        first.cancel(with: .normalClosure, reason: nil)
+        for _ in 0..<100 {
+            if await host.peers == 15 { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(await host.peers == 15)
+        _ = try await join(credentials[0])
+        #expect(await host.peers == 16)
+        await host.stop()
+    }
+
+    @Test(.timeLimit(.minutes(1)))
     func handshakeAndSync() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(newID())
         defer { try? FileManager.default.removeItem(at: directory) }
