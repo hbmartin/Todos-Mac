@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import Security
+import Synchronization
 import X509
 
 enum LANError: Error { case identity, pairing, protocolViolation, disconnected, storage }
@@ -81,13 +82,13 @@ struct TLSIdentityStore {
     }
 }
 
-public final class PairingStore: @unchecked Sendable {
-    private let lock = NSLock()
+public final class PairingStore: Sendable {
+    private let records = Mutex(Records())
     private let file: URL?
 
     // A malformed store must disable LAN access without replacing credentials.
     init() { file = nil }
-    private struct Records: Codable {
+    private struct Records: Codable, Sendable {
         var version = 2
         var active: [String: String] = [:]
         var revoked: Set<String> = []
@@ -108,8 +109,7 @@ public final class PairingStore: @unchecked Sendable {
         case active(String), revoked, unknown
     }
 
-    private var records = Records()
-    public var devices: [String] { lock.withLock { records.active.keys.sorted() } }
+    public var devices: [String] { records.withLock { $0.active.keys.sorted() } }
 
     public init(directory: URL) throws {
         let file = directory.appendingPathComponent("devices.json")
@@ -117,16 +117,18 @@ public final class PairingStore: @unchecked Sendable {
         guard FileManager.default.fileExists(atPath: file.path) else { return }
         let bytes = try Data(contentsOf: file)
         let decoder = JSONDecoder()
+        var loaded = Records()
         if let legacy = try? decoder.decode([String: String].self, from: bytes) {
-            records.active = legacy
+            loaded.active = legacy
         } else {
-            records = try decoder.decode(Records.self, from: bytes)
+            loaded = try decoder.decode(Records.self, from: bytes)
         }
-        try records.validate()
+        try loaded.validate()
+        records.withLock { $0 = loaded }
     }
 
     func devices(connected: Set<String>) -> [PairedDevice] {
-        lock.withLock {
+        records.withLock { records in
             records.active.keys.sorted().map {
                 PairedDevice(id: $0, connected: connected.contains($0), lastSeen: records.lastSeen?[$0])
             }
@@ -134,7 +136,7 @@ public final class PairingStore: @unchecked Sendable {
     }
 
     func seen(_ id: String) {
-        lock.withLock {
+        records.withLock { records in
             guard let file, records.active[id] != nil else { return }
             if records.lastSeen == nil { records.lastSeen = [:] }
             records.lastSeen?[id] = Date()
@@ -152,7 +154,7 @@ public final class PairingStore: @unchecked Sendable {
     }
 
     func update(_ id: String, _ hash: String?) throws {
-        try lock.withLock {
+        try records.withLock { records in
             guard let file else { throw LANError.storage }
             var updated = records
             if let hash {
@@ -173,7 +175,7 @@ public final class PairingStore: @unchecked Sendable {
     func authorization(for header: String?) -> Authorization {
         guard let header, header.hasPrefix("Bearer ") else { return .unknown }
         let hash = hex(SHA256.hash(data: Data(header.dropFirst(7).utf8)))
-        return lock.withLock {
+        return records.withLock { records in
             if let id = records.active.first(where: { $0.value == hash })?.key { return .active(id) }
             return records.revoked.contains(hash) ? .revoked : .unknown
         }

@@ -23,7 +23,7 @@ let package = Package(
             "OpenSSL", "TodoDocument", .product(name: "AutomergeRepo", package: "automerge-repo-swift"),
             .product(name: "PotentCodables", package: "PotentCodables"),
             .product(name: "X509", package: "swift-certificates")
-        ]),
+        ], swiftSettings: [.swiftLanguageMode(.v6)]),
         .target(name: "AppFeatures", dependencies: [
             "TodoModel", "RemindersBridge", "LANSync", .product(name: "ComposableArchitecture", package: "swift-composable-architecture")
         ]),

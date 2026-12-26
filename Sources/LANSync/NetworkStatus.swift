@@ -57,7 +57,8 @@ public struct ManualAddress: Hashable, Sendable {
             guard getnameinfo(address, socklen_t(address.pointee.sa_len), &host, socklen_t(host.count),
                 nil, 0, NI_NUMERICHOST) == 0,
                 let endpoint = endpoint(interface: String(cString: entry.ifa_name),
-                    host: String(cString: host), port: port),
+                    host: String(decoding: host.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self),
+                    port: port),
                 !result.contains(endpoint) else { continue }
             result.append(endpoint)
         }
