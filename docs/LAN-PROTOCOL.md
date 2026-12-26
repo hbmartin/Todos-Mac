@@ -27,9 +27,9 @@ todos-sync://pair?fingerprint=<64-hex>&secret=<64-hex>&document=automerge:<base5
 
 The host accepts up to 16 established peers, with at most four per pairing credential across all sender IDs. The upgrade response includes the non-secret device ID in `X-Todos-Sync-Device`. Excess connections close before peering. Disconnecting releases capacity. A reconnect using the same sender ID and credential replaces the old connection, even at capacity. Pending handshakes have separate limits of 16 overall and four per address. Each IPv6 /64 is limited to eight pending sockets. At capacity a source may replace its own oldest unauthenticated handshake. If the source has no eligible handshake, it can replace the oldest unauthenticated handshake at least one second old in the narrowest full pool (address, /64, or global). The upgrade deadline is three seconds, with up to 15 seconds total to join.
 
-The Kotlin peer uses automerge-java 0.0.9 Repo and WebSocketDialer. Its in-memory two-repo test records actual frames in `Tests/LANSyncTests/Fixtures`. See [schema](SCHEMA.md) for operations.
+Swift tests decode recorded peer frames in `Tests/LANSyncTests/Fixtures`. See [schema](SCHEMA.md) for operations.
 
-The Kotlin sync-core module tracks heads in each incoming request or sync for the paired document. The first byte is 0x42 or 0x43, followed by an unsigned LEB128 count and that many 32-byte hashes. Report synced only on exact set equality with local heads. Forget remote heads on disconnect.
+Track heads in each incoming request or sync for the paired document. The first byte is 0x42 or 0x43, followed by an unsigned LEB128 count and that many 32-byte hashes. Report synced only on exact set equality with local heads. Forget remote heads on disconnect.
 
 ## Android v1 capabilities
 

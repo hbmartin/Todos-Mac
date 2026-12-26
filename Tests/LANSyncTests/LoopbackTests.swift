@@ -410,7 +410,7 @@ extension LoopbackTests {
         let host = Process()
         let products = Bundle(for: Pin.self).bundleURL.deletingLastPathComponent()
         host.executableURL = products.appendingPathComponent("todos-sync-host")
-        host.arguments = [directory.path, "--control"]
+        host.arguments = [directory.path]
         let input = Pipe()
         host.standardInput = input
         try host.run()

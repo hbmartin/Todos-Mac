@@ -2,7 +2,5 @@
 .swiftpm/
 *.xcodeproj/
 Config/Local.xcconfig
-.gradle/
 build/
 .DS_Store
-.kotlin/
