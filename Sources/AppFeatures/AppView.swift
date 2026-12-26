@@ -4,6 +4,12 @@ import RemindersBridge
 import SwiftUI
 import TodoModel
 
+struct MenuDrafts: Codable, Sendable {
+    let input: String
+    let add: TodoItem?
+    let text: [String: [TextFieldKind: TextDraft]]
+}
+
 @MainActor public final class MenuController {
     let store: StoreOf<Todos>
 
@@ -21,23 +27,69 @@ import TodoModel
     public func update(_ status: BridgeStatus) { store.send(.status(status)) }
     public func update(_ status: NetworkStatus) { store.send(.network(status)) }
 
-    public func finishPendingEdits() async -> Bool {
-        let adding = store.adding
-        let deletes = Set(store.removing.keys)
+    public func restoreDrafts(from url: URL) {
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        do {
+            let drafts = try JSONDecoder().decode(MenuDrafts.self, from: Data(contentsOf: url))
+            store.send(.restore(drafts))
+        } catch {
+            store.send(.failure("Couldn’t read the draft backup. Recover it from " + url.path))
+        }
+    }
+
+    public func finishPendingEdits(
+        in list: String? = nil, savingDraftsTo url: URL? = nil,
+        discardIfBackupFails: () -> Bool = { false }
+    ) async -> Bool {
+        let deletes = Set(store.removing.keys.filter { list == nil || store.todos[id: $0]?.item.listId == list })
+        let writes = store.writing
+        let previousFailures = store.failedWrites
         for id in deletes { store.send(.expire(id)) }
-        for todo in store.todos {
+        for todo in store.todos where list == nil || todo.item.listId == list {
             for (field, draft) in todo.drafts where !draft.saving {
                 store.send(.todos(.element(id: todo.id, action: .commit(field))))
             }
         }
-        // Wait through in-flight saves, including a second save if typing continued.
-        for await _ in store.publisher.savingEdits.first(where: { !$0 }).values {}
-        let failedDelete = store.failedWrites.contains {
-            if case .delete(let id) = $0 { return deletes.contains(id) }
-            return false
+        for await _ in store.publisher.first(where: { !$0.savingEdits(in: list) }).values {}
+        let failed = store.failedWrites.contains { mutation in
+            if case .text = mutation { return false }
+            if case .delete(let id) = mutation { return deletes.contains(id) }
+            return writes.contains(mutation) || !previousFailures.contains(mutation)
         }
-        let failedAdd = adding && store.failedAdd != nil
-        return !failedDelete && !failedAdd && !store.todos.contains { !$0.drafts.isEmpty }
+        if failed { return false }
+        var text: [String: [TextFieldKind: TextDraft]] = [:]
+        for row in store.todos where !row.drafts.isEmpty && (list == nil || row.item.listId == list) {
+            text[row.id] = row.drafts
+        }
+        if list == nil {
+            for case let .text(id, field, value, base) in store.failedWrites where text[id]?[field] == nil {
+                text[id, default: [:]][field] = TextDraft(value: value, base: base, failed: true)
+            }
+        }
+        let add = store.failedAdd
+        let hasDrafts = !text.isEmpty || (add != nil && (list == nil || add?.listId == list))
+        guard let url, list == nil else { return !hasDrafts }
+        do {
+            if FileManager.default.fileExists(atPath: url.path) {
+                // Never overwrite a backup that could not be restored.
+                do {
+                    _ = try JSONDecoder().decode(MenuDrafts.self, from: Data(contentsOf: url))
+                } catch {
+                    if !hasDrafts { return true }
+                    try FileManager.default.moveItem(at: url, to: url.appendingPathExtension(UUID().uuidString))
+                }
+            }
+            if hasDrafts {
+                let saved = MenuDrafts(input: store.quickAdd, add: add, text: text)
+                try JSONEncoder().encode(saved).write(to: url, options: .atomic)
+            } else if FileManager.default.fileExists(atPath: url.path) {
+                try FileManager.default.removeItem(at: url)
+            }
+            return true
+        } catch {
+            report(error)
+            return hasDrafts && discardIfBackupFails()
+        }
     }
 
     public func report(_ error: Error) { store.send(.failure(error.localizedDescription)) }
@@ -89,7 +141,7 @@ public struct AppView: View {
             }
             if let review = store.bridge.unlinkReview {
                 Text("Stop sharing “\(review.calendar.name)”?").font(.headline)
-                Text("This list is read-only or unavailable. Discarding removes these changes from Todos Sync and paired devices. Apple reminders stay intact.")
+                Text("Reminders sync is paused. Retry saving these changes or discard them from Todos Sync and paired devices. Apple reminders stay intact.")
                     .font(.caption).fixedSize(horizontal: false, vertical: true)
                 ScrollView {
                     LazyVStack(alignment: .leading) {
@@ -99,6 +151,7 @@ public struct AppView: View {
                     }
                 }.frame(maxHeight: 110)
                 HStack {
+                    Button("Retry") { store.send(.bridge(.toggle(review.calendar.id, false))) }
                     Button("Keep Sharing") { store.send(.bridge(.toggle(review.calendar.id, true))) }
                     Button("Discard Edits and Stop Sharing", role: .destructive) {
                         store.send(.bridge(.discardAndUnlink(review)))
@@ -119,7 +172,17 @@ public struct AppView: View {
                 }
             }
             ForEach(Array(store.failedWrites.enumerated()), id: \.offset) { _, mutation in
-                if let todo = store.todos[id: mutation.target] {
+                if case let .text(_, field, value, _) = mutation {
+                    HStack {
+                        Text("Recovered \(field.rawValue) from a deleted reminder").lineLimit(2)
+                        Button("Copy") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(value, forType: .string)
+                        }
+                        Button("Discard", role: .destructive) { store.send(.discardRecovered(mutation)) }
+                    }
+                    Text(value).font(.caption).lineLimit(2).textSelection(.enabled)
+                } else if let todo = store.todos[id: mutation.target] {
                     HStack {
                         Text("Couldn’t \(mutation.operation) “\(todo.item.title)”").lineLimit(1)
                         Button("Retry") { store.send(.retry(mutation)) }
@@ -255,7 +318,7 @@ public struct AppView: View {
                 .font(.caption)
             ForEach(store.bridge.lists, id: \.id) { list in
                 Toggle(
-                    list.name,
+                    store.bridge.disconnecting[list.id] == nil ? list.name : list.name + " · Disconnecting — turn on to cancel",
                     isOn: Binding(
                         get: { store.bridge.enabled.contains(list.id) },
                         set: { store.send(.bridge(.toggle(list.id, $0))) }))

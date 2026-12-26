@@ -23,6 +23,8 @@ import SwiftUI
 
 @MainActor final class Delegate: NSObject, NSApplicationDelegate, ObservableObject {
     private var host: RepoHost?
+    private let directory = URL.applicationSupportDirectory.appending(path: "com.hbmartin.TodosSync")
+    private var draftsURL: URL { directory.appending(path: "menu-drafts.json") }
     @Published var controller: MenuController?
     @Published var message = "Starting Todos Sync…"
 
@@ -35,7 +37,14 @@ import SwiftUI
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let host else { return .terminateNow }
         Task {
-            let saved = await controller?.finishPendingEdits() ?? true
+            let saved = await controller?.finishPendingEdits(savingDraftsTo: draftsURL) {
+                let alert = NSAlert()
+                alert.messageText = "Quit without saving drafts?"
+                alert.informativeText = "The Mac couldn’t store a local copy. Quitting will lose unsaved text and Quick Add drafts."
+                alert.addButton(withTitle: "Keep Editing")
+                alert.addButton(withTitle: "Discard Drafts and Quit").hasDestructiveAction = true
+                return alert.runModal() == .alertSecondButtonReturn
+            } ?? true
             if saved { await host.stop() }
             sender.reply(toApplicationShouldTerminate: saved)
         }
@@ -43,7 +52,6 @@ import SwiftUI
     }
 
     private func start() async throws {
-        let directory = URL.applicationSupportDirectory.appending(path: "com.hbmartin.TodosSync")
         let port = ProcessInfo.processInfo.environment["TODOS_PORT"].flatMap(UInt16.init)
             ?? UInt16(exactly: UserDefaults.standard.integer(forKey: "SyncPort")) ?? 0
         let host = try await RepoHost(directory: directory, preferredPort: port == 0 ? 47321 : port)
@@ -73,10 +81,12 @@ import SwiftUI
                 case .disk: openPrivacy("AllFiles")
                 case .refresh: bridge.start()
                 case .toggle(let id, let enabled):
-                    if !enabled, await self?.controller?.finishPendingEdits() == false { return }
+                    if !enabled, let list = bridge.documentList(for: id),
+                        await self?.controller?.finishPendingEdits(in: list) == false { return }
                     bridge.toggle(id, enabled: enabled)
                 case .discardAndUnlink(let review):
-                    guard await self?.controller?.finishPendingEdits() != false else { return }
+                    guard let list = bridge.documentList(for: review.calendar.id),
+                        await self?.controller?.finishPendingEdits(in: list) != false else { return }
                     bridge.discardAndUnlink(review)
                 case .resolve(let apply): bridge.resolve(apply: apply)
                 }
@@ -100,6 +110,9 @@ import SwiftUI
                 }
                 return SMAppService.mainApp.status == .enabled
             }, enabled: SMAppService.mainApp.status == .enabled)
+        let initial = try host.document.fork()
+        menu.update(try initial.snapshot(), heads: initial.heads)
+        menu.restoreDrafts(from: draftsURL)
         controller = menu
         // One consumer preserves rapid transitions across the actor boundary.
         let health = AsyncStream<Bool>.makeStream()

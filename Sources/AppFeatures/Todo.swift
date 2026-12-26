@@ -2,7 +2,7 @@ import ComposableArchitecture
 import SwiftUI
 import TodoModel
 
-public enum TextFieldKind: Hashable, Sendable { case title, notes }
+public enum TextFieldKind: String, Codable, Hashable, Sendable { case title, notes }
 
 public enum Mutation: Equatable, Sendable {
     case add(TodoItem)
@@ -52,7 +52,7 @@ public enum Mutation: Equatable, Sendable {
         let id: String
         switch self {
         case .add(let item):
-            guard snapshot.lists[item.listId] != nil else { return }
+            guard snapshot.lists[item.listId] != nil, snapshot.todos[item.id] == nil else { return }
             snapshot.todos[item.id] = item
             return
         case .text(let key, let field, let value, _):
@@ -83,7 +83,7 @@ public enum Mutation: Equatable, Sendable {
     }
 }
 
-struct TextDraft: Equatable {
+struct TextDraft: Codable, Equatable {
     var value: String
     var base: Data
     var saving = false
