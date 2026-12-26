@@ -22,6 +22,7 @@ import SwiftUI
 }
 
 @MainActor final class Delegate: NSObject, NSApplicationDelegate, ObservableObject {
+    private var host: RepoHost?
     @Published var controller: MenuController?
     @Published var message = "Starting Todos Sync…"
 
@@ -32,9 +33,10 @@ import SwiftUI
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let controller, controller.hasPendingDeletes else { return .terminateNow }
+        guard let host else { return .terminateNow }
         Task {
-            let saved = await controller.finishDeletes()
+            let saved = await controller?.finishPendingEdits() ?? true
+            if saved { await host.stop() }
             sender.reply(toApplicationShouldTerminate: saved)
         }
         return .terminateLater
@@ -45,11 +47,17 @@ import SwiftUI
         let port = ProcessInfo.processInfo.environment["TODOS_PORT"].flatMap(UInt16.init)
             ?? UInt16(exactly: UserDefaults.standard.integer(forKey: "SyncPort")) ?? 0
         let host = try await RepoHost(directory: directory, preferredPort: port == 0 ? 47321 : port)
+        self.host = host
         let gateway = EventKitGateway()
         let bridge = try BridgeCoordinator(
             gateway: gateway, document: host.document, directory: directory,
             publish: { try await host.publish($0) })
         let menu = MenuController(
+            currentRow: { id in
+                guard let revision = try? host.document.fork(),
+                    let item = try? revision.snapshot().todos[id] else { return nil }
+                return (item, revision.heads)
+            },
             mutate: { mutation in
                 let dueID: String?
                 if case .due(let id, _) = mutation { dueID = id } else { dueID = nil }
@@ -58,13 +66,15 @@ import SwiftUI
                     mutation.apply(to: &$0)
                 }
             },
-            bridge: { command in
+            bridge: { [weak self] command in
                 switch command {
                 case .access:
                     if try await gateway.authorize() { bridge.start() } else { openPrivacy("Reminders") }
                 case .disk: openPrivacy("AllFiles")
                 case .refresh: bridge.start()
-                case .toggle(let id, let enabled): bridge.toggle(id, enabled: enabled)
+                case .toggle(let id, let enabled):
+                    if !enabled, await self?.controller?.finishPendingEdits() == false { return }
+                    bridge.toggle(id, enabled: enabled)
                 case .resolve(let apply): bridge.resolve(apply: apply)
                 }
             },
@@ -106,6 +116,7 @@ import SwiftUI
         Task {
             do {
                 for try await (snapshot, heads) in host.document.revisions() {
+                    guard host.document.isCurrent(heads) else { continue }
                     menu.update(snapshot, heads: heads)
                 }
             } catch { menu.report(error) }

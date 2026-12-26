@@ -272,6 +272,53 @@ import TodoModel
         #expect(try document.snapshot().todos[item.id]?.title == "Buy milk today")
     }
 
+    @Test func lostAccessAfterPublishPreservesMergeBase() async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        let document = try TodoDocument()
+        let store = ShadowStore(url: file)
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        let item = TodoItem(title: "milk", listId: "inbox")
+        fake.rows = [AppleItem(identifier: "apple", item: item)]
+        bridge.toggles["inbox"] = true
+        try await bridge.pass()
+        let interrupted = try BridgeCoordinator(gateway: fake, document: document, store: store) {
+            fake.access = false
+        }
+        fake.rows[0].item.title = "milk today"
+        await #expect(throws: BridgeError.self) { try await interrupted.pass() }
+        #expect(try store.load().heads == document.heads)
+        fake.access = true
+        try document.edit { $0.todos[item.id]?.title = "milk today!" }
+        let restarted = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        try await restarted.pass()
+        #expect(fake.rows.first?.item.title == "milk today!")
+    }
+
+    @Test func deleteBeforeUnlink() async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        let document = try TodoDocument()
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: .init(url: file))
+        let item = TodoItem(title: "Old task", listId: "inbox")
+        fake.rows = [AppleItem(identifier: "apple", item: item)]
+        bridge.toggles["inbox"] = true
+        try await bridge.pass()
+        try document.edit { $0.todos[item.id] = nil }
+        bridge.toggles["inbox"] = false
+        fake.rejected = ["apple"]
+        try await bridge.pass()
+        #expect(!bridge.status.healthy)
+        #expect(bridge.status.enabled.contains("inbox"))
+        #expect(fake.rows.count == 1)
+        fake.rejected = []
+        try await bridge.pass()
+        #expect(fake.rows.isEmpty)
+        try await bridge.pass()
+        #expect(bridge.status.enabled.isEmpty)
+        #expect(fake.lists.count == 1)
+    }
+
     @Test func concurrentTextThenUnlink() async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()

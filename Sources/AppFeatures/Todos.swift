@@ -73,6 +73,12 @@ struct Todos {
             ].compactMap { $0 }.joined(separator: "\n")
         }
 
+        var savingEdits: Bool {
+            adding || !removing.isEmpty || todos.contains { todo in
+                todo.drafts.values.contains { !$0.failed }
+            }
+        }
+
         var filteredTodos: IdentifiedArrayOf<Todo.State> {
             todos.filter { removing[$0.id] == nil && $0.item.listId == selection && filter.includes(isComplete: $0.item.completed) }
         }
@@ -99,6 +105,7 @@ struct Todos {
         case failure(String?)
     }
 
+    var currentRow: @Sendable (String) -> (TodoItem, Data)? = { _ in nil }
     let mutate: TodoStoreClient
     let bridge: BridgeClient
     let lan: LANSyncClient
@@ -173,6 +180,19 @@ struct Todos {
                     return .none
                 }
                 if draft.value == value {
+                    // The checkpoint and snapshot arrive on independent tasks. A new
+                    // keystroke must see the saved text and its matching edit base together.
+                    if state.todos[id: id]?.heads == draft.base {
+                        switch field {
+                        case .title: state.todos[id: id]?.item.title = value
+                        case .notes: state.todos[id: id]?.item.notes = value
+                        }
+                        state.todos[id: id]?.heads = heads
+                    } else if state.todos[id: id]?.heads != heads, let (item, merged) = currentRow(id) {
+                        // An intervening revision may include remote edits to either field.
+                        state.todos[id: id]?.item = item
+                        state.todos[id: id]?.heads = merged
+                    }
                     state.todos[id: id]?.drafts[field] = nil
                 } else {
                     // Continue typing from the saved branch, before merging concurrent peer edits.

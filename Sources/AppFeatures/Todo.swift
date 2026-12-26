@@ -112,6 +112,7 @@ struct Todo {
 
     var body: some ReducerOf<Self> {
         Reduce { state, action in
+            if case .commit(let field) = action { return .cancel(id: field) }
             if case .edit(let field, let value) = action {
                 var draft = state.drafts[field] ?? TextDraft(value: value, base: state.heads)
                 draft.value = value

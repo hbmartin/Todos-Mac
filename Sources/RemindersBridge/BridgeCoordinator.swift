@@ -218,10 +218,22 @@ public struct BridgeStatus: Equatable, Sendable {
         let calendars = try gateway.calendars()
         status.lists = calendars
         try await finishUnlinks()
+        var deferredUnlinks = [String: Bool]()
         let requests = toggles
         for (identifier, enabled) in requests {
             if let id = shadow.calendars.first(where: { $0.value == identifier })?.key {
                 if !enabled {
+                    // The menu checkpoints deletes before disabling sharing. Keep the
+                    // Apple identifiers until those deletes pass review and EventKit.
+                    if calendars.contains(where: { $0.id == identifier }) {
+                        let remote = try document.fork().snapshot(dueFallback: shadow.snapshot.todos)
+                        if remote.lists[id] != nil, shadow.snapshot.todos.values.contains(where: {
+                            $0.listId == id && remote.todos[$0.id] == nil
+                        }) {
+                            deferredUnlinks[identifier] = false
+                            continue
+                        }
+                    }
                     // Persist intent before the document deletion can reach another replica.
                     shadow.unlinking.insert(id)
                     try store.save(shadow)
@@ -265,7 +277,7 @@ public struct BridgeStatus: Equatable, Sendable {
         }
         let selected = apple.lists.keys.compactMap { shadow.calendars[$0] }
         let reminders = try await gateway.fetch(selected)
-        guard toggles.isEmpty, calendars == (try gateway.calendars()) else {
+        guard toggles == deferredUnlinks, calendars == (try gateway.calendars()) else {
             schedule()
             return
         }
@@ -456,7 +468,6 @@ public struct BridgeStatus: Equatable, Sendable {
         shadow.existingItems = shadow.existingItems.filter { shadow.pending[$0.key] != nil }
         shadow.existingLists = shadow.existingLists.filter { shadow.pendingLists[$0.key] != nil }
         status.enabled = Set(shadow.calendars.values)
-        status.lists = try gateway.calendars()
         let pendingItems = retry.items.union(retry.ambiguous).union(shadow.pending.keys)
         let pendingLists = retry.lists.union(shadow.pendingLists.keys)
         let pending = pendingItems.count + pendingLists.count
@@ -466,6 +477,11 @@ public struct BridgeStatus: Equatable, Sendable {
         try store.save(committed)
         shadow = committed
         status.lastSync = shadow.lastSuccess
+        // Refresh the menu only after the published revision has a durable merge base.
+        status.lists = try gateway.calendars()
+        if !deferredUnlinks.isEmpty, retry.items.isDisjoint(with: plan.deleteTodos) {
+            schedule()
+        }
         status.healthy = healthy
         status.pendingWrites = pending
         if healthy {
