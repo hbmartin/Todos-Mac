@@ -203,8 +203,8 @@ public struct BridgeStatus: Equatable, Sendable {
         schedule()
     }
 
-    private func clearDeletionReview() {
-        heldPlan = nil
+    private func hideDeletionReview() {
+        decision = nil
         heldItems.removeAll()
         status.held = 0
         status.deletionPreview = []
@@ -212,9 +212,7 @@ public struct BridgeStatus: Equatable, Sendable {
 
     private func failure(_ error: Error) {
         // Keep the consent requirement, but require a fresh preview after recovery.
-        decision = nil
-        status.held = 0
-        status.deletionPreview = []
+        hideDeletionReview()
         status.healthy = false
         status.pendingWrites = nil
         if case BridgeError.access = error {
@@ -424,8 +422,7 @@ public struct BridgeStatus: Equatable, Sendable {
                 ? "Multiple reminders match an interrupted save. Resolve duplicates in Reminders, then click Retry."
                 : nil
             status.pendingWrites = nil
-            clearDeletionReview()
-            decision = nil
+            hideDeletionReview()
             changed(status)
             return
         }
@@ -678,12 +675,14 @@ public struct BridgeStatus: Equatable, Sendable {
         let approved = requiresConsent && decision == true
         try apply(&plan, apple: apple, identifiers: &ids, retry: &retry, waiting: waiting,
             approved: approved)
-        // Individual deletes have run. A surviving list can gain new reminders
-        // before publication recovers, so keep that list under review.
+        // A rejected or protected list can gain reminders even after a successful
+        // publish. Require a fresh preview for it, but release individual deletes.
         if approved {
+            let survivingLists = plan.deleteLists.intersection(retry.lists)
             heldPlan?.deleteTodos.removeAll()
-            heldPlan?.deleteLists.formIntersection(retry.lists)
-            if heldPlan?.deleteLists.isEmpty == true { clearDeletionReview() }
+            heldPlan?.deleteLists = survivingLists
+            if survivingLists.isEmpty { heldPlan = nil }
+            hideDeletionReview()
         }
         try branch.write(plan.target)
         // Keep newly assigned UUIDs stable if the Mac stops after publishing the
@@ -694,7 +693,10 @@ public struct BridgeStatus: Equatable, Sendable {
             try store.save(shadow)
         }
         try await publish(branch, nil)
-        clearDeletionReview()
+        if !approved {
+            heldPlan = nil
+            hideDeletionReview()
+        }
         shadow.snapshot = try branch.snapshot()
         shadow.heads = branch.heads
         // Keep the observed Apple values as the merge base for pending writes.
@@ -718,19 +720,22 @@ public struct BridgeStatus: Equatable, Sendable {
         let pendingItems = retry.items.union(retry.ambiguous).union(shadow.pending.keys)
         let pendingLists = retry.lists.union(shadow.pendingLists.keys)
         let pending = pendingItems.count + pendingLists.count
-        // Approval can bypass several timers. Calendars that rejected deletes
-        // together will retry together, including their earlier rejections.
-        let failedDeleteLists = Set(plan.deleteTodos.intersection(retry.rejectedDeletes).compactMap {
-            apple.todos[$0]?.listId
-        })
-        let deferredLists = waiting.subtracting(failedDeleteLists)
-        var deletesByList = [String: Int]()
-        var activeDeletes = 0
-        for key in requestedDeletes.intersection(retry.items) {
-            guard let list = apple.todos[key]?.listId else { continue }
-            deletesByList[list, default: 0] += 1
-            if !deferredLists.contains(list) { activeDeletes += 1 }
+        // Count only calendars that will actually retry together. Approval may
+        // have bypassed several timers at different stages of backoff.
+        let ambiguousLists = Set(retry.ambiguous.compactMap { remote.todos[$0]?.listId })
+        var retryDelays = [String: Duration]()
+        for id in shadow.unlinking.intersection(retry.failedCalendars).subtracting(ambiguousLists) {
+            let attempt = unlinkRetries[id]?.attempt ?? 0
+            if attempt < 2 { retryDelays[id] = attempt == 0 ? .seconds(5) : .seconds(30) }
         }
+        var deletesByDelay = [Duration: Int]()
+        var deletingLists = Set<String>()
+        for key in requestedDeletes.intersection(retry.items) {
+            guard let list = apple.todos[key]?.listId, let delay = retryDelays[list] else { continue }
+            deletingLists.insert(list)
+            deletesByDelay[delay, default: 0] += 1
+        }
+        let retryStart = now()
         var needsFollowUp = retryDue
         for id in shadow.unlinking {
             let failures = pendingItems.contains {
@@ -742,27 +747,22 @@ public struct BridgeStatus: Equatable, Sendable {
                 continue
             }
             // A move blocked by the other calendar's timer consumes no attempt.
-            let ambiguousCreate = retry.ambiguous.contains { remote.todos[$0]?.listId == id }
-            guard ambiguousCreate || retry.failedCalendars.contains(id) else { continue }
-            // Include this list's earlier rejections, even if approval bypassed
-            // its delay. Other lists still in backoff have independent retries.
-            let ownDeletes = deletesByList[id] ?? 0
-            let nextCount = activeDeletes + (deferredLists.contains(id) ? ownDeletes : 0)
-            let failedBulkDelete = ownDeletes > 0 && Plan.needsApproval(for: nextCount)
-            let attempt = unlinkRetries[id]?.attempt ?? 0
-            if ambiguousCreate || failedBulkDelete || attempt >= 2 {
+            guard ambiguousLists.contains(id) || retry.failedCalendars.contains(id) else { continue }
+            guard let delay = retryDelays[id],
+                !deletingLists.contains(id) || !Plan.needsApproval(for: deletesByDelay[delay, default: 0])
+            else {
                 needsFollowUp = true
                 shadow.rejectedUnlinks = (shadow.rejectedUnlinks ?? []).union([id])
                 unlinkRetries[id] = nil
-            } else {
-                let delay: Duration = attempt == 0 ? .seconds(5) : .seconds(30)
-                let deadline = now().advanced(by: delay)
-                unlinkRetries[id] = (attempt + 1, deadline)
-                Task { [weak self] in
-                    try? await Task.sleep(for: delay)
-                    guard self?.unlinkRetries[id]?.deadline == deadline else { return }
-                    self?.schedule()
-                }
+                continue
+            }
+            let deadline = retryStart.advanced(by: delay)
+            let attempt = unlinkRetries[id]?.attempt ?? 0
+            unlinkRetries[id] = (attempt + 1, deadline)
+            Task { [weak self] in
+                try? await Task.sleep(for: delay)
+                guard self?.unlinkRetries[id]?.deadline == deadline else { return }
+                self?.schedule()
             }
         }
         let healthy = retry.errors.isEmpty && pending == 0 && shadow.unlinking.isEmpty
