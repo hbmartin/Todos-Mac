@@ -305,6 +305,33 @@ import TodoModel
         #expect(try document.snapshot().todos.count == fake.rows.count)
     }
 
+    @Test(arguments: [true, false]) func emptyListUnderReview(apply: Bool) async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        let document = try TodoDocument()
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: .init(url: file))
+        bridge.toggles["inbox"] = true
+        fake.rows = (0..<6).map {
+            AppleItem(identifier: String($0), item: TodoItem(title: "Task", listId: "inbox"))
+        }
+        try await bridge.pass()
+        let inbox = try #require(bridge.documentList(for: "inbox"))
+        try document.edit { $0.unlink(inbox) }
+        try await bridge.pass()
+        #expect(bridge.status.held == 6)
+        fake.rows.removeAll()
+        try await bridge.pass()
+        #expect(bridge.status.held == 0)
+        #expect(bridge.status.hasDeletionReview)
+        #expect(bridge.status.deletionPreview == ["Entire list · Inbox"])
+        bridge.resolve(apply: apply)
+        try await bridge.pass()
+        #expect(!bridge.status.hasDeletionReview)
+        #expect(bridge.status.healthy)
+        #expect(fake.lists.isEmpty == apply)
+        #expect(try document.snapshot().lists.isEmpty == apply)
+    }
+
     @Test func concurrentTextAfterRetry() async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()

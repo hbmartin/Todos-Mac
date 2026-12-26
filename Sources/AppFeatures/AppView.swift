@@ -231,8 +231,12 @@ public struct AppView: View {
                         store.send(.bridge(.discardAndUnlink(review)))
                     }
                 }
-            } else if store.bridge.held > 0 {
-                Text("Delete \(store.bridge.held) reminders from Apple Reminders?")
+            } else if store.bridge.hasDeletionReview {
+                if store.bridge.held == 0 {
+                    Text("Delete the empty lists shown below from Apple Reminders?")
+                } else {
+                    Text("Delete \(store.bridge.held) reminders from Apple Reminders?")
+                }
                 ScrollView {
                     LazyVStack(alignment: .leading) {
                         ForEach(store.bridge.deletionPreview.indices, id: \.self) { index in
