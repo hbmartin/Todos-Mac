@@ -1,6 +1,7 @@
 import AppFeatures
 import EventKit
 import LANSync
+import OSLog
 import RemindersBridge
 import ServiceManagement
 import SwiftUI
@@ -9,15 +10,26 @@ import SwiftUI
     @NSApplicationDelegateAdaptor(Delegate.self) var delegate
     var body: some Scene {
         MenuBarExtra("Todos Sync", systemImage: "checklist") {
-            if let controller = delegate.controller {
-                AppView(controller)
-            } else {
-                VStack {
-                    Text(delegate.message).textSelection(.enabled)
-                    Button("Quit") { NSApp.terminate(nil) }
-                }.padding()
-            }
+            MenuContent(delegate: delegate)
         }.menuBarExtraStyle(.window)
+    }
+}
+
+private let startupLog = Logger(subsystem: "com.hbmartin.TodosSync", category: "Startup")
+
+private struct MenuContent: View {
+    @ObservedObject var delegate: Delegate
+
+    var body: some View {
+        if let controller = delegate.controller {
+            AppView(controller)
+                .onAppear { startupLog.notice("Main menu appeared") }
+        } else {
+            VStack {
+                Text(delegate.message).textSelection(.enabled)
+                Button("Quit") { NSApp.terminate(nil) }
+            }.padding()
+        }
     }
 }
 
@@ -30,7 +42,13 @@ import SwiftUI
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Task {
-            do { try await start() } catch { message = String(describing: error) }
+            do {
+                try await start()
+            } catch {
+                let failure = error as NSError
+                startupLog.error("Startup failed: \(failure.domain, privacy: .public) code \(failure.code)")
+                message = "Todos Sync couldn’t start. " + String(describing: error)
+            }
         }
     }
 
@@ -54,12 +72,18 @@ import SwiftUI
     private func start() async throws {
         let port = ProcessInfo.processInfo.environment["TODOS_PORT"].flatMap(UInt16.init)
             ?? UInt16(exactly: UserDefaults.standard.integer(forKey: "SyncPort")) ?? 0
+        message = "Opening the sync document and network listener…"
+        startupLog.notice("\(self.message, privacy: .public)")
         let host = try await RepoHost(directory: directory, preferredPort: port == 0 ? 47321 : port)
         self.host = host
+        message = "Loading Reminders settings…"
+        startupLog.notice("\(self.message, privacy: .public)")
         let gateway = EventKitGateway()
         let bridge = try BridgeCoordinator(
             gateway: gateway, document: host.document, directory: directory,
             publish: { try await host.publish($0, expecting: $1) })
+        message = "Preparing the menu…"
+        startupLog.notice("\(self.message, privacy: .public)")
         let menu = MenuController(
             currentRow: { id in
                 guard let revision = try? host.document.fork(),
@@ -111,6 +135,7 @@ import SwiftUI
                 return SMAppService.mainApp.status == .enabled
             }, enabled: SMAppService.mainApp.status == .enabled)
         controller = menu
+        startupLog.notice("Menu controller ready")
         // One consumer preserves rapid transitions across the actor boundary.
         let health = AsyncStream<Bool>.makeStream()
         bridge.changed = { [weak menu] status in
