@@ -470,7 +470,7 @@ import TodoModel
         #expect(try document.snapshot().lists.isEmpty)
     }
 
-    @Test func unavailableListNeedsWarningEvenWithoutPendingWrites() async throws {
+    @Test(arguments: [false, true]) func unavailableListNeedsWarningEvenWithoutPendingWrites(returns: Bool) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
         let item = TodoItem(title: "Only copy", listId: "inbox")
@@ -486,7 +486,13 @@ import TodoModel
         #expect(review.unavailable)
         #expect(review.edits.isEmpty)
         #expect(try document.snapshot().todos[item.id] != nil)
-        bridge.approvedUnlink = review
+        if returns {
+            fake.lists = [AppleList(id: "inbox", name: "Inbox")]
+            try await bridge.pass()
+            #expect(bridge.status.unlinkReview?.unavailable == false)
+            #expect(try document.snapshot().todos[item.id] != nil)
+        }
+        bridge.approvedUnlink = try #require(bridge.status.unlinkReview)
         try await bridge.pass()
         #expect(try document.snapshot().lists.isEmpty)
     }

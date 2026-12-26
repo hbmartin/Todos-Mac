@@ -272,16 +272,16 @@ public struct BridgeStatus: Equatable, Sendable {
                     edits.append("Rename list · " + list.name)
                 }
                 let available = calendars.first { $0.id == identifier }
-                if !edits.isEmpty || available == nil {
+                let awaitingReview = shadow.rejectedUnlinks?.contains(id) == true
+                if !edits.isEmpty || available == nil || awaitingReview {
                     let calendar = available ?? AppleList(
                         id: identifier, name: (shadow.snapshot.lists[id]?.name ?? "List") + " (unavailable)", writable: false)
                     let review = UnlinkReview(calendar: calendar, edits: edits.sorted(),
                         unavailable: available == nil, heads: heads)
                     if approval?.confirms(review, in: document) != true {
-                        if calendar.writable, approval?.calendar.id != identifier,
-                            shadow.rejectedUnlinks?.contains(id) != true { continue }
+                        if calendar.writable, approval?.calendar.id != identifier, !awaitingReview { continue }
                         // Keep the review pending even if access returns before the user decides.
-                        if shadow.rejectedUnlinks?.contains(id) != true {
+                        if !awaitingReview {
                             shadow.rejectedUnlinks = (shadow.rejectedUnlinks ?? []).union([id])
                             try store.save(shadow)
                         }
