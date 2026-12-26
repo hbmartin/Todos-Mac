@@ -35,7 +35,7 @@ struct LANTests {
     }
 
     @Test(arguments: ["join", "peer", "request", "sync"])
-    func jvmFrames(_ name: String) throws {
+    func recordedPeerFrames(_ name: String) throws {
         let file = try #require(
             Bundle.module.url(forResource: name, withExtension: "cbor", subdirectory: "Fixtures"))
         let message = try RepoWireCodec.decode(Data(contentsOf: file))

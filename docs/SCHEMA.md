@@ -24,5 +24,3 @@ Timestamps use Automerge milliseconds since the Unix epoch. Due strings use Greg
 Set updatedAt on edits. Delete a todo by removing its map key. Delete a list and its member keys together. Move a todo by changing listId. Peers splice text in place so concurrent edits share a common text object.
 
 The bridge compares the last synced snapshot with EventKit and the document per field. A deletion wins over an edit. Concurrent title or notes changes fork from the shadow heads, apply the Apple edit and merge. Other conflicting todo values use the later of EventKit lastModifiedDate and updatedAt, with ties going to the document. EventKit calendars have no modification timestamp, so simultaneous list renames use the document name. The Mac journals pending creates before calling EventKit and checks newly appearing matching objects after interruption. Ambiguous reminder matches defer that create. Ambiguous list recovery pauses the pass.
-
-Capture a Kotlin `TextEdit` with `beginTextEdit` when typing starts. Commit on the serialized document executor. The code-point splice runs at the captured heads and a follow-up transaction sets `updatedAt`.
