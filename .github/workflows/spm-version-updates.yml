@@ -1,0 +1,32 @@
+name: Swift Package Version Updates
+
+on:
+  pull_request:
+    paths:
+      - Package.swift
+      - Package.resolved
+      - .github/workflows/spm-version-updates.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  spm-version-updates:
+    # Fork PRs get a read-only token, so the report comment can't be posted.
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: hbmartin/github-action-spm_version_updates@v3
+        with:
+          package-manifest-paths: Package.swift
+          # OpenSSL and automerge-repo-swift are pinned with exact:, which is skipped by default.
+          check-when-exact: true
+          report-above-maximum: true
+          cache-version-tags: false
