@@ -29,6 +29,12 @@ struct ShadowStore {
     func save(_ shadow: Shadow) throws { try JSONEncoder().encode(shadow).write(to: url, options: .atomic) }
 }
 
+public struct UnlinkReview: Equatable, Sendable {
+    public let calendar: AppleList
+    public let edits: [String]
+    fileprivate let heads: Data
+}
+
 public struct BridgeStatus: Equatable, Sendable {
     public fileprivate(set) var healthy = false
     public var mode = "Waiting for access"
@@ -42,6 +48,7 @@ public struct BridgeStatus: Equatable, Sendable {
     }
     public var lists: [AppleList] = []
     public var enabled: Set<String> = []
+    public var unlinkReview: UnlinkReview?
     public var held = 0
     public var deletionPreview: [String] = []
     public var pendingWrites: Int?
@@ -55,7 +62,7 @@ public struct BridgeStatus: Equatable, Sendable {
     let document: TodoDocument.Reader
     let store: ShadowStore
     let watcher = ReminderStoreWatcher()
-    let publish: (TodoDocument) async throws -> Void
+    let publish: (TodoDocument, Data?) async throws -> Void
     var shadow: Shadow
     var running = false
     var scheduled = false
@@ -64,13 +71,14 @@ public struct BridgeStatus: Equatable, Sendable {
     var heldPlan: Plan?
     var heldItems = Set<String>()
     var decision: Bool?
+    var approvedUnlink: UnlinkReview?
     var jobs = [Task<Void, Never>]()
     public private(set) var status = BridgeStatus()
     public var changed: (BridgeStatus) -> Void = { _ in }
 
     public convenience init(
         gateway: EventKitGateway, document: TodoDocument.Reader, directory: URL,
-        publish: @escaping (TodoDocument) async throws -> Void
+        publish: @escaping (TodoDocument, Data?) async throws -> Void
     ) throws {
         try self.init(
             gateway: gateway, document: document,
@@ -81,7 +89,8 @@ public struct BridgeStatus: Equatable, Sendable {
         gateway: RemindersGateway, document: TodoDocument, store: ShadowStore,
         checkpoint: @escaping () throws -> Void = {}
     ) throws {
-        try self.init(gateway: gateway, document: document.reader, store: store) { branch in
+        try self.init(gateway: gateway, document: document.reader, store: store) { branch, expected in
+            if let expected, !document.reader.isCurrent(expected) { throw SchemaError.stale }
             try document.merge(branch)
             try checkpoint()
         }
@@ -89,7 +98,7 @@ public struct BridgeStatus: Equatable, Sendable {
 
     private init(
         gateway: RemindersGateway, document: TodoDocument.Reader, store: ShadowStore,
-        publish: @escaping (TodoDocument) async throws -> Void
+        publish: @escaping (TodoDocument, Data?) async throws -> Void
     ) throws {
         self.gateway = gateway
         self.document = document
@@ -134,6 +143,12 @@ public struct BridgeStatus: Equatable, Sendable {
         schedule()
     }
 
+    public func discardAndUnlink(_ review: UnlinkReview) {
+        guard status.unlinkReview == review else { return }
+        approvedUnlink = review
+        schedule()
+    }
+
     public func resolve(apply: Bool) {
         decision = apply
         schedule()
@@ -170,22 +185,63 @@ public struct BridgeStatus: Equatable, Sendable {
     }
 
     private func finishUnlinks(calendars: [AppleList]) async throws {
-        for id in shadow.unlinking {
+        let approval = approvedUnlink
+        approvedUnlink = nil
+        status.unlinkReview = nil
+        for id in shadow.unlinking.sorted() {
             let branch = try document.fork()
-            // A missing document list can be an interrupted unlink. Otherwise
-            // reconcile outstanding edits before removing the Apple identifiers.
-            if calendars.contains(where: { $0.id == shadow.calendars[id] }) {
-                let remote = try branch.snapshot(dueFallback: shadow.snapshot.todos)
-                if remote.lists[id] != nil {
-                    let previous = shadow.snapshot.todos.values.filter { $0.listId == id }
-                    let current = remote.todos.values.filter { $0.listId == id }
-                    guard previous.count == current.count, current.allSatisfy({ item in
-                        shadow.snapshot.todos[item.id]?.sameFields(as: item) == true
-                    }) else { continue }
+            let heads = branch.heads
+            let remote = try branch.snapshot(dueFallback: shadow.snapshot.todos)
+            let previous = shadow.snapshot.todos
+            let affected = Set(previous.keys).union(remote.todos.keys).filter { key in
+                previous[key]?.listId == id || remote.todos[key]?.listId == id
+            }
+            // A missing document list can be an interrupted unlink.
+            if remote.lists[id] != nil, let identifier = shadow.calendars[id] {
+                var edits = affected.compactMap { key -> String? in
+                    guard let item = remote.todos[key] else { return previous[key].map { "Delete · " + $0.title } }
+                    guard let old = previous[key] else { return "Add · " + item.title }
+                    if old.listId != item.listId {
+                        var originalList = item
+                        originalList.listId = old.listId
+                        if old.listId == id, !old.sameFields(as: originalList) {
+                            return "Move and edits · " + item.title
+                        }
+                        return "Move · " + item.title
+                    }
+                    return old.sameFields(as: item) ? nil : "Edit · " + item.title
+                }
+                if let list = remote.lists[id], let old = shadow.snapshot.lists[id], old.name != list.name {
+                    edits.append("Rename list · " + list.name)
+                }
+                if !edits.isEmpty {
+                    let calendar = calendars.first { $0.id == identifier } ?? AppleList(
+                        id: identifier, name: (shadow.snapshot.lists[id]?.name ?? "List") + " (unavailable)", writable: false)
+                    if calendar.writable { continue }
+                    let review = UnlinkReview(calendar: calendar, edits: edits.sorted(), heads: heads)
+                    guard let approval, approval.calendar == calendar, approval.edits == review.edits,
+                        document.isCurrent(approval.heads), document.isCurrent(heads)
+                    else {
+                        status.unlinkReview = review
+                        return
+                    }
                 }
             }
-            try branch.edit { $0.unlink(id) }
-            try await publish(branch)
+            try branch.edit { snapshot in
+                // Undo moves across the boundary so the other list cannot receive
+                // a spurious deletion or a duplicate on the next reconciliation.
+                if remote.lists[id] != nil {
+                    for key in affected {
+                        if let original = previous[key]?.listId, original != id {
+                            snapshot.todos[key]?.listId = original
+                        } else {
+                            snapshot.todos[key] = nil
+                        }
+                    }
+                }
+                snapshot.unlink(id)
+            }
+            try await publish(branch, heads)
             for item in shadow.snapshot.todos.values where item.listId == id {
                 shadow.identifiers[item.id] = nil
             }
@@ -247,6 +303,17 @@ public struct BridgeStatus: Equatable, Sendable {
             if toggles[identifier] == enabled { toggles[identifier] = nil }
         }
         try await finishUnlinks(calendars: calendars)
+        if status.unlinkReview != nil {
+            status.enabled = Set(shadow.calendars.values)
+            status.healthy = false
+            status.error = nil
+            status.pendingWrites = nil
+            status.held = 0
+            status.deletionPreview = []
+            decision = nil
+            changed(status)
+            return
+        }
         var apple = DocumentSnapshot()
         // Never let a journal entry claim another list's successful create.
         guard Set(shadow.calendars.values).count == shadow.calendars.count else {
@@ -447,7 +514,7 @@ public struct BridgeStatus: Equatable, Sendable {
             shadow.identifiers.merge(imported) { _, identifier in identifier }
             try store.save(shadow)
         }
-        try await publish(branch)
+        try await publish(branch, nil)
         shadow.snapshot = try branch.snapshot()
         shadow.heads = branch.heads
         // Keep the observed Apple values as the merge base for pending writes.

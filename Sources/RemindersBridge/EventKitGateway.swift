@@ -5,6 +5,7 @@ import TodoModel
 public struct AppleList: Equatable, Sendable {
     public var id: String
     public var name: String
+    public var writable = true
 }
 
 struct AppleItem {
@@ -33,7 +34,9 @@ enum BridgeError: Error {
 
     func calendars() throws -> [AppleList] {
         guard authorized else { throw BridgeError.access }
-        return store.calendars(for: .reminder).map { AppleList(id: $0.calendarIdentifier, name: $0.title) }
+        return store.calendars(for: .reminder).map {
+            AppleList(id: $0.calendarIdentifier, name: $0.title, writable: $0.allowsContentModifications)
+        }
     }
 
     func resolves(_ identifier: String, list: Bool) -> Bool {

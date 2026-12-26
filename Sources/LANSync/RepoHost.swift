@@ -192,7 +192,8 @@ import TodoModel
         return branch.heads
     }
 
-    public func publish(_ branch: TodoDocument) throws {
+    public func publish(_ branch: TodoDocument, expecting heads: Data? = nil) throws {
+        if let heads, !document.isCurrent(heads) { throw SchemaError.stale }
         // Preserve the bridge's original branch as its reconciliation base.
         let candidate = try live.fork()
         try candidate.merge(branch)

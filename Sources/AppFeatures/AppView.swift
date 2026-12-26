@@ -87,7 +87,24 @@ public struct AppView: View {
             if let error = store.error {
                 Text(error).foregroundStyle(.red).textSelection(.enabled)
             }
-            if store.bridge.held > 0 {
+            if let review = store.bridge.unlinkReview {
+                Text("Stop sharing “\(review.calendar.name)”?").font(.headline)
+                Text("This list is read-only or unavailable. Discarding removes these changes from Todos Sync and paired devices. Apple reminders stay intact.")
+                    .font(.caption).fixedSize(horizontal: false, vertical: true)
+                ScrollView {
+                    LazyVStack(alignment: .leading) {
+                        ForEach(review.edits.indices, id: \.self) { index in
+                            Text(review.edits[index]).font(.caption)
+                        }
+                    }
+                }.frame(maxHeight: 110)
+                HStack {
+                    Button("Keep Sharing") { store.send(.bridge(.toggle(review.calendar.id, true))) }
+                    Button("Discard Edits and Stop Sharing", role: .destructive) {
+                        store.send(.bridge(.discardAndUnlink(review)))
+                    }
+                }
+            } else if store.bridge.held > 0 {
                 Text("Delete \(store.bridge.held) reminders from Apple Reminders?")
                 ScrollView {
                     LazyVStack(alignment: .leading) {
