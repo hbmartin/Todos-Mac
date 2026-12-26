@@ -67,8 +67,13 @@ struct TLSIdentityStore {
             key = generated
             let signer = try Certificate.PrivateKey(key)
             let name = try DistinguishedName { CommonName("Todos Sync") }
+            // The default serial initializer crashes under Thread Sanitizer on arm64.
+            var serial = [UInt8](repeating: 0, count: 20)
+            guard SecRandomCopyBytes(kSecRandomDefault, serial.count, &serial) == errSecSuccess else {
+                throw LANError.identity
+            }
             let cert = try Certificate(
-                version: .v3, serialNumber: .init(), publicKey: signer.publicKey,
+                version: .v3, serialNumber: .init(bytes: serial), publicKey: signer.publicKey,
                 notValidBefore: Date().addingTimeInterval(-300),
                 notValidAfter: Date().addingTimeInterval(315_360_000),
                 issuer: name, subject: name, signatureAlgorithm: .ecdsaWithSHA256, extensions: .init(),
