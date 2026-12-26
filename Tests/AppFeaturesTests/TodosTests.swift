@@ -341,15 +341,59 @@ import TodoModel
         defer { try? FileManager.default.removeItem(at: url) }
         let menu = MenuController(mutate: { _ in Data() }, bridge: { _ in },
             lan: { _ in }, login: { $0 }, enabled: false)
+        var snapshot = DocumentSnapshot()
+        let home = TodoList(name: "Home")
+        snapshot.lists = [home.id: home, list.id: list]
+        menu.update(snapshot, heads: Data())
+        menu.store.send(.binding(.set(\.selection, list.id)))
         menu.store.send(.binding(.set(\.quickAdd, "Call plumber")))
         #expect(await menu.finishPendingEdits(savingDraftsTo: url))
         let resumed = MenuController(mutate: { _ in Data() }, bridge: { _ in },
             lan: { _ in }, login: { $0 }, enabled: false)
+        resumed.update(snapshot, heads: Data())
+        #expect(resumed.store.selection == home.id)
         resumed.restoreDrafts(from: url)
+        #expect(resumed.store.selection == list.id)
         #expect(resumed.store.quickAdd == "Call plumber")
         #expect(resumed.store.failedAdd == nil)
         resumed.store.send(.binding(.set(\.quickAdd, "")))
         #expect(!FileManager.default.fileExists(atPath: url.path))
+    }
+
+    @Test(arguments: [true, false])
+    func missingQuickAddDestinationRequiresChoice(legacy: Bool) async throws {
+        let home = TodoList(name: "Home")
+        let saved: MenuDrafts
+        if legacy {
+            saved = try JSONDecoder().decode(MenuDrafts.self, from: Data(#"{"input":"Call","text":{}}"#.utf8))
+        } else {
+            saved = MenuDrafts(Todos.State(selection: list.id, quickAdd: "Call", lists: [list]))
+        }
+        var changes: [Mutation] = []
+        let store = TestStore(initialState: Todos.State(selection: home.id, lists: [home])) {
+            reducer { changes.append($0) }
+        } withDependencies: {
+            $0.uuid = .incrementing
+        }
+        store.exhaustivity = .off
+        await store.send(.restore(saved))
+        #expect(store.state.selection.isEmpty)
+        var snapshot = DocumentSnapshot()
+        snapshot.lists[home.id] = home
+        await store.send(.snapshot(snapshot))
+        await store.send(.addTodoButtonTapped)
+        await store.finish()
+        #expect(changes.isEmpty)
+        #expect(store.state.quickAdd == "Call")
+        await store.send(.binding(.set(\.selection, home.id)))
+        await store.send(.addTodoButtonTapped)
+        await store.finish()
+        guard case .add(let item) = changes.first else {
+            Issue.record("Expected add after choosing a list")
+            return
+        }
+        #expect(item.listId == home.id)
+        #expect(item.title == "Call")
     }
 
     @Test func retryUpdatesBackupBeforeNextQuit() async throws {

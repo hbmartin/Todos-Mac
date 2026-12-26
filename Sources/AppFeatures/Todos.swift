@@ -44,6 +44,7 @@ struct Todos {
         var quickAdd = ""
         var adding = false
         var failedAdd: TodoItem?
+        var hasUnsubmittedInput: Bool { failedAdd == nil && !quickAdd.isEmpty }
         var failedWrites: [Mutation] = []
         var writing: [Mutation] = []
         var removing: [String: Deletion] = [:]
@@ -145,7 +146,9 @@ struct Todos {
             switch action {
             case .snapshot(let snapshot, let heads):
                 state.lists = snapshot.lists.values.sorted { $0.name < $1.name }
-                if snapshot.lists[state.selection] == nil { state.selection = state.lists.first?.id ?? "" }
+                if snapshot.lists[state.selection] == nil {
+                    state.selection = state.hasUnsubmittedInput ? "" : state.lists.first?.id ?? ""
+                }
                 let first = state.todos.isEmpty
                 var sort = false
                 state.failedWrites.removeAll { mutation in
@@ -169,7 +172,11 @@ struct Todos {
                     return delayedSort()
                 }
             case .restore(let saved):
-                if saved.add == nil { state.quickAdd = saved.input }
+                if saved.add == nil, !saved.input.isEmpty {
+                    state.quickAdd = saved.input
+                    // Older backups have no destination. Require an explicit choice in that case too.
+                    state.selection = state.lists.first { $0.id == saved.inputListID }?.id ?? ""
+                }
                 if let item = saved.add, state.todos[id: item.id] == nil {
                     state.failedAdd = item
                     state.quickAdd = saved.input
@@ -309,6 +316,7 @@ struct Todos {
                 let title = state.quickAdd.trimmingCharacters(in: .whitespacesAndNewlines)
                 if title.isEmpty {
                     state.failedAdd = nil
+                    if state.quickAdd.isEmpty, state.selection.isEmpty { state.selection = state.lists.first?.id ?? "" }
                 } else if var item = state.failedAdd {
                     item.title = title
                     if !state.selection.isEmpty { item.listId = state.selection }

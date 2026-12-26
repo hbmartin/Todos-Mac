@@ -8,6 +8,7 @@ import TodoModel
 struct MenuDrafts: Codable, Equatable, Sendable {
     let input: String
     let add: TodoItem?
+    var inputListID: String?
     let text: [String: [TextFieldKind: TextDraft]]
 
     var isEmpty: Bool { input.isEmpty && add == nil && text.isEmpty }
@@ -23,7 +24,8 @@ extension MenuDrafts {
         for case let .text(id, field, value, base) in state.failedWrites where fields[id]?[field] == nil {
             fields[id, default: [:]][field] = TextDraft(value: value, base: base, failed: true)
         }
-        self.init(input: state.quickAdd, add: state.failedAdd, text: fields)
+        self.init(input: state.quickAdd, add: state.failedAdd,
+            inputListID: state.hasUnsubmittedInput ? state.selection : nil, text: fields)
     }
 }
 
@@ -244,9 +246,13 @@ public struct AppView: View {
             }
             Divider()
             if settings || store.lists.isEmpty {
+                if store.lists.isEmpty && store.hasUnsubmittedInput {
+                    Text("Share a list to finish your Quick Add draft.")
+                }
                 ScrollView { controls }.frame(maxHeight: 420)
             } else {
                 Picker("List", selection: $store.selection) {
+                    if store.selection.isEmpty { Text("Choose a list for this draft").tag("") }
                     ForEach(store.lists) { Text($0.name).tag($0.id) }
                 }
                 Picker("Filter", selection: $store.filter) {
@@ -260,7 +266,9 @@ public struct AppView: View {
                         .onChange(of: store.adding) { _, adding in
                             if !adding { quickAddFocused = true }
                         }
-                    Button(store.adding || store.failedAdd == nil ? "Add" : "Retry") { store.send(.addTodoButtonTapped) }.disabled(store.adding || store.quickAdd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button(store.adding || store.failedAdd == nil ? "Add" : "Retry") { store.send(.addTodoButtonTapped) }
+                        .disabled(store.adding || store.selection.isEmpty ||
+                            store.quickAdd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
                 if !store.adding, let failed = store.failedAdd {
                     if let list = store.lists.first(where: { $0.id == failed.listId }) {
