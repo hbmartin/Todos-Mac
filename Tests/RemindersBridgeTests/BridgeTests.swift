@@ -178,7 +178,7 @@ import TodoModel
         #expect(try document.snapshot().lists[other.id] == nil)
     }
 
-    @Test func ambiguousCreateDoesNotBlockUnrelatedEdits() async throws {
+    @Test(arguments: [true, false]) func ambiguousCreateDoesNotBlockUnrelatedEdits(discard: Bool) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
         let document = try TodoDocument()
@@ -206,10 +206,25 @@ import TodoModel
         try await bridge.pass()
         let review = try #require(bridge.status.unlinkReview)
         #expect(review.edits == ["Add · Match"])
-        bridge.discardAndUnlink(review)
-        try await bridge.pass()
-        #expect(bridge.status.disconnecting.isEmpty)
-        #expect(fake.rows.count == 3)
+        #expect(bridge.status.error?.contains("Resolve duplicates in Reminders") == true)
+        if discard {
+            bridge.discardAndUnlink(review)
+            try await bridge.pass()
+            #expect(bridge.status.disconnecting.isEmpty)
+            #expect(fake.rows.count == 3)
+            return
+        }
+        let resumed = try BridgeCoordinator(gateway: fake, document: document, store: .init(url: file))
+        try await resumed.pass()
+        #expect(resumed.status.error?.contains("Resolve duplicates in Reminders") == true)
+        fake.rows.removeFirst()
+        resumed.toggle("inbox", enabled: false)
+        try await resumed.pass()
+        try await resumed.pass()
+        #expect(resumed.status.unlinkReview == nil)
+        #expect(resumed.status.error == nil)
+        #expect(resumed.status.disconnecting.isEmpty)
+        #expect(fake.rows.count == 2)
     }
 
     @Test func failedDestinationCreateReachesMoveReview() async throws {
@@ -775,6 +790,94 @@ import TodoModel
         bridge.now = { deadline }
         try await bridge.pass()
         #expect(fake.rows.count == remaining)
+    }
+
+    @Test func restoreSplitBurstDuringBackoff() async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        fake.rows = (0..<10).map { AppleItem(identifier: String($0), item: TodoItem(title: "Task", listId: "inbox")) }
+        let document = try TodoDocument()
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: .init(url: file))
+        bridge.toggles["inbox"] = true
+        try await bridge.pass()
+        let inbox = try #require(bridge.documentList(for: "inbox"))
+        fake.rejected = ["inbox"]
+        try document.edit { $0.lists[inbox]?.name = "Pending" }
+        bridge.toggle("inbox", enabled: false)
+        try await bridge.pass()
+        let first = fake.rows.prefix(3).map { $0.item.id }
+        try document.edit { snapshot in
+            for id in first { snapshot.todos[id] = nil }
+        }
+        try await bridge.pass()
+        #expect(fake.rows.count == 10)
+        try document.edit { $0.todos.removeAll() }
+        try await bridge.pass()
+        #expect(bridge.status.held == 10)
+        bridge.resolve(apply: false)
+        try await bridge.pass()
+        #expect(try document.snapshot().todos.count == 10)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        bridge.now = { deadline }
+        try await bridge.pass()
+        #expect(fake.rows.count == 10)
+    }
+
+    @Test(arguments: [true, false]) func decisionAcrossRetryDeadline(apply: Bool) async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        fake.rows = (0..<7).map { AppleItem(identifier: String($0), item: TodoItem(title: "Task", listId: "inbox")) }
+        let document = try TodoDocument()
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: .init(url: file))
+        bridge.toggles["inbox"] = true
+        try await bridge.pass()
+        let old = fake.rows[0].item.id
+        fake.rejected = ["0"]
+        try document.edit { $0.todos[old] = nil }
+        bridge.toggle("inbox", enabled: false)
+        try await bridge.pass()
+        try document.edit { $0.todos.removeAll() }
+        try await bridge.pass()
+        #expect(bridge.status.held == 6)
+        bridge.resolve(apply: apply)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        bridge.now = { deadline }
+        fake.rejected = []
+        try await bridge.pass()
+        #expect(bridge.status.held == 0)
+        #expect(try document.snapshot().todos.count == (apply ? 0 : 6))
+        #expect(try document.snapshot().todos[old] == nil)
+        try await bridge.pass()
+        #expect(fake.rows.count == (apply ? 0 : 6))
+    }
+
+    @Test func partialApprovalIncludesEarlierRejectionsInReview() async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        fake.lists.append(AppleList(id: "home", name: "Home"))
+        fake.rows = (0..<9).map {
+            AppleItem(identifier: String($0), item: TodoItem(title: "Task", listId: $0 < 6 ? "inbox" : "home"))
+        }
+        let document = try TodoDocument()
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: .init(url: file))
+        bridge.toggles = ["inbox": true, "home": true]
+        try await bridge.pass()
+        fake.rejected = Set((0..<6).map(String.init))
+        let first = fake.rows.prefix(3).map { $0.item.id }
+        try document.edit { snapshot in
+            for id in first { snapshot.todos[id] = nil }
+        }
+        bridge.toggle("inbox", enabled: false)
+        try await bridge.pass()
+        try document.edit { $0.todos.removeAll() }
+        try await bridge.pass()
+        #expect(bridge.status.held == 6)
+        bridge.resolve(apply: true)
+        try await bridge.pass()
+        try await bridge.pass()
+        #expect(fake.rows.count == 6)
+        #expect(bridge.status.held == 0)
+        #expect(bridge.status.unlinkReview?.edits.count == 6)
     }
 
     @Test func waitingDeletesDoNotCountTowardApproval() async throws {

@@ -15,6 +15,7 @@ struct Shadow: Codable {
     var rows: [String: String] = [:]
     var unlinking: Set<String> = []
     var rejectedUnlinks: Set<String>?
+    var ambiguousCreates: Set<String>?
     var existingLists: [String: Set<String>] = [:]
     var existingItems: [String: Set<String>] = [:]
     var pending: [String: TodoItem] = [:]
@@ -34,6 +35,7 @@ public struct UnlinkReview: Equatable, Sendable {
     public let calendar: AppleList
     public let edits: [String]
     public let unavailable: Bool
+    fileprivate let hasAmbiguousCreate: Bool
     fileprivate let heads: Data
 
     fileprivate func confirms(_ review: UnlinkReview, in document: TodoDocument.Reader) -> Bool {
@@ -82,7 +84,7 @@ public struct BridgeStatus: Equatable, Sendable {
     var decision: Bool?
     var approvedUnlink: UnlinkReview?
     var now: () -> ContinuousClock.Instant = { .now }
-    private var pendingDeletes = Set<String>()
+    private var rejectedDeletes = Set<String>()
     private var unlinkRetries: [String: (attempt: Int, deadline: ContinuousClock.Instant)] = [:]
     private var publishingUnlink: String?
     var jobs = [Task<Void, Never>]()
@@ -282,7 +284,9 @@ public struct BridgeStatus: Equatable, Sendable {
                     let calendar = available ?? AppleList(
                         id: identifier, name: (shadow.snapshot.lists[id]?.name ?? "List") + " (unavailable)", writable: false)
                     let review = UnlinkReview(calendar: calendar, edits: edits.sorted(),
-                        unavailable: available == nil, heads: heads)
+                        unavailable: available == nil,
+                        hasAmbiguousCreate: shadow.ambiguousCreates?.contains { remote.todos[$0]?.listId == id } == true,
+                        heads: heads)
                     if approval?.confirms(review, in: document) != true {
                         if calendar.writable, approval?.calendar.id != identifier, !awaitingReview { continue }
                         // Keep the review pending even if access returns before the user decides.
@@ -401,11 +405,14 @@ public struct BridgeStatus: Equatable, Sendable {
         }
         updateSharing()
         try await finishUnlinks(calendars: calendars)
-        if status.unlinkReview != nil {
+        if let review = status.unlinkReview {
             updateSharing()
             status.healthy = false
-            status.error = nil
+            status.error = review.hasAmbiguousCreate
+                ? "Multiple reminders match an interrupted save. Resolve duplicates in Reminders, then click Retry."
+                : nil
             status.pendingWrites = nil
+            heldPlan = nil
             status.held = 0
             status.deletionPreview = []
             decision = nil
@@ -540,18 +547,23 @@ public struct BridgeStatus: Equatable, Sendable {
         var plan = Reconciler.plan(
             shadow: shadow.snapshot, apple: apple, document: remote,
             linked: shadow.linked, listSizes: sizes)
-        // Only older pending deletes are independent of this batch. New deletes
-        // belong in the same preview and Restore, even across a retry deadline.
+        // Only actual rejections can belong to an older batch. Keep its exclusions
+        // stable while the user reviews, even if a retry timer fires meanwhile.
         let start = now()
         let waiting = Set(unlinkRetries.compactMap { $0.value.deadline > start ? $0.key : nil })
         var retry = Retry()
         let requestedDeletes = plan.deleteTodos
-        for id in requestedDeletes.intersection(pendingDeletes) {
-            if let list = apple.todos[id]?.listId, waiting.contains(list) {
-                plan.deleteTodos.remove(id)
-                plan.deletionCount -= 1
-                retry.items.insert(id)
-            }
+        var retryDue = false
+        for id in requestedDeletes.intersection(rejectedDeletes) {
+            guard let list = apple.todos[id]?.listId else { continue }
+            let paused = waiting.contains(list)
+            let excluded = heldPlan.map { !$0.deleteTodos.contains(id) } ?? paused
+            guard excluded else { continue }
+            plan.deleteTodos.remove(id)
+            plan.deletionCount -= 1
+            retry.items.insert(id)
+            retry.rejectedDeletes.insert(id)
+            if !paused { retryDue = true }
         }
         defer { decision = nil }
         if plan.needsApproval {
@@ -679,8 +691,8 @@ public struct BridgeStatus: Equatable, Sendable {
         let pendingItems = retry.items.union(retry.ambiguous).union(shadow.pending.keys)
         let pendingLists = retry.lists.union(shadow.pendingLists.keys)
         let pending = pendingItems.count + pendingLists.count
-        let failedDeletes = plan.deleteTodos.intersection(retry.items)
-        var needsFollowUp = false
+        let failedDeletes = requestedDeletes.intersection(retry.items)
+        var needsFollowUp = retryDue
         for id in shadow.unlinking {
             let failures = pendingItems.contains {
                 remote.todos[$0]?.listId == id || apple.todos[$0]?.listId == id
@@ -715,10 +727,11 @@ public struct BridgeStatus: Equatable, Sendable {
         }
         let healthy = retry.errors.isEmpty && pending == 0 && shadow.unlinking.isEmpty
         var committed = shadow
+        committed.ambiguousCreates = retry.ambiguous.isEmpty ? nil : retry.ambiguous
         if healthy { committed.lastSuccess = Date() }
         try store.save(committed)
         shadow = committed
-        pendingDeletes = requestedDeletes.intersection(retry.items)
+        rejectedDeletes = retry.rejectedDeletes
         status.lastSync = shadow.lastSuccess
         // Refresh the menu only after the published revision has a durable merge base.
         status.lists = try gateway.calendars()
@@ -739,6 +752,7 @@ public struct BridgeStatus: Equatable, Sendable {
     }
 
     private struct Retry {
+        var rejectedDeletes = Set<String>()
         var failedCalendars = Set<String>()
         var errors = [String]()
         var ambiguous = Set<String>()
@@ -837,6 +851,7 @@ public struct BridgeStatus: Equatable, Sendable {
             catch {
                 retry.errors.append(error.localizedDescription)
                 retry.items.insert(id)
+                retry.rejectedDeletes.insert(id)
                 if let source = apple.todos[id]?.listId { retry.failedCalendars.insert(source) }
             }
         }
