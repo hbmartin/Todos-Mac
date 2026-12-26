@@ -648,7 +648,10 @@ public struct BridgeStatus: Equatable, Sendable {
             guard excluded else { continue }
             // The open preview kept this group's deletes out of Apply/Restore.
             // Keep its original deadline and Refresh slot for the next pass.
-            released.remove(list)
+            if released.remove(list) != nil {
+                // Defer the other writes too, so they cannot spend this attempt twice.
+                waiting.insert(list)
+            }
             plan.deleteTodos.remove(id)
             plan.deletionCount -= 1
             unapprovedCount -= 1
@@ -782,6 +785,9 @@ public struct BridgeStatus: Equatable, Sendable {
         }
         // A new Refresh can arrive while publication is suspended. Consume only
         // this pass's requests before the await, and requeue them on failure.
+        // Explicit approval can still force a reviewed delete or move past
+        // the timer. A rejection already consumed that calendar's attempt.
+        released.formUnion(refreshRetries.intersection(retry.failedCalendars))
         refreshRetries.subtract(released)
         do {
             try await publish(branch, nil)
@@ -954,6 +960,7 @@ public struct BridgeStatus: Equatable, Sendable {
         waiting: Set<String>, approved: Bool
     ) throws {
         var protectedLists = Set<String>()
+        var failedCreates = [String: String]()
         for list in plan.target.lists.values where apple.lists[list.id]?.name != list.name {
             if waiting.contains(list.id) {
                 retry.lists.insert(list.id)
@@ -971,6 +978,9 @@ public struct BridgeStatus: Equatable, Sendable {
                 retry.errors.append(error.localizedDescription)
                 retry.lists.insert(list.id)
                 retry.failedCalendars.insert(list.id)
+                if shadow.calendars[list.id] == nil {
+                    failedCreates[list.id] = error.localizedDescription
+                }
                 shadow.pendingLists[list.id] = nil
                 try store.save(shadow)
                 continue
@@ -988,8 +998,11 @@ public struct BridgeStatus: Equatable, Sendable {
                 if let source {
                     protectedLists.insert(source)
                     // A failed destination create also blocks the source unlink.
-                    if !paused, retry.failedCalendars.contains(item.listId) {
+                    if requiredMove || !paused, let failure = failedCreates[item.listId] {
                         retry.failedCalendars.insert(source)
+                        if plan.deleteLists.contains(source) {
+                            retry.listDeletionFailures[source] = failure
+                        }
                     }
                 }
                 continue
