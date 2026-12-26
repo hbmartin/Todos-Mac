@@ -12,7 +12,9 @@ struct MenuDrafts: Codable, Equatable, Sendable {
     var inputListID: String?
     let text: [String: [TextFieldKind: TextDraft]]
 
-    var isEmpty: Bool { input.isEmpty && add == nil && text.isEmpty }
+    var isEmpty: Bool {
+        input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && add == nil && text.isEmpty
+    }
 }
 
 extension MenuDrafts {
@@ -198,8 +200,15 @@ public struct AppView: View {
             }
             if let review = store.bridge.unlinkReview {
                 Text("Stop sharing “\(review.calendar.name)”?").font(.headline)
-                Text("Reminders sync is paused. Retry saving these changes or discard them from Todos Sync and paired devices. Apple reminders stay intact.")
+                Text("Reminders sync is paused. Discarding removes this entire list and all its reminders from Todos Sync and paired devices.")
                     .font(.caption).fixedSize(horizontal: false, vertical: true)
+                if review.unavailable {
+                    Text("This Mac can’t confirm that a copy still exists in Apple Reminders. You may lose the only copy.")
+                        .foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text("Discarding skips the pending changes to this Apple list.")
+                        .font(.caption).fixedSize(horizontal: false, vertical: true)
+                }
                 ScrollView {
                     LazyVStack(alignment: .leading) {
                         ForEach(review.edits.indices, id: \.self) { index in

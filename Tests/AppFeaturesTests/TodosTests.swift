@@ -13,6 +13,20 @@ import TodoModel
         Todos(mutate: { try write($0); return Data() }, bridge: { _ in }, lan: { _ in }, login: { $0 })
     }
 
+    @Test func whitespaceDoesNotRequireDestination() async {
+        let home = TodoList(name: "Home")
+        let state = Todos.State(selection: list.id, quickAdd: " \n", lists: [list, home])
+        let store = TestStore(initialState: state) { reducer { _ in } }
+        var snapshot = DocumentSnapshot()
+        snapshot.lists[home.id] = home
+        await store.send(.snapshot(snapshot)) {
+            $0.lists = [home]
+            $0.selection = home.id
+        }
+        #expect(MenuDrafts(store.state).isEmpty)
+        await store.send(.restore(MenuDrafts(input: " ", add: nil, text: [:])))
+    }
+
     @Test func blankQuickAddAndDraftAcrossSnapshot() async {
         var item = TodoItem(title: "One", listId: list.id)
         let initial = Todos.State(selection: list.id, quickAdd: "  \n", lists: [list],

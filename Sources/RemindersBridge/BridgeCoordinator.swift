@@ -33,7 +33,14 @@ struct ShadowStore {
 public struct UnlinkReview: Equatable, Sendable {
     public let calendar: AppleList
     public let edits: [String]
+    public let unavailable: Bool
     fileprivate let heads: Data
+
+    fileprivate func confirms(_ review: UnlinkReview, in document: TodoDocument.Reader) -> Bool {
+        calendar.id == review.calendar.id && edits == review.edits
+            && (unavailable || !review.unavailable)
+            && document.isCurrent(heads) && document.isCurrent(review.heads)
+    }
 }
 
 public struct BridgeStatus: Equatable, Sendable {
@@ -228,7 +235,17 @@ public struct BridgeStatus: Equatable, Sendable {
         let approval = approvedUnlink
         approvedUnlink = nil
         status.unlinkReview = nil
-        for id in shadow.unlinking.sorted() {
+        var pending = shadow.unlinking.sorted()
+        // Consume a confirmed choice before publishing independent changes to the heads.
+        if let approval, let id = documentList(for: approval.calendar.id),
+            let index = pending.firstIndex(of: id) {
+            pending.swapAt(0, index)
+        }
+        var deferred = [String]()
+        while !pending.isEmpty || !deferred.isEmpty {
+            let reviewing = pending.isEmpty
+            let id = reviewing ? deferred.removeFirst() : pending.removeFirst()
+            guard shadow.unlinking.contains(id) else { continue }
             let branch = try document.fork()
             let heads = branch.heads
             let remote = try branch.snapshot(dueFallback: shadow.snapshot.todos)
@@ -254,16 +271,27 @@ public struct BridgeStatus: Equatable, Sendable {
                 if let list = remote.lists[id], let old = shadow.snapshot.lists[id], old.name != list.name {
                     edits.append("Rename list · " + list.name)
                 }
-                if !edits.isEmpty {
-                    let calendar = calendars.first { $0.id == identifier } ?? AppleList(
+                let available = calendars.first { $0.id == identifier }
+                let awaitingReview = shadow.rejectedUnlinks?.contains(id) == true
+                if !edits.isEmpty || available == nil || awaitingReview {
+                    let calendar = available ?? AppleList(
                         id: identifier, name: (shadow.snapshot.lists[id]?.name ?? "List") + " (unavailable)", writable: false)
-                    if calendar.writable && shadow.rejectedUnlinks?.contains(id) != true { continue }
-                    let review = UnlinkReview(calendar: calendar, edits: edits.sorted(), heads: heads)
-                    guard let approval, approval.calendar == calendar, approval.edits == review.edits,
-                        document.isCurrent(approval.heads), document.isCurrent(heads)
-                    else {
-                        status.unlinkReview = review
-                        return
+                    let review = UnlinkReview(calendar: calendar, edits: edits.sorted(),
+                        unavailable: available == nil, heads: heads)
+                    if approval?.confirms(review, in: document) != true {
+                        if calendar.writable, approval?.calendar.id != identifier, !awaitingReview { continue }
+                        // Keep the review pending even if access returns before the user decides.
+                        if !awaitingReview {
+                            shadow.rejectedUnlinks = (shadow.rejectedUnlinks ?? []).union([id])
+                            try store.save(shadow)
+                        }
+                        if reviewing {
+                            status.unlinkReview = review
+                            return
+                        }
+                        // Rebuild the preview after all independent unlinks have published.
+                        deferred.append(id)
+                        continue
                     }
                 }
             }
@@ -273,6 +301,17 @@ public struct BridgeStatus: Equatable, Sendable {
                 if remote.lists[id] != nil {
                     for key in affected {
                         if let original = previous[key]?.listId, original != id {
+                            // Restoring only membership would turn a missing source
+                            // into an Apple calendar deletion on the next pass.
+                            if snapshot.lists[original] == nil {
+                                snapshot.lists[original] = shadow.snapshot.lists[original]
+                                // Roll back the whole list deletion. Leaving siblings absent
+                                // would turn it into individual Apple reminder deletions.
+                                for sibling in previous.values
+                                where sibling.listId == original && snapshot.todos[sibling.id] == nil {
+                                    snapshot.todos[sibling.id] = sibling
+                                }
+                            }
                             snapshot.todos[key]?.listId = original
                         } else {
                             snapshot.todos[key] = nil
