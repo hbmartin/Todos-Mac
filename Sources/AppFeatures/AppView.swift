@@ -363,7 +363,26 @@ public struct AppView: View {
     }
 
     @ViewBuilder private var pairingControls: some View {
-        if let network = store.network, let pin = network.pin {
+        if case .checking = store.network?.pairingAccess {
+            GroupBox("Pair Android device") {
+                VStack(alignment: .leading) {
+                    Text("Checking Keychain access…")
+                    Text("Choose Always Allow so Todos Sync can sign new connections automatically.")
+                        .font(.caption).fixedSize(horizontal: false, vertical: true)
+                    Button("Cancel") { store.send(.lan(.cancel)) }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+        } else if case .failed(let message) = store.network?.pairingAccess {
+            GroupBox("Pair Android device") {
+                VStack(alignment: .leading) {
+                    Text(message).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                    HStack {
+                        Button("Retry") { store.send(.lan(.pair)) }
+                        Button("Cancel") { store.send(.lan(.cancel)) }
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+        } else if let network = store.network, let pin = network.pin {
             GroupBox {
                 VStack(spacing: 8) {
                     Text("Pair Android device").font(.headline)
@@ -372,8 +391,6 @@ public struct AppView: View {
                         .accessibilityLabel(pin.map(String.init).joined(separator: " "))
                     Text(String(format: "Expires in %d:%02d", network.seconds / 60, network.seconds % 60))
                         .monospacedDigit().foregroundStyle(.secondary)
-                    Text("If Keychain asks, allow Todos Sync to sign the connection. If your phone times out, reconnect with this PIN before it expires.")
-                        .font(.caption).fixedSize(horizontal: false, vertical: true)
                     ForEach(addresses, id: \.self) { endpoint in
                         HStack {
                             VStack(alignment: .leading) {
@@ -389,7 +406,8 @@ public struct AppView: View {
                 }.padding(6).frame(maxWidth: .infinity)
             }
         } else {
-            Button("Pair Android device") { store.send(.lan(.pair)) }.disabled(store.network?.port == nil)
+            Button("Pair Android device") { store.send(.lan(.pair)) }
+                .disabled(store.network?.port == nil && store.network?.canRetryIdentity != true)
         }
     }
 

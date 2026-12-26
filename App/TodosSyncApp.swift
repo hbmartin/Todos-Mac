@@ -6,7 +6,17 @@ import RemindersBridge
 import ServiceManagement
 import SwiftUI
 
-@main struct TodosSyncApp: App {
+@main enum Launcher {
+    @MainActor static func main() {
+        let args = CommandLine.arguments
+        if args.count == 3, args[1] == SigningProbe.argument {
+            exit(SigningProbe.verify(certificate: args[2]) ? 0 : 1)
+        }
+        TodosSyncApp.main()
+    }
+}
+
+struct TodosSyncApp: App {
     @NSApplicationDelegateAdaptor(Delegate.self) var delegate
     var body: some Scene {
         MenuBarExtra("Todos Sync", systemImage: "checklist") {

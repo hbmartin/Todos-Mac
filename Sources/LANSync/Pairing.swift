@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import KeychainInteraction
 import Security
 import Synchronization
 import X509
@@ -14,6 +15,26 @@ struct TLSIdentityStore {
     let identity: SecIdentity
     let fingerprint: String
     let generatedIdentity: Bool
+    let signingCheck: SigningCheck?
+
+    struct SigningCheck: Sendable {
+        let certificate: Data
+        let tag: Data
+
+        func sign() throws {
+            guard let stored = SecCertificateCreateWithData(nil, certificate as CFData),
+                let key = try matchingKey(for: stored, tag: tag)
+            else { throw SigningFailure.missing }
+            let message = Data("Todos Sync signing access check".utf8)
+            guard SecKeyCreateSignature(key, .ecdsaSignatureMessageX962SHA256, message as CFData, nil) != nil
+            else { throw SigningFailure.denied }
+        }
+
+        @concurrent func authorize() async throws {
+            do { try sign() }
+            catch is LANError { throw SigningFailure.denied }
+        }
+    }
 
     private static func matchingKey(for certificate: SecCertificate, tag: Data) throws -> SecKey? {
         guard let publicKey = SecCertificateCopyKey(certificate),
@@ -83,7 +104,57 @@ struct TLSIdentityStore {
         }
         guard let identity = SecIdentityCreate(nil, certificate, key) else { throw LANError.identity }
         self.identity = identity
-        fingerprint = hex(SHA256.hash(data: SecCertificateCopyData(certificate) as Data))
+        let data = SecCertificateCopyData(certificate) as Data
+        signingCheck = ephemeral ? nil : SigningCheck(certificate: data, tag: tag)
+        fingerprint = hex(SHA256.hash(data: data))
+    }
+}
+
+enum SigningFailure: LocalizedError {
+    case missing, denied, singleUse
+
+    var errorDescription: String? {
+        switch self {
+        case .missing: "The Todos Sync signing key is missing. Restore it in Keychain or restart Todos Sync to create a new identity."
+        case .denied: "Keychain couldn’t sign. Unlock your login keychain and retry. Choose Always Allow for automatic reconnections."
+        case .singleUse: "Automatic signing failed. Allow works only once. Retry and choose Always Allow so your phone can reconnect."
+        }
+    }
+}
+
+// The second check runs in the same signed executable with interaction
+// disabled. The process exits before launching SwiftUI or opening the repo.
+public enum SigningProbe {
+    public static let argument = "--verify-unattended-signing"
+
+    public static func verify(certificate: String) -> Bool {
+        guard disableKeychainPrompts(), let data = Data(base64Encoded: certificate) else { return false }
+        let check = TLSIdentityStore.SigningCheck(certificate: data, tag: Data("com.hbmartin.TodosSync.tls".utf8))
+        return (try? check.sign()) != nil
+    }
+
+    @concurrent static func run(certificate: Data) async throws {
+        let process = Process()
+        guard Bundle.main.bundleIdentifier == "com.hbmartin.TodosSync",
+            let executable = Bundle.main.executableURL else { throw SigningFailure.denied }
+        process.executableURL = executable
+        process.arguments = [argument, certificate.base64EncodedString()]
+        let timeout = Task {
+            try await Task.sleep(for: .seconds(10))
+            if process.isRunning { process.terminate() }
+        }
+        defer { timeout.cancel() }
+        let succeeded = await withCheckedContinuation { continuation in
+            process.terminationHandler = { child in
+                continuation.resume(returning: child.terminationReason == .exit && child.terminationStatus == 0)
+            }
+            do { try process.run() }
+            catch {
+                process.terminationHandler = nil
+                continuation.resume(returning: false)
+            }
+        }
+        guard succeeded else { throw SigningFailure.singleUse }
     }
 }
 

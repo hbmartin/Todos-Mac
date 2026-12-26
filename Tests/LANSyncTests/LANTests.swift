@@ -138,10 +138,45 @@ struct LANTests {
         #expect(SecIdentityCopyPrivateKey(second.identity, &expected) == errSecSuccess)
         #expect(SecIdentityCopyPrivateKey(restored.identity, &actual) == errSecSuccess)
         #expect(CFEqual(expected, actual))
+        let check = try #require(restored.signingCheck)
+        try check.sign()
         #expect(SecItemDelete(query as CFDictionary) == errSecSuccess)
+        #expect(throws: SigningFailure.missing) { try check.sign() }
         let replacement = try load()
         #expect(replacement.fingerprint != second.fingerprint)
         #expect(try load().fingerprint == replacement.fingerprint)
+    }
+
+    @Test func pairingRequiresUnattendedAccess() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(newID())
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let host = try await RepoHost(directory: directory, ephemeral: true, preferredPort: 0)
+        for error in [SigningFailure.denied, .singleUse, .missing] {
+            try await host.preparePairing { _ in throw error }
+            let status = await host.networkStatus
+            #expect(status.pairingAccess == .failed(error.localizedDescription))
+            #expect(status.pin == nil)
+            #expect(status.seconds == 0)
+        }
+        let started = AsyncStream<Void>.makeStream()
+        let finish = AsyncStream<Void>.makeStream()
+        let pending = Task {
+            try await host.preparePairing { _ in
+                started.continuation.finish()
+                for await _ in finish.stream {}
+            }
+        }
+        for await _ in started.stream {}
+        #expect(await host.networkStatus.pairingAccess == .checking)
+        #expect(await host.pairingStatus == nil)
+        await host.closePairing()
+        finish.continuation.finish()
+        try await pending.value
+        #expect(await host.pairingStatus == nil)
+        #expect(await host.networkStatus.pairingAccess == .idle)
+        try await host.openPairing()
+        #expect(await host.pairingStatus != nil)
+        await host.stop()
     }
 
     @Test func interruptedFirstLaunchReusesCheckpoint() async throws {
@@ -168,12 +203,26 @@ struct LANTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         try FileManager.default.createDirectory(
             at: directory.appendingPathComponent("certificate.der"), withIntermediateDirectories: true)
-        let host = try await RepoHost(directory: directory)
+        let tag = Data(newID().utf8)
+        defer {
+            let query: [CFString: Any] = [kSecClass: kSecClassKey, kSecAttrApplicationTag: tag]
+            SecItemDelete(query as CFDictionary)
+        }
+        let host = try await RepoHost(directory: directory, ephemeral: false, preferredPort: 0, identityTag: tag)
         #expect(await host.failure != nil)
         #expect(await host.port == nil)
         await #expect(throws: (any Error).self) { try await host.issue() }
         let list = TodoList(name: "Offline")
         try await host.edit { $0.lists[list.id] = list }
+        #expect(try host.document.snapshot().lists[list.id]?.name == list.name)
+        #expect(await host.networkStatus.canRetryIdentity)
+        try FileManager.default.removeItem(at: directory.appendingPathComponent("certificate.der"))
+        try await host.preparePairing { check in
+            let check = try #require(check)
+            try await check.authorize()
+        }
+        #expect(await host.pairingStatus != nil)
+        #expect(await host.port != nil)
         #expect(try host.document.snapshot().lists[list.id]?.name == list.name)
         await host.stop()
     }

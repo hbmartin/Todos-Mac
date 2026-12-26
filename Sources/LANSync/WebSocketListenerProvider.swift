@@ -235,26 +235,9 @@ final class WebSocketListenerProvider {
         }
         let socket = WebSocket(connection)
         sockets[id] = socket
-        let pairingWindow = window.current
         deadlines[id] = Task { [weak self] in
             do {
                 try await Task.sleep(for: .seconds(3))
-                // A replaced app may need user approval for the TLS signature.
-                // Extend only the TLS phase, and only during this PIN window.
-                if let pairingWindow, self?.window.current?.id == pairingWindow.id,
-                    case .preparing = connection.state
-                {
-                    pairingLog.notice("Waiting for TLS during pairing. Check for a Keychain prompt.")
-                    let limit = min(pairingWindow.deadline, ContinuousClock.now.advanced(by: .seconds(27)))
-                    while case .preparing = connection.state, ContinuousClock.now < limit,
-                        self?.window.current?.id == pairingWindow.id
-                    {
-                        try await Task.sleep(for: .milliseconds(200))
-                    }
-                    if case .ready = connection.state {
-                        try await Task.sleep(for: .seconds(3))
-                    }
-                }
                 if socket.device != nil {
                     try await Task.sleep(for: .seconds(12))
                 } else if let window = self?.window.current, socket.windowID == window.id {

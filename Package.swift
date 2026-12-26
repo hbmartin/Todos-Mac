@@ -20,7 +20,9 @@ let package = Package(
         .target(name: "SyncEngine", dependencies: ["TodoModel"], swiftSettings: strictSettings),
         .target(name: "TodoDocument", dependencies: ["TodoModel", .product(name: "Automerge", package: "automerge-swift")], swiftSettings: strictSettings),
         .target(name: "RemindersBridge", dependencies: ["SyncEngine", "TodoDocument"], swiftSettings: strictSettings),
+        .target(name: "KeychainInteraction"),
         .target(name: "LANSync", dependencies: [
+            "KeychainInteraction",
             "OpenSSL", "TodoDocument", .product(name: "AutomergeRepo", package: "automerge-repo-swift"),
             .product(name: "PotentCodables", package: "PotentCodables"),
             .product(name: "X509", package: "swift-certificates")
