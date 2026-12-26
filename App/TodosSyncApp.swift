@@ -25,7 +25,6 @@ private struct MenuContent: View {
             AppView(controller)
                 .onAppear {
                     startupLog.notice("Main menu appeared")
-                    delegate.bridge?.refreshPermissions()
                 }
         } else {
             VStack {
@@ -38,7 +37,6 @@ private struct MenuContent: View {
 
 @MainActor final class Delegate: NSObject, NSApplicationDelegate, ObservableObject {
     private var host: RepoHost?
-    fileprivate weak var bridge: BridgeCoordinator?
     private let directory = URL.applicationSupportDirectory.appending(path: "com.hbmartin.TodosSync")
     private var draftsURL: URL { directory.appending(path: "menu-drafts.json") }
     @Published var controller: MenuController?
@@ -138,7 +136,15 @@ private struct MenuContent: View {
                 }
                 return SMAppService.mainApp.status == .enabled
             }, enabled: SMAppService.mainApp.status == .enabled)
-        self.bridge = bridge
+        // MenuBarExtra can reuse its SwiftUI content across presentations.
+        NotificationCenter.default.addObserver(
+            forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main
+        ) { [weak bridge] _ in
+            Task { @MainActor in
+                startupLog.notice("Checking menu permissions")
+                bridge?.refreshPermissions()
+            }
+        }
         controller = menu
         startupLog.notice("Menu controller ready")
         // One consumer preserves rapid transitions across the actor boundary.

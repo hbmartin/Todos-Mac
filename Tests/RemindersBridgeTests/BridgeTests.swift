@@ -10,6 +10,7 @@ import TodoModel
     var lists = [AppleList(id: "inbox", name: "Inbox")]
     var rows: [AppleItem] = []
     var access = true
+    var authorized: Bool { access }
     var rejected = Set<String>()
     var missingOnDelete = false
     var crash = false
@@ -56,6 +57,36 @@ import TodoModel
 
 @MainActor struct BridgeTests {
     let file = FileManager.default.temporaryDirectory.appendingPathComponent(newID())
+
+    @Test func diskAccessRequiresRemindersAuthorization() throws {
+        let manager = FileManager.default
+        try manager.createDirectory(at: file, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: file) }
+        let directory = file.appendingPathComponent("Stores")
+        try manager.createDirectory(at: directory, withIntermediateDirectories: false,
+            attributes: [.posixPermissions: 0])
+        defer { try? manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path) }
+        let fake = Fake()
+        let bridge = try BridgeCoordinator(gateway: fake, document: TodoDocument(),
+            store: .init(url: file.appendingPathComponent("shadow")))
+        bridge.watcher.directory = directory
+        fake.access = false
+        bridge.start()
+        bridge.refreshPermissions()
+        #expect(!bridge.status.remindersAuthorized)
+        #expect(!bridge.status.needsDiskAccess)
+        fake.access = true
+        bridge.refreshPermissions()
+        #expect(bridge.status.remindersAuthorized)
+        #expect(bridge.status.needsDiskAccess)
+        try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        bridge.refreshPermissions()
+        #expect(!bridge.status.needsDiskAccess)
+        fake.access = false
+        bridge.refreshPermissions()
+        #expect(!bridge.status.remindersAuthorized)
+        #expect(!bridge.status.needsDiskAccess)
+    }
 
     @Test func interruptedListDelete() async throws {
         defer { try? FileManager.default.removeItem(at: file) }
@@ -284,7 +315,8 @@ import TodoModel
         #expect(restored.todos[moved.id]?.listId == destination.id)
     }
 
-    @Test func refreshDuringReviewConsumesOneDisconnectAttempt() async throws {
+    @Test(arguments: [false, true])
+    func refreshDuringReviewConsumesOneDisconnectAttempt(reviewInboxDelete: Bool) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
         fake.lists.append(AppleList(id: "home", name: "Home"))
@@ -294,7 +326,7 @@ import TodoModel
             AppleItem(identifier: "delete", item: TodoItem(title: "Delete", listId: "inbox"))
         ]
         for index in 0..<6 {
-            fake.rows.append(AppleItem(identifier: String(index), item: TodoItem(title: "Task", listId: "home")))
+            fake.rows.append(AppleItem(identifier: String(index), item: TodoItem(title: "Task", listId: reviewInboxDelete && index == 0 ? "inbox" : "home")))
         }
         let document = try TodoDocument()
         let bridge = try BridgeCoordinator(gateway: fake, document: document, store: .init(url: file))
@@ -316,6 +348,7 @@ import TodoModel
         #expect(bridge.status.held == 6)
         bridge.watcher.directory = file
         bridge.start(refresh: true)
+        if reviewInboxDelete { fake.rejected.insert("0") }
         bridge.resolve(apply: true)
         for _ in 0..<4 { try await bridge.pass() }
         #expect(fake.attempts == 2)
