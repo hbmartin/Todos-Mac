@@ -123,6 +123,7 @@ import TodoModel
         try await bridge.pass()
         let list = try #require(bridge.shadow.calendars.keys.first)
         let new = TodoItem(title: "Retry", listId: list)
+        let lastSuccess = try #require(bridge.status.lastSync)
         fake.rejected = [items[0].id, items[1].id, new.id]
         fake.rows[2].item.title = "Apple"
         try document.edit {
@@ -135,6 +136,8 @@ import TodoModel
         let result = try document.snapshot()
         #expect(bridge.status.error != nil)
         #expect(!bridge.status.healthy)
+        #expect(bridge.status.lastSync == lastSuccess)
+        #expect(bridge.status.pendingWrites == 3)
         #expect(result.todos[items[0].id]?.title == "Rejected")
         #expect(result.todos[items[1].id] == nil)
         #expect(result.todos[items[2].id]?.title == "Apple")
@@ -143,7 +146,9 @@ import TodoModel
         fake.rejected = []
         try await bridge.pass()
         try await bridge.pass()
-        #expect(bridge.status.error != nil)
+        #expect(bridge.status.error == nil)
+        #expect(bridge.status.pendingWrites == 0)
+        #expect(try #require(bridge.status.lastSync) > lastSuccess)
         #expect(bridge.status.healthy)
         #expect(fake.rows.contains { $0.item.title == "Rejected" })
         #expect(!fake.rows.contains { $0.identifier == items[1].id })
@@ -237,6 +242,7 @@ import TodoModel
         try document.edit { $0.todos.removeAll() }
         try await coordinator.pass()
         #expect(coordinator.status.held == 6)
+        #expect(coordinator.status.deletionPreview == Array(repeating: "Inbox · Task", count: 6))
         #expect(!coordinator.status.healthy)
         #expect(fake.rows.count == 6)
         coordinator.decision = apply

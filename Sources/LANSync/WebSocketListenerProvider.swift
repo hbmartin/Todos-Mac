@@ -71,6 +71,7 @@ final class WebSocketListenerProvider {
     private static let maxPeersPerDevice = 4
     private var healthy = false
     private var peers: [UUID: (info: PeerConnectionInfo, deviceID: String, state: SyncState, staging: TodoDocument)] = [:]
+    var connectedDevices: Set<String> { Set(peers.values.map(\.deviceID)) }
     var peeredConnections: [PeerConnectionInfo] { peers.values.map(\.info) }
     let storage: Checkpoint
     let document: String
@@ -116,6 +117,8 @@ final class WebSocketListenerProvider {
         if failure == nil { failure = LANError.disconnected }
     }
 
+    private var stopped: AsyncStream<Void>?
+
     private func start(_ port: UInt16) throws {
         let tls = NWProtocolTLS.Options()
         guard let key = sec_identity_create(identity.identity) else { throw LANError.identity }
@@ -143,7 +146,10 @@ final class WebSocketListenerProvider {
                 self.accept(socket)
             }
         }
-        listener.stateUpdateHandler = { [weak self, weak listener] _ in
+        let (shutdown, continuation) = AsyncStream<Void>.makeStream()
+        stopped = shutdown
+        listener.stateUpdateHandler = { [weak self, weak listener] state in
+            if case .cancelled = state { continuation.finish() }
             Task { @AutomergeRepo in
                 guard let self, let listener, self.listener === listener else { return }
                 switch listener.state {
@@ -164,9 +170,13 @@ final class WebSocketListenerProvider {
 
     func disconnect() async {
         window.close()
+        let shutdown = stopped
+        stopped = nil
         listener?.cancel()
         listener = nil
         await dropConnections()
+        // A new host can immediately request the same fixed port.
+        if let shutdown { for await _ in shutdown {} }
     }
 
     func dropConnections() async {
@@ -181,7 +191,9 @@ final class WebSocketListenerProvider {
 
     private func close(_ id: UUID, sending final: Data? = nil) {
         finishHandshake(id)
-        peers[id] = nil
+        if let peer = peers.removeValue(forKey: id), !connectedDevices.contains(peer.deviceID) {
+            pairing.seen(peer.deviceID)
+        }
         guard let socket = sockets.removeValue(forKey: id) else { return }
         if let final {
             socket.write(final, final: true)
@@ -311,7 +323,9 @@ final class WebSocketListenerProvider {
                 peerId: join.senderId, peerMetadata: join.peerMetadata,
                 endpoint: String(describing: connection.connection.endpoint), initiated: false, peered: true)
             finishHandshake(id)
+            let firstConnection = !connectedDevices.contains(deviceID)
             peers[id] = (peer, deviceID, SyncState(), try live.fork())
+            if firstConnection { pairing.seen(deviceID) }
             send(
                 message: .peer(
                     .init(

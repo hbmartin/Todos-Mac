@@ -8,6 +8,16 @@ import TodoModel
 @testable import LANSync
 
 struct LANTests {
+    @Test func manualAddresses() throws {
+        for address in ["fe80::1%en0", "fe80::1", "febf::123", "169.254.4.5", "127.0.0.1"] {
+            #expect(ManualAddress.endpoint(interface: "en0", host: address, port: 47321) == nil)
+        }
+        let vpn = try #require(ManualAddress.endpoint(interface: "utun3", host: "100.64.0.1", port: 49222))
+        #expect(vpn.network == "VPN")
+        #expect(vpn.address == "100.64.0.1:49222")
+        #expect(ManualAddress.endpoint(interface: "en0", host: "fd00::1", port: 47321)?.address == "[fd00::1]:47321")
+    }
+
     @Test func receiveBufferReleasesConsumedPrefixes() {
         let payload = Data(repeating: 1, count: 4 * 1024 * 1024)
         let nextHeader = Data([0x82, 0x80])
@@ -165,6 +175,33 @@ struct LANTests {
         let list = TodoList(name: "Offline")
         try await host.edit { $0.lists[list.id] = list }
         #expect(try host.document.snapshot().lists[list.id]?.name == list.name)
+        await host.stop()
+    }
+
+    @Test func concurrentPhoneAndMenuTitlesSurviveCheckpointRetry() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(newID())
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let host = try await RepoHost(directory: directory, ephemeral: true, preferredPort: 0)
+        let list = TodoList(name: "Work")
+        let item = TodoItem(title: "Call", listId: list.id)
+        let base = try await host.edit {
+            $0.lists[list.id] = list
+            $0.todos[item.id] = item
+        }
+        let phone = try host.document.fork()
+        try phone.edit { $0.todos[item.id]?.title = "Today: Call" }
+        try await host.publish(phone)
+        let checkpoint = directory.appendingPathComponent("checkpoint")
+        try FileManager.default.removeItem(at: checkpoint)
+        try FileManager.default.createDirectory(at: checkpoint, withIntermediateDirectories: false)
+        await #expect(throws: (any Error).self) {
+            try await host.edit(at: base) { $0.todos[item.id]?.title = "Call Sam" }
+        }
+        #expect(try host.document.snapshot().todos[item.id]?.title == "Today: Call")
+        try FileManager.default.removeItem(at: checkpoint)
+        try await host.edit(at: base) { $0.todos[item.id]?.title = "Call Sam" }
+        #expect(try host.document.snapshot().todos[item.id]?.title == "Today: Call Sam")
+        #expect(await host.storageFailure == nil)
         await host.stop()
     }
 

@@ -73,6 +73,9 @@ struct LoopbackTests {
         for _ in 1..<4 { _ = try await join(credentials[0]) }
         await #expect(throws: (any Error).self) { try await join(credentials[0]) }
         #expect(await host.peers == 4)
+        let devices = await host.networkStatus.devices
+        #expect(devices.filter(\.connected).count == 1)
+        #expect(devices.first(where: \.connected)?.lastSeen != nil)
         for credential in credentials[1...3] {
             for _ in 0..<4 { _ = try await join(credential) }
         }
@@ -316,6 +319,7 @@ extension LoopbackTests {
         let pending = open(first, both)
         try await ping(pending)
         try await host.revoke(device)
+        #expect(await host.networkStatus.devices.map(\.id).contains(device) == false)
         for socket in [phone, sibling, pending, legacy] {
             await #expect(throws: (any Error).self) { try await socket.receive() }
             if socket === legacy {

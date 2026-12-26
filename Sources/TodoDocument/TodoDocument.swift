@@ -36,6 +36,9 @@ public final class TodoDocument: Sendable {
         fileprivate let source: TodoDocument
         public func snapshot() throws -> DocumentSnapshot { try source.snapshot() }
         public func snapshots() -> AsyncThrowingStream<DocumentSnapshot, Error> { source.snapshots() }
+        public func revisions() -> AsyncThrowingStream<(DocumentSnapshot, Data), Error> {
+            source.observe { (try $0.snapshot(), $0.heads) }
+        }
         public func fork(at heads: Data? = nil) throws -> TodoDocument { try source.fork(at: heads) }
     }
 
@@ -53,11 +56,17 @@ public final class TodoDocument: Sendable {
     }
 
     public func snapshots() -> AsyncThrowingStream<DocumentSnapshot, Error> {
+        observe { try $0.snapshot() }
+    }
+
+    private func observe<Value: Sendable>(_ read: @escaping @Sendable (TodoDocument) throws -> Value)
+        -> AsyncThrowingStream<Value, Error>
+    {
         AsyncThrowingStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
             let subscription = raw.objectDidChange.prepend(()).receive(on: DispatchQueue.main)
                 .map { self.heads }.removeDuplicates().sink { _ in
                     // The bridge reports invalid data. Keep observing for a repaired revision.
-                    if let snapshot = try? self.fork().snapshot() {
+                    if let snapshot = try? read(self.fork()) {
                         continuation.yield(snapshot)
                     }
                 }

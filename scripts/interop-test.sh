@@ -30,5 +30,7 @@ fi
 unset TODOS_ENDPOINT
 id=$("$peer" list | awk '/Swift seed/ {print $1}')
 test -n "$id"
+"$peer" edit "$id" "Android Swift seed"
+"$peer" sync | grep -F 'Android Swift seed Mac'
 "$peer" edit "$id" "From Kotlin"
 "$peer" sync | grep -F $'true\tFrom Kotlin'

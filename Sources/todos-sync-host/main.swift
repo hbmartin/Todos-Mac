@@ -41,7 +41,15 @@ if CommandLine.arguments.contains("--control") {
         try FileHandle.standardOutput.write(contentsOf: Data((response + "\n").utf8))
     }
 } else {
+    // Model a Mac title draft opened before the Kotlin peer starts typing.
+    let baseline = try host.document.fork().heads
     for try await snapshot in host.document.snapshots() {
+        if let item = snapshot.todos.values.first(where: { $0.title == "Android Swift seed" }) {
+            try await host.edit(at: baseline) {
+                $0.todos[item.id]?.title = "Swift seed Mac"
+                $0.todos[item.id]?.updatedAt = Date()
+            }
+        }
         if let item = snapshot.todos.values.first(where: { $0.title == "From Kotlin" && !$0.completed }) {
             try await host.edit {
                 $0.todos[item.id]?.completed = true

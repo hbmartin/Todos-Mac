@@ -44,7 +44,10 @@ import SwiftUI
             mutate: { mutation in
                 let dueID: String?
                 if case .due(let id, _) = mutation { dueID = id } else { dueID = nil }
-                try await host.edit(editingDueFor: dueID) { mutation.apply(to: &$0) }
+                return try await host.edit(at: mutation.base, editingDueFor: dueID) {
+                    try mutation.validate(in: $0)
+                    mutation.apply(to: &$0)
+                }
             },
             bridge: { command in
                 switch command {
@@ -93,18 +96,13 @@ import SwiftUI
         bridge.start()
         Task {
             do {
-                for try await snapshot in host.document.snapshots() {
-                    menu.update(snapshot)
+                for try await (snapshot, heads) in host.document.revisions() {
+                    menu.update(snapshot, heads: heads)
                 }
             } catch { menu.report(error) }
         }
         while true {
-            let status = await host.pairingStatus
-            let pairing = status.map { String(format: "PIN %@   %d:%02d", $0.pin, $0.seconds / 60, $0.seconds % 60) }
-            let warning = await host.warning
-            let message = await host.failure?.localizedDescription ?? warning
-            await menu.update(peers: host.peers, devices: host.pairing.devices, pairing: pairing, message: message,
-                storageFailure: host.storageFailure)
+            menu.update(await host.networkStatus)
             try await Task.sleep(for: .seconds(1))
         }
     }

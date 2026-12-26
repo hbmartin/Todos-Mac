@@ -25,7 +25,7 @@ let package = Package(
             .product(name: "X509", package: "swift-certificates")
         ]),
         .target(name: "AppFeatures", dependencies: [
-            "TodoModel", "RemindersBridge", .product(name: "ComposableArchitecture", package: "swift-composable-architecture")
+            "TodoModel", "RemindersBridge", "LANSync", .product(name: "ComposableArchitecture", package: "swift-composable-architecture")
         ]),
         .executableTarget(name: "todos-sync-host", dependencies: ["LANSync", "TodoDocument"])
     ] + modules.dropFirst().map { .testTarget(name: $0 + "Tests", dependencies: [.byName(name: $0)], resources: $0 == "LANSync" ? [.copy("Fixtures")] : []) },

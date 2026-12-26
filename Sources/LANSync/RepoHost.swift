@@ -85,6 +85,13 @@ import TodoModel
         return (current.pin, Int(ContinuousClock.now.duration(to: current.deadline).components.seconds) + 1)
     }
 
+    public var networkStatus: NetworkStatus {
+        let current = pairingStatus
+        return NetworkStatus(port: port, devices: pairing.devices(connected: listener?.connectedDevices ?? []),
+            pin: current?.pin, seconds: current?.seconds ?? 0, message: failure?.localizedDescription ?? warning,
+            storageFailure: storageFailure)
+    }
+
     public func openPairing() throws {
         if let failure { throw failure }
         guard let listener, listener.port != nil else { throw LANError.disconnected }
@@ -175,12 +182,14 @@ import TodoModel
         catch { startupError = error }
     }
 
-    public func edit(
+    @discardableResult public func edit(
+        at heads: Data? = nil,
         editingDueFor dueID: String? = nil, _ change: @Sendable (inout DocumentSnapshot) throws -> Void
-    ) throws {
-        let branch = try live.fork()
+    ) throws -> Data {
+        let branch = try live.fork(at: heads)
         try branch.edit(editingDueFor: dueID, change)
         try publish(branch)
+        return branch.heads
     }
 
     public func publish(_ branch: TodoDocument) throws {
