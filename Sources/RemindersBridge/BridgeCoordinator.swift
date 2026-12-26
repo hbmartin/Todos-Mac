@@ -305,6 +305,12 @@ public struct BridgeStatus: Equatable, Sendable {
                             // into an Apple calendar deletion on the next pass.
                             if snapshot.lists[original] == nil {
                                 snapshot.lists[original] = shadow.snapshot.lists[original]
+                                // Roll back the whole list deletion. Leaving siblings absent
+                                // would turn it into individual Apple reminder deletions.
+                                for sibling in previous.values
+                                where sibling.listId == original && snapshot.todos[sibling.id] == nil {
+                                    snapshot.todos[sibling.id] = sibling
+                                }
                             }
                             snapshot.todos[key]?.listId = original
                         } else {

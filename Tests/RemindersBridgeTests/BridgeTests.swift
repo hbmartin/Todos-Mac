@@ -412,12 +412,15 @@ import TodoModel
         #expect(fake.writes == 1)
     }
 
-    @Test func discardMoveRestoresDeletedSource() async throws {
+    @Test(arguments: [0, 5]) func discardMoveRestoresDeletedSource(siblings: Int) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
         fake.lists.append(AppleList(id: "work", name: "Work"))
         let item = TodoItem(title: "Keep", listId: "work")
         fake.rows = [AppleItem(identifier: "a", item: item)]
+        for index in 0..<siblings {
+            fake.rows.append(AppleItem(identifier: String(index), item: TodoItem(title: "Other", listId: "work")))
+        }
         let document = try TodoDocument()
         let bridge = try BridgeCoordinator(gateway: fake, document: document, store: .init(url: file))
         bridge.toggles = ["inbox": true, "work": true]
@@ -428,15 +431,17 @@ import TodoModel
         fake.rejected = [item.id]
         try document.edit {
             $0.todos[item.id]?.listId = inbox
-            $0.lists[work] = nil
+            $0.unlink(work)
         }
-        try await bridge.pass()
+        if siblings == 0 { try await bridge.pass() }
         bridge.toggles["inbox"] = false
         try await bridge.pass()
         bridge.approvedUnlink = try #require(bridge.status.unlinkReview)
         try await bridge.pass()
         #expect(try document.snapshot().lists[work]?.name == "Work")
         #expect(try document.snapshot().todos[item.id]?.listId == work)
+        #expect(try document.snapshot().todos.count == siblings + 1)
+        #expect(fake.rows.count == siblings + 1)
         #expect(fake.lists.count == 2)
         #expect(fake.rows.first?.item.title == "Keep")
     }
