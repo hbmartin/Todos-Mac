@@ -40,7 +40,7 @@ struct Todos {
         var selection = ""
         var quickAdd = ""
         var adding = false
-        var addFailed = false
+        var failedAdd: TodoItem?
         var failedWrites: [Mutation] = []
         var removing: [String] = []
         var lists: [TodoList] = []
@@ -66,7 +66,7 @@ struct Todos {
                 "Pending Apple writes " + (bridge.pendingWrites.map(String.init) ?? "unknown"),
                 bridge.held > 0 ? "Deletion review pending" : nil,
                 bridge.error == nil ? nil : "Reminders error",
-                error == nil && !addFailed ? nil : "Action failed",
+                error == nil && failedAdd == nil ? nil : "Action failed",
                 bridge.fallbackReason,
             ].compactMap { $0 }.joined(separator: "\n")
         }
@@ -81,7 +81,7 @@ struct Todos {
         case snapshot(DocumentSnapshot, Data = Data())
         case retry(Mutation)
         case wrote(Mutation, Bool)
-        case added(Bool)
+        case added(TodoItem?)
         case savedText(String, TextFieldKind, String, Data?)
         case undo(String)
         case expire(String)
@@ -139,13 +139,13 @@ struct Todos {
                 let title = state.quickAdd.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !state.adding, !title.isEmpty, state.lists.contains(where: { $0.id == state.selection }) else { return .none }
                 state.adding = true
-                state.addFailed = false
-                let item = TodoItem(id: uuid().uuidString.lowercased(), title: title, listId: state.selection)
+                let item = state.failedAdd ?? TodoItem(
+                    id: uuid().uuidString.lowercased(), title: title, listId: state.selection)
                 return .run { send in
                     _ = try await mutate(.add(item))
-                    await send(.added(true))
+                    await send(.added(nil))
                 } catch: { _, send in
-                    await send(.added(false))
+                    await send(.added(item))
                 }
             case .retry(let mutation):
                 guard state.failedWrites.contains(mutation) else { return .none }
@@ -156,10 +156,10 @@ struct Todos {
                 if !success, state.todos[id: mutation.target] != nil {
                     state.failedWrites.append(mutation)
                 }
-            case .added(let success):
+            case .added(let failed):
                 state.adding = false
-                state.addFailed = !success
-                if success { state.quickAdd = "" }
+                state.failedAdd = failed
+                if failed == nil { state.quickAdd = "" }
             case .savedText(let id, let field, let value, let heads):
                 guard var draft = state.todos[id: id]?.drafts[field] else { return .none }
                 draft.saving = false
@@ -236,6 +236,7 @@ struct Todos {
                 state.login = value
                 state.error = nil
             case .failure(let message): state.error = message
+            case .binding(\.quickAdd): state.failedAdd = nil
             case .binding: break
             }
             return .none

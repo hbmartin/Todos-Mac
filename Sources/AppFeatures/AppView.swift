@@ -120,9 +120,15 @@ public struct AppView: View {
                     TextField("Add a reminder", text: $store.quickAdd).disabled(store.adding).onSubmit {
                         store.send(.addTodoButtonTapped)
                     }
-                    Button(store.addFailed ? "Retry" : "Add") { store.send(.addTodoButtonTapped) }.disabled(store.adding || store.quickAdd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button(store.failedAdd == nil ? "Add" : "Retry") { store.send(.addTodoButtonTapped) }.disabled(store.adding || store.quickAdd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
-                if store.addFailed { Text("Couldn’t add reminder. Check the list and disk space.").foregroundStyle(.red) }
+                if let failed = store.failedAdd {
+                    if let list = store.lists.first(where: { $0.id == failed.listId }) {
+                        Text("Couldn’t add to \(list.name). Retry saves to that list.").foregroundStyle(.red)
+                    } else {
+                        Text("The original list is unavailable. Edit the draft to use the selected list.").foregroundStyle(.red)
+                    }
+                }
                 List {
                     let visible = store.filteredTodos
                     ForEach(store.scope(\.todos, action: \.todos).filter { visible[id: $0.id] != nil }) {

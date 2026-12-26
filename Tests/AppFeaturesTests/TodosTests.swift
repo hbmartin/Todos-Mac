@@ -97,10 +97,15 @@ import TodoModel
         let item = TodoItem(title: "Original", listId: list.id)
         let draft = TextDraft(value: "Edited", base: Data([1]))
         var fails = true
-        let initial = Todos.State(selection: list.id, quickAdd: "Milk", lists: [list],
+        let home = TodoList(name: "Home")
+        var attempts: [TodoItem] = []
+        let initial = Todos.State(selection: list.id, quickAdd: "Milk", lists: [list, home],
             todos: [.init(item: item, drafts: [.title: draft])])
         let store = TestStore(initialState: initial) {
-            reducer { _ in if fails { throw CocoaError(.fileWriteOutOfSpace) } }
+            reducer { mutation in
+                if case .add(let item) = mutation { attempts.append(item) }
+                if fails { throw CocoaError(.fileWriteOutOfSpace) }
+            }
         } withDependencies: { $0.uuid = .incrementing }
         store.exhaustivity = .off
         let commit = Todos.Action.todos(.element(id: item.id, action: .commit(.title)))
@@ -108,14 +113,17 @@ import TodoModel
         await store.receive(\.added)
         await store.send(commit)
         await store.receive(\.savedText)
-        #expect(store.state.quickAdd == "Milk" && store.state.addFailed)
+        #expect(store.state.quickAdd == "Milk" && store.state.failedAdd != nil)
         #expect(store.state.todos[id: item.id]?.drafts[.title]?.failed == true)
+        await store.send(.binding(.set(\.selection, home.id)))
         fails = false
         await store.send(.addTodoButtonTapped)
         await store.receive(\.added)
         await store.send(commit)
         await store.receive(\.savedText)
-        #expect(store.state.quickAdd.isEmpty && !store.state.addFailed)
+        #expect(attempts.map(\.listId) == [list.id, list.id])
+        #expect(attempts.first?.id == attempts.last?.id)
+        #expect(store.state.quickAdd.isEmpty && store.state.failedAdd == nil)
         #expect(store.state.todos[id: item.id]?.drafts.isEmpty == true)
     }
 
