@@ -1,5 +1,7 @@
+import AutomergeRepo
 import CryptoKit
 import Foundation
+import KeychainInteraction
 import Security
 import Synchronization
 import X509
@@ -14,6 +16,21 @@ struct TLSIdentityStore {
     let identity: SecIdentity
     let fingerprint: String
     let generatedIdentity: Bool
+    let signingCheck: SigningCheck?
+
+    struct SigningCheck: Sendable {
+        let certificate: Data
+        let tag: Data
+
+        func sign() throws {
+            guard let stored = SecCertificateCreateWithData(nil, certificate as CFData),
+                let key = try matchingKey(for: stored, tag: tag)
+            else { throw SigningFailure.missing }
+            let message = Data("Todos Sync signing access check".utf8)
+            guard SecKeyCreateSignature(key, .ecdsaSignatureMessageX962SHA256, message as CFData, nil) != nil
+            else { throw SigningFailure.denied }
+        }
+    }
 
     private static func matchingKey(for certificate: SecCertificate, tag: Data) throws -> SecKey? {
         guard let publicKey = SecCertificateCopyKey(certificate),
@@ -83,7 +100,71 @@ struct TLSIdentityStore {
         }
         guard let identity = SecIdentityCreate(nil, certificate, key) else { throw LANError.identity }
         self.identity = identity
-        fingerprint = hex(SHA256.hash(data: SecCertificateCopyData(certificate) as Data))
+        let data = SecCertificateCopyData(certificate) as Data
+        signingCheck = ephemeral ? nil : SigningCheck(certificate: data, tag: tag)
+        fingerprint = hex(SHA256.hash(data: data))
+    }
+}
+
+enum SigningFailure: LocalizedError {
+    case missing, denied, singleUse
+
+    var errorDescription: String? {
+        switch self {
+        case .missing: "The Todos Sync signing key is missing. Restore it in Keychain or restart Todos Sync to create a new identity."
+        case .denied: "Keychain couldn’t sign. Unlock your login keychain and retry. Choose Always Allow for automatic reconnections."
+        case .singleUse: "Automatic signing failed. Allow works only once. Retry and choose Always Allow so your phone can reconnect."
+        }
+    }
+}
+
+// Separate invocations let Cancel stop an interactive Security call and
+// keep the process-wide prompt setting isolated to the unattended check.
+public enum SigningProbe: String {
+    case authorize = "--authorize-signing"
+    case unattended = "--verify-unattended-signing"
+
+    public func exitCode(certificate: String) -> Int32 {
+        guard self == .authorize || disableKeychainPrompts(),
+            let data = Data(base64Encoded: certificate) else { return 1 }
+        let check = TLSIdentityStore.SigningCheck(certificate: data, tag: Data("com.hbmartin.TodosSync.tls".utf8))
+        do {
+            try check.sign()
+            return 0
+        } catch SigningFailure.missing {
+            return 2
+        } catch {
+            return 1
+        }
+    }
+
+    @AutomergeRepo func run(_ process: Process, certificate: Data) async throws {
+        guard Bundle.main.bundleIdentifier == "com.hbmartin.TodosSync",
+            let executable = Bundle.main.executableURL else { throw SigningFailure.denied }
+        process.executableURL = executable
+        process.arguments = [rawValue, certificate.base64EncodedString()]
+        let timeout = Task {
+            guard self == .unattended else { return }
+            try await Task.sleep(for: .seconds(10))
+            if process.isRunning { process.terminate() }
+        }
+        defer { timeout.cancel() }
+        let result: Int32 = await withCheckedContinuation { continuation in
+            process.terminationHandler = { child in
+                continuation.resume(returning: child.terminationReason == .exit ? child.terminationStatus : -1)
+            }
+            do { try process.run() }
+            catch {
+                process.terminationHandler = nil
+                continuation.resume(returning: -1)
+            }
+        }
+        switch result {
+        case 0: return
+        case 2: throw SigningFailure.missing
+        case 1 where self == .unattended: throw SigningFailure.singleUse
+        default: throw SigningFailure.denied
+        }
     }
 }
 

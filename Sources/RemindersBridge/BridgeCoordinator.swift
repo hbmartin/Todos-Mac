@@ -67,6 +67,7 @@ public struct BridgeStatus: Equatable, Sendable {
     public var deletionPreview: [String] = []
     public var pendingWrites: Int?
     public var lastSync: Date?
+    fileprivate static let accessMessage = "Allow full Reminders access in Privacy & Security. If prompted, quit and reopen Todos Sync."
     public var error: String?
     public init() {}
 }
@@ -169,6 +170,7 @@ public struct BridgeStatus: Equatable, Sendable {
             failure(BridgeError.access)
             return
         }
+        if status.error == BridgeStatus.accessMessage { status.error = nil }
         status.needsDiskAccess = watcher.diskAccessDenied
         watcher.start(gateway: gateway) { [weak self] in self?.schedule(historyOnly: true) }
         status.mode = watcher.mode
@@ -261,8 +263,10 @@ public struct BridgeStatus: Equatable, Sendable {
                 watcher.stop()
                 status.mode = watcher.mode
                 status.needsDiskAccess = false
+                status.error = BridgeStatus.accessMessage
+            } else {
+                status.error = "Reminders is unavailable. Try refreshing again."
             }
-            status.error = "Allow full Reminders access in Privacy & Security. If prompted, quit and reopen Todos Sync."
         } else if case BridgeError.incompleteSnapshot = error {
             status.error = "Reminders unavailable. Restore access or disable unavailable lists to resume sync."
         } else {

@@ -17,6 +17,11 @@ public struct PairedDevice: Identifiable, Equatable, Sendable {
 public struct NetworkStatus: Equatable, Sendable {
     public let port: UInt16?
     public let devices: [PairedDevice]
+    public enum PairingAccess: Equatable, Sendable {
+        case idle, checking, failed(String)
+    }
+    public let canRetryIdentity: Bool
+    public let pairingAccess: PairingAccess
     public let pin: String?
     public let seconds: Int
     public let message: String?

@@ -74,10 +74,12 @@ import TodoModel
         bridge.start()
         bridge.refreshPermissions()
         #expect(!bridge.status.remindersAuthorized)
+        #expect(bridge.status.error?.contains("Allow full Reminders") == true)
         #expect(!bridge.status.needsDiskAccess)
         fake.access = true
         bridge.refreshPermissions()
         #expect(bridge.status.remindersAuthorized)
+        #expect(bridge.status.error == nil)
         #expect(bridge.status.needsDiskAccess)
         try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
         bridge.refreshPermissions()

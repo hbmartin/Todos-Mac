@@ -64,7 +64,21 @@ import TodoModel
 
 @AutomergeRepo public final class RepoHost {
     private let repo: Repo
-    private let listener: WebSocketListenerProvider?
+    private var listener: WebSocketListenerProvider?
+    private let configuration: ListenerConfiguration
+    private var bridgeHealthy = false
+
+    private struct ListenerConfiguration: Sendable {
+        let document: String
+        let directory: URL
+        let ephemeral: Bool
+        let tag: Data
+        let port: UInt16
+
+        @concurrent func loadIdentity() async throws -> sending TLSIdentityStore {
+            try TLSIdentityStore(directory: directory, ephemeral: ephemeral, tag: tag)
+        }
+    }
     private var startupError: Error?
     private nonisolated let live: TodoDocument
     public nonisolated var document: TodoDocument.Reader { live.reader }
@@ -85,21 +99,68 @@ import TodoModel
         return (current.pin, Int(ContinuousClock.now.duration(to: current.deadline).components.seconds) + 1)
     }
 
+    private var signingRequest: Process?
+    private var pairingAccess = NetworkStatus.PairingAccess.idle
+
     public var networkStatus: NetworkStatus {
         let current = pairingStatus
         return NetworkStatus(port: port, devices: pairing.devices(connected: listener?.connectedDevices ?? []),
+            canRetryIdentity: startupError is SigningFailure, pairingAccess: pairingAccess,
             pin: current?.pin, seconds: current?.seconds ?? 0, message: failure?.localizedDescription ?? warning,
             storageFailure: storageFailure)
     }
 
-    public func openPairing() throws {
-        if let failure { throw failure }
-        guard let listener, listener.port != nil else { throw LANError.disconnected }
-        listener.closePairing()
+    public func openPairing() async throws {
+        try await preparePairing { process, check in
+            guard let check else { return }
+            try await SigningProbe.authorize.run(process, certificate: check.certificate)
+            guard signingRequest === process else { return }
+            try Task.checkCancellation()
+            try await SigningProbe.unattended.run(Process(), certificate: check.certificate)
+        }
+    }
+
+    func preparePairing(check: @AutomergeRepo (Process, TLSIdentityStore.SigningCheck?) async throws -> Void) async throws {
+        guard signingRequest == nil else { return }
+        listener?.closePairing()
+        let request = Process()
+        signingRequest = request
+        pairingAccess = .checking
+        defer {
+            if signingRequest === request { signingRequest = nil }
+        }
+        if listener == nil, startupError is SigningFailure {
+            await startListener(request: request)
+        }
+        guard signingRequest === request else { return }
+        if let failure {
+            pairingAccess = .failed(failure.localizedDescription)
+            return
+        }
+        guard let listener, listener.port != nil else {
+            pairingAccess = .idle
+            throw LANError.disconnected
+        }
+        do {
+            try await check(request, listener.identity.signingCheck)
+        } catch {
+            guard signingRequest === request else { return }
+            pairingAccess = .failed(error.localizedDescription)
+            return
+        }
+        guard signingRequest === request else { return }
+        pairingAccess = .idle
+        try Task.checkCancellation()
+        guard listener.port != nil, failure == nil else { throw LANError.disconnected }
         listener.window.open()
     }
 
-    public func closePairing() { listener?.closePairing() }
+    public func closePairing() {
+        if let signingRequest, signingRequest.isRunning { signingRequest.terminate() }
+        signingRequest = nil
+        pairingAccess = .idle
+        listener?.closePairing()
+    }
 
     public convenience init(directory: URL, ephemeral: Bool = false, preferredPort: UInt16 = 47321) async throws {
         try await self.init(directory: directory, ephemeral: ephemeral, preferredPort: preferredPort,
@@ -131,24 +192,8 @@ import TodoModel
                 NSUnderlyingErrorKey: error,
             ])
         }
-        if startupError != nil {
-            listener = nil
-        } else {
-            do {
-                let identity = try TLSIdentityStore(directory: directory, ephemeral: ephemeral, tag: identityTag)
-                if !ephemeral && identity.generatedIdentity && !pairing.devices.isEmpty {
-                    identityWarning = "The Mac’s TLS identity changed. Revoke previous pairings and pair devices again."
-                }
-                listener = WebSocketListenerProvider(
-                    document: id.id, pairing: pairing, identity: identity, storage: storage)
-            } catch {
-                listener = nil
-                startupError = NSError(
-                    domain: "TodosSync.LAN", code: 1,
-                    userInfo: [NSLocalizedDescriptionKey:
-                        "LAN unavailable. Check Keychain access and restart Todos Sync.", NSUnderlyingErrorKey: error])
-            }
-        }
+        configuration = ListenerConfiguration(document: id.id, directory: directory, ephemeral: ephemeral,
+            tag: identityTag, port: preferredPort)
         repo = Repo(sharePolicy: .agreeable, storage: Files(directory: directory, id: id.id),
             networks: [])
         if exists {
@@ -173,12 +218,34 @@ import TodoModel
             try checkpoint()
             try id.id.write(to: file, atomically: true, encoding: .utf8)
         }
-        listener?.attach(live, peerID: repo.peerId)
-        listener?.issue = { [weak self] name in
+        if startupError == nil { await startListener(request: nil) }
+    }
+
+    private func startListener(request: Process?) async {
+        let identity: TLSIdentityStore
+        do {
+            identity = try await configuration.loadIdentity()
+        } catch {
+            guard signingRequest === request else { return }
+            startupError = SigningFailure.denied
+            pairingAccess = .failed(SigningFailure.denied.localizedDescription)
+            return
+        }
+        guard signingRequest === request else { return }
+        startupError = nil
+        if !configuration.ephemeral && identity.generatedIdentity && !pairing.devices.isEmpty {
+            identityWarning = "The Mac’s TLS identity changed. Revoke previous pairings and pair devices again."
+        }
+        let listener = WebSocketListenerProvider(
+            document: configuration.document, pairing: pairing, identity: identity, storage: storage)
+        self.listener = listener
+        listener.attach(live, peerID: repo.peerId)
+        listener.setHealthy(bridgeHealthy)
+        listener.issue = { [weak self] name in
             guard let self else { throw LANError.disconnected }
             return try self.issue(name: name)
         }
-        do { try await listener?.connect(to: preferredPort) }
+        do { try await listener.connect(to: configuration.port) }
         catch { startupError = error }
     }
 
@@ -220,7 +287,13 @@ import TodoModel
         listener?.revoke(id)
     }
 
-    public func setBridgeHealthy(_ healthy: Bool) { listener?.setHealthy(healthy) }
+    public func setBridgeHealthy(_ healthy: Bool) {
+        bridgeHealthy = healthy
+        listener?.setHealthy(healthy)
+    }
 
-    public func stop() async { await listener?.disconnect() }
+    public func stop() async {
+        closePairing()
+        await listener?.disconnect()
+    }
 }
