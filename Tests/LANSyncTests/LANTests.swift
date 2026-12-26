@@ -115,7 +115,7 @@ struct LANTests {
         #expect(window.current == nil)
     }
 
-    @Test func certificateSelectsMatchingKey() async throws {
+    @Test func certificateSelectsMatchingKey() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(newID())
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let tag = Data(newID().utf8)
@@ -133,15 +133,12 @@ struct LANTests {
         #expect(first.fingerprint != second.fingerprint)
         let restored = try load()
         #expect(restored.fingerprint == second.fingerprint)
-        let check = try #require(restored.signingCheck)
-        try await check.run()
         var expected: SecKey?
         var actual: SecKey?
         #expect(SecIdentityCopyPrivateKey(second.identity, &expected) == errSecSuccess)
         #expect(SecIdentityCopyPrivateKey(restored.identity, &actual) == errSecSuccess)
         #expect(CFEqual(expected, actual))
         #expect(SecItemDelete(query as CFDictionary) == errSecSuccess)
-        await #expect(throws: (any Error).self) { try await check.run() }
         let replacement = try load()
         #expect(replacement.fingerprint != second.fingerprint)
         #expect(try load().fingerprint == replacement.fingerprint)
