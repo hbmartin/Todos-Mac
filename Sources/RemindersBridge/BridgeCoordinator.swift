@@ -82,6 +82,7 @@ public struct BridgeStatus: Equatable, Sendable {
     var running = false
     var scheduled = false
     private var historyOnly = true
+    private var waitingForAccess = false
     var toggles: [String: Bool] = [:]
     // EventKit generates fresh model UUIDs on fetch. Compare the actual Apple
     // identifiers and reminder fields when retrying an approved calendar delete.
@@ -114,6 +115,7 @@ public struct BridgeStatus: Equatable, Sendable {
     var decision: Bool?
     var approvedUnlink: UnlinkReview?
     var now: () -> ContinuousClock.Instant = { .now }
+    private var deferredRefreshDeletes = Set<String>()
     private var rejectedDeletes = Set<String>()
     private var refreshRetries = Set<String>()
     private var unlinkRetries: [String: (attempt: Int, deadline: ContinuousClock.Instant)] = [:]
@@ -170,6 +172,7 @@ public struct BridgeStatus: Equatable, Sendable {
             failure(BridgeError.access)
             return
         }
+        waitingForAccess = false
         if status.error == BridgeStatus.accessMessage { status.error = nil }
         status.needsDiskAccess = watcher.diskAccessDenied
         watcher.start(gateway: gateway) { [weak self] in self?.schedule(historyOnly: true) }
@@ -260,6 +263,7 @@ public struct BridgeStatus: Equatable, Sendable {
         if case BridgeError.access = error {
             status.remindersAuthorized = gateway.authorized
             if !status.remindersAuthorized {
+                waitingForAccess = true
                 watcher.stop()
                 status.mode = watcher.mode
                 status.needsDiskAccess = false
@@ -435,8 +439,10 @@ public struct BridgeStatus: Equatable, Sendable {
 
     private func reconcile(historyOnly: Bool) async throws {
         guard gateway.authorized else { throw BridgeError.access }
+        let recovering = waitingForAccess
+        if recovering { start() }
         let hasHistory = history()
-        if historyOnly && !hasHistory { return }
+        if historyOnly && !recovering && !hasHistory { return }
         let calendars = try gateway.calendars()
         status.lists = calendars
         let requests = toggles
@@ -638,6 +644,7 @@ public struct BridgeStatus: Equatable, Sendable {
         let requestedDeletes = plan.deleteTodos
         // An observed undo ends the previous rejection even during review.
         rejectedDeletes.formIntersection(requestedDeletes)
+        deferredRefreshDeletes.formIntersection(rejectedDeletes)
         // Keep the selected group queued until publication. A held preview or
         // failed pass must not put these writes back behind their old deadline.
         refreshRetries.formIntersection(Set(unlinkRetries.keys).union(approvedLists.keys))
@@ -647,7 +654,7 @@ public struct BridgeStatus: Equatable, Sendable {
             let deferred = waiting.subtracting(requestedUnlinks)
             let deferredCount = rejectedDeletes.filter { id in
                 guard let list = apple.todos[id]?.listId else { return false }
-                return deferred.contains(list)
+                return deferred.contains(list) && !deferredRefreshDeletes.contains(id)
             }.count
             // Only pending Refresh groups compete for the next slot. An expired
             // move blocked by another timer can otherwise win every pass.
@@ -665,13 +672,15 @@ public struct BridgeStatus: Equatable, Sendable {
             }
         }
         var retryDue = false
+        var excludedRefreshDeletes = Set<String>()
         for id in rejectedDeletes {
             guard let list = apple.todos[id]?.listId else { continue }
-            let paused = waiting.contains(list)
+            let paused = waiting.contains(list) && !deferredRefreshDeletes.contains(id)
             let excluded = heldPlan.map { !$0.deleteTodos.contains(id) } ?? paused
             guard excluded else { continue }
             // The open preview kept this group's deletes out of Apply/Restore.
             // Keep its original deadline and Refresh slot for the next pass.
+            if requestedUnlinks.contains(list) { excludedRefreshDeletes.insert(id) }
             if released.remove(list) != nil {
                 // Defer the other writes too, so they cannot spend this attempt twice.
                 waiting.insert(list)
@@ -831,6 +840,15 @@ public struct BridgeStatus: Equatable, Sendable {
         } catch {
             refreshRetries.formUnion(released)
             throw error
+        }
+        // A forced write may have spent the list's attempt during Apply.
+        // Finish that Refresh only for deletes omitted from the preview.
+        deferredRefreshDeletes.subtract(plan.deleteTodos)
+        for id in excludedRefreshDeletes {
+            if let list = apple.todos[id]?.listId, released.contains(list) {
+                deferredRefreshDeletes.insert(id)
+                retryDue = true
+            }
         }
         // Published approvals cover only unchanged calendars. A retry is not
         // an open preview and must not exclude individual rejected deletes.
@@ -1089,7 +1107,8 @@ public struct BridgeStatus: Equatable, Sendable {
         for id in plan.deleteTodos {
             guard let key = identifiers[id] else { continue }
             // Explicit approval covers the whole batch. Small deletes can wait.
-            if !approved, let list = apple.todos[id]?.listId, waiting.contains(list) {
+            let finishingRefresh = deferredRefreshDeletes.contains(id)
+            if !approved, !finishingRefresh, let list = apple.todos[id]?.listId, waiting.contains(list) {
                 retry.items.insert(id)
                 continue
             }
@@ -1099,7 +1118,9 @@ public struct BridgeStatus: Equatable, Sendable {
                 retry.errors.append(error.localizedDescription)
                 retry.items.insert(id)
                 retry.rejectedDeletes.insert(id)
-                if let source = apple.todos[id]?.listId { retry.failedCalendars.insert(source) }
+                if let source = apple.todos[id]?.listId, !finishingRefresh || !waiting.contains(source) {
+                    retry.failedCalendars.insert(source)
+                }
             }
         }
         for id in plan.deleteLists {

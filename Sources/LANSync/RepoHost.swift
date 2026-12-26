@@ -80,6 +80,10 @@ import TodoModel
         }
     }
     private var startupError: Error?
+    private var listenerSetup: Task<Void, Never>?
+    private var canRetryListener: Bool {
+        listener != nil || startupError is SigningFailure || listenerSetup != nil
+    }
     private nonisolated let live: TodoDocument
     public nonisolated var document: TodoDocument.Reader { live.reader }
     public nonisolated let pairing: PairingStore
@@ -105,7 +109,7 @@ import TodoModel
     public var networkStatus: NetworkStatus {
         let current = pairingStatus
         return NetworkStatus(port: port, devices: pairing.devices(connected: listener?.connectedDevices ?? []),
-            canRetryIdentity: startupError is SigningFailure, pairingAccess: pairingAccess,
+            canRetryIdentity: canRetryListener, pairingAccess: pairingAccess,
             pin: current?.pin, seconds: current?.seconds ?? 0, message: failure?.localizedDescription ?? warning,
             storageFailure: storageFailure)
     }
@@ -129,20 +133,24 @@ import TodoModel
         defer {
             if signingRequest === request { signingRequest = nil }
         }
-        if listener == nil, startupError is SigningFailure {
-            await startListener(request: request)
+        if canRetryListener && (listenerSetup != nil || failure != nil || port == nil) {
+            await startListener()
         }
         guard signingRequest === request else { return }
         if let failure {
             pairingAccess = .failed(failure.localizedDescription)
             return
         }
-        guard let listener, listener.port != nil else {
-            pairingAccess = .idle
-            throw LANError.disconnected
+        guard let listener, let port = listener.port else {
+            pairingAccess = .failed(SigningFailure.listener.localizedDescription)
+            return
         }
         do {
             try await check(request, listener.identity.signingCheck)
+            guard signingRequest === request else { return }
+            if let check = listener.identity.signingCheck {
+                try await check.verifyListener(port: port)
+            }
         } catch {
             guard signingRequest === request else { return }
             pairingAccess = .failed(error.localizedDescription)
@@ -151,7 +159,10 @@ import TodoModel
         guard signingRequest === request else { return }
         pairingAccess = .idle
         try Task.checkCancellation()
-        guard listener.port != nil, failure == nil else { throw LANError.disconnected }
+        guard self.listener === listener, listener.port == port, failure == nil else {
+            pairingAccess = .failed(failure?.localizedDescription ?? SigningFailure.listener.localizedDescription)
+            return
+        }
         listener.window.open()
     }
 
@@ -218,20 +229,36 @@ import TodoModel
             try checkpoint()
             try id.id.write(to: file, atomically: true, encoding: .utf8)
         }
-        if startupError == nil { await startListener(request: nil) }
+        if startupError == nil {
+            await startListener()
+            if let error = startupError as? SigningFailure { pairingAccess = .failed(error.localizedDescription) }
+        }
     }
 
-    private func startListener(request: Process?) async {
+    // Identity creation persists a certificate even if the pairing UI closes.
+    // Finish installing it once and let any subsequent Pair join the same task.
+    private func startListener() async {
+        if let listenerSetup {
+            await listenerSetup.value
+            return
+        }
+        let setup = Task {
+            defer { listenerSetup = nil }
+            await installListener()
+        }
+        listenerSetup = setup
+        await setup.value
+    }
+
+    private func installListener() async {
+        await listener?.disconnect()
         let identity: TLSIdentityStore
         do {
             identity = try await configuration.loadIdentity()
         } catch {
-            guard signingRequest === request else { return }
             startupError = SigningFailure.denied
-            pairingAccess = .failed(SigningFailure.denied.localizedDescription)
             return
         }
-        guard signingRequest === request else { return }
         startupError = nil
         if !configuration.ephemeral && identity.generatedIdentity && !pairing.devices.isEmpty {
             identityWarning = "The Mac’s TLS identity changed. Revoke previous pairings and pair devices again."
@@ -294,6 +321,7 @@ import TodoModel
 
     public func stop() async {
         closePairing()
+        await listenerSetup?.value
         await listener?.disconnect()
     }
 }

@@ -2,6 +2,7 @@ import AutomergeRepo
 import CryptoKit
 import Foundation
 import KeychainInteraction
+import Network
 import Security
 import Synchronization
 import X509
@@ -21,6 +22,42 @@ struct TLSIdentityStore {
     struct SigningCheck: Sendable {
         let certificate: Data
         let tag: Data
+
+        // Exercise Network.framework with the listener's live SecIdentity.
+        // The child processes may have different Keychain access from the app.
+        func verifyListener(port: UInt16) async throws {
+            guard let endpoint = NWEndpoint.Port(rawValue: port) else { throw SigningFailure.listener }
+            let tls = NWProtocolTLS.Options()
+            let options = tls.securityProtocolOptions
+            sec_protocol_options_set_tls_resumption_enabled(options, false)
+            sec_protocol_options_set_verify_block(options, { [certificate] _, trust, complete in
+                let peer = sec_trust_copy_ref(trust).takeRetainedValue()
+                guard let chain = SecTrustCopyCertificateChain(peer) as? [SecCertificate],
+                    let leaf = chain.first else { return complete(false) }
+                complete(SecCertificateCopyData(leaf) as Data == certificate)
+            }, .global())
+            let connection = NWConnection(host: "127.0.0.1", port: endpoint, using: .init(tls: tls))
+            let (ready, result) = AsyncStream<Void>.makeStream()
+            connection.stateUpdateHandler = { state in
+                switch state {
+                case .ready: result.yield(())
+                case .failed, .cancelled: result.finish()
+                default: break
+                }
+            }
+            let timeout = Task {
+                try await Task.sleep(for: .seconds(3))
+                result.finish()
+            }
+            defer {
+                timeout.cancel()
+                connection.cancel()
+                result.finish()
+            }
+            connection.start(queue: .global())
+            for await _ in ready { return }
+            throw SigningFailure.listener
+        }
 
         func sign() throws {
             guard let stored = SecCertificateCreateWithData(nil, certificate as CFData),
@@ -107,10 +144,11 @@ struct TLSIdentityStore {
 }
 
 enum SigningFailure: LocalizedError {
-    case missing, denied, singleUse
+    case missing, denied, singleUse, listener
 
     var errorDescription: String? {
         switch self {
+        case .listener: "Couldn’t verify the Mac’s TLS listener. Check Keychain access and retry."
         case .missing: "The Todos Sync signing key is missing. Restore it in Keychain or restart Todos Sync to create a new identity."
         case .denied: "Keychain couldn’t sign. Unlock your login keychain and retry. Choose Always Allow for automatic reconnections."
         case .singleUse: "Automatic signing failed. Allow works only once. Retry and choose Always Allow so your phone can reconnect."

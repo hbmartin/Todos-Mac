@@ -188,6 +188,19 @@ extension LANTests {
         await host.stop()
     }
 
+    @Test func retryRestartsUnavailableListener() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(newID())
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let host = try await RepoHost(directory: directory, ephemeral: true, preferredPort: 0)
+        await host.stop()
+        #expect(await host.port == nil)
+        #expect(await host.networkStatus.canRetryIdentity)
+        try await host.openPairing()
+        #expect(await host.port != nil)
+        #expect(await host.pairingStatus != nil)
+        await host.stop()
+    }
+
     @Test func interruptedFirstLaunchReusesCheckpoint() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(newID())
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -228,10 +241,26 @@ extension KeychainTests {
         #expect(try host.document.snapshot().lists[list.id]?.name == list.name)
         #expect(await host.networkStatus.canRetryIdentity)
         try FileManager.default.removeItem(at: directory.appendingPathComponent("certificate.der"))
-        try await host.preparePairing { _, check in
-            let check = try #require(check)
-            try check.sign()
+        _ = try host.pairing.issue(name: "Previous")
+        @AutomergeRepo func cancelAndRetry() async throws {
+            // Queue Cancel on the same actor so it runs while setup is suspended.
+            let retry = Task {
+                #expect(host.networkStatus.pairingAccess == .checking)
+                host.closePairing()
+                try await host.preparePairing { _, check in
+                    let check = try #require(check)
+                    let saved = try Data(contentsOf: directory.appendingPathComponent("certificate.der"))
+                    #expect(check.certificate == saved)
+                    try check.sign()
+                }
+            }
+            try await host.preparePairing { _, _ in
+                Issue.record("Cancelled pairing reached signing")
+            }
+            try await retry.value
         }
+        try await cancelAndRetry()
+        #expect(await host.warning?.contains("TLS identity changed") == true)
         #expect(await host.pairingStatus != nil)
         #expect(await host.port != nil)
         #expect(try host.document.snapshot().lists[list.id]?.name == list.name)

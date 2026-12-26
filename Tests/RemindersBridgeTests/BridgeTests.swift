@@ -317,8 +317,8 @@ import TodoModel
         #expect(restored.todos[moved.id]?.listId == destination.id)
     }
 
-    @Test(arguments: [false, true])
-    func refreshDuringReviewConsumesOneDisconnectAttempt(reviewInboxDelete: Bool) async throws {
+    @Test(arguments: [false, true], [false, true])
+    func refreshDuringReviewConsumesOneDisconnectAttempt(reviewInboxDelete: Bool, rejectAgain: Bool) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
         fake.lists.append(AppleList(id: "home", name: "Home"))
@@ -350,10 +350,12 @@ import TodoModel
         #expect(bridge.status.held == 6)
         bridge.watcher.directory = file
         bridge.start(refresh: true)
+        if !rejectAgain { fake.rejected.remove("delete") }
         if reviewInboxDelete { fake.rejected.insert("0") }
         bridge.resolve(apply: true)
         for _ in 0..<4 { try await bridge.pass() }
         #expect(fake.attempts == 2)
+        #expect(fake.rows.contains { $0.identifier == "delete" } == rejectAgain)
         #expect(bridge.status.unlinkReview == nil)
         fake.rejected = []
         bridge.now = { start.advanced(by: .seconds(30)) }
@@ -1993,10 +1995,13 @@ import TodoModel
         #expect(throws: ProbeFailure.self) { try SchemaProbe(url: file) { _, _ in true } }
     }
 
-    @Test func independentStores() throws {
+    @Test func independentStores() async throws {
         try FileManager.default.createDirectory(at: file, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: file) }
-        let watcher = ReminderStoreWatcher()
+        let fake = Fake()
+        let bridge = try BridgeCoordinator(gateway: fake, document: TodoDocument(),
+            store: .init(url: file.appendingPathComponent("shadow")))
+        let watcher = bridge.watcher
         watcher.directory = file
         try Data().write(to: file.appendingPathComponent("Data-broken.sqlite"))
         let url = file.appendingPathComponent("Data-good.sqlite")
@@ -2011,7 +2016,14 @@ import TodoModel
             CREATE TABLE ZREMCDBASELIST(Z_PK INTEGER, ZIDENTIFIER TEXT, ZMARKEDFORDELETION INTEGER);
             """
         try #require(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
-        watcher.start(gateway: Fake()) {}
+        bridge.start()
+        #expect(watcher.probes.count == 1)
+        fake.access = false
+        await #expect(throws: BridgeError.self) { try await bridge.pass() }
+        #expect(watcher.probes.isEmpty)
+        fake.access = true
+        try await bridge.pass()
+        #expect(bridge.status.remindersAuthorized)
         #expect(watcher.probes.count == 1)
         #expect(watcher.diagnostics.contains("Data-broken"))
         #expect(watcher.mode == "Transaction watching")
