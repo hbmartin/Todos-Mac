@@ -823,7 +823,8 @@ import TodoModel
         #expect(fake.rows.count == 10)
     }
 
-    @Test(arguments: [true, false]) func decisionAcrossRetryDeadline(apply: Bool) async throws {
+    @Test(arguments: [true, false], [true, false])
+    func decisionAcrossRetryDeadline(apply: Bool, shrink: Bool) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
         fake.rows = (0..<7).map { AppleItem(identifier: String($0), item: TodoItem(title: "Task", listId: "inbox")) }
@@ -840,15 +841,23 @@ import TodoModel
         try await bridge.pass()
         #expect(bridge.status.held == 6)
         bridge.resolve(apply: apply)
+        if shrink { fake.rows.removeLast() }
         let deadline = ContinuousClock.now.advanced(by: .seconds(5))
         bridge.now = { deadline }
         fake.rejected = []
         try await bridge.pass()
+        if shrink {
+            #expect(bridge.status.held == 5)
+            #expect(fake.rows.count == 6)
+            bridge.resolve(apply: apply)
+            try await bridge.pass()
+        }
+        let previewCount = shrink ? 5 : 6
         #expect(bridge.status.held == 0)
-        #expect(try document.snapshot().todos.count == (apply ? 0 : 6))
+        #expect(try document.snapshot().todos.count == (apply ? 0 : previewCount))
         #expect(try document.snapshot().todos[old] == nil)
         try await bridge.pass()
-        #expect(fake.rows.count == (apply ? 0 : 6))
+        #expect(fake.rows.count == (apply ? 0 : previewCount))
     }
 
     @Test func partialApprovalIncludesEarlierRejectionsInReview() async throws {

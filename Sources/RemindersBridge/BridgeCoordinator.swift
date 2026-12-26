@@ -566,7 +566,13 @@ public struct BridgeStatus: Equatable, Sendable {
             if !paused { retryDue = true }
         }
         defer { decision = nil }
-        if plan.needsApproval {
+        // A previewed deletion still needs consent if another row disappeared.
+        let stillUnderReview = heldPlan.map {
+            !$0.deleteTodos.isDisjoint(with: plan.deleteTodos)
+                || !$0.deleteLists.isDisjoint(with: plan.deleteLists)
+        } ?? false
+        let requiresConsent = plan.needsApproval || stillUnderReview
+        if requiresConsent {
             let affected = Set(
                 apple.todos.values.compactMap { item in
                     plan.deleteLists.contains(item.listId) || plan.deleteTodos.contains(item.id)
@@ -658,7 +664,8 @@ public struct BridgeStatus: Equatable, Sendable {
         if !retry.ambiguous.isEmpty {
             retry.errors.append("Multiple reminders match an interrupted create.")
         }
-        try apply(&plan, apple: apple, identifiers: &ids, retry: &retry, waiting: waiting)
+        try apply(&plan, apple: apple, identifiers: &ids, retry: &retry, waiting: waiting,
+            approved: requiresConsent && decision == true)
         try branch.write(plan.target)
         // Keep newly assigned UUIDs stable if the Mac stops after publishing the
         // import but before the final snapshot and heads reach disk.
@@ -762,7 +769,7 @@ public struct BridgeStatus: Equatable, Sendable {
 
     private func apply(
         _ plan: inout Plan, apple: DocumentSnapshot, identifiers: inout [String: String], retry: inout Retry,
-        waiting: Set<String>
+        waiting: Set<String>, approved: Bool
     ) throws {
         var protectedLists = Set<String>()
         for list in plan.target.lists.values where apple.lists[list.id]?.name != list.name {
@@ -792,7 +799,7 @@ public struct BridgeStatus: Equatable, Sendable {
         for item in plan.target.todos.values where apple.todos[item.id]?.sameFields(as: item) != true {
             if retry.ambiguous.contains(item.id) { continue }
             let source = apple.todos[item.id]?.listId
-            let requiredMove = plan.needsApproval && source.map(plan.deleteLists.contains) == true
+            let requiredMove = approved && source.map(plan.deleteLists.contains) == true
             let paused = waiting.contains(item.listId) || source.map(waiting.contains) == true
             guard requiredMove || !paused, let calendar = shadow.calendars[item.listId] else {
                 retry.items.insert(item.id)
@@ -842,7 +849,7 @@ public struct BridgeStatus: Equatable, Sendable {
         for id in plan.deleteTodos {
             guard let key = identifiers[id] else { continue }
             // Explicit approval covers the whole batch. Small deletes can wait.
-            if !plan.needsApproval, let list = apple.todos[id]?.listId, waiting.contains(list) {
+            if !approved, let list = apple.todos[id]?.listId, waiting.contains(list) {
                 retry.items.insert(id)
                 continue
             }
