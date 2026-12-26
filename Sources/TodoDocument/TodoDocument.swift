@@ -1,6 +1,7 @@
 import Automerge
 import Combine
 import Foundation
+import Synchronization
 import TodoModel
 
 public enum SchemaError: Error {
@@ -71,7 +72,8 @@ public final class TodoDocument: Sendable {
                         continuation.yield(snapshot)
                     }
                 }
-            continuation.onTermination = { _ in subscription.cancel() }
+            let cancellation = Mutex(subscription)
+            continuation.onTermination = { _ in cancellation.withLock { $0.cancel() } }
         }
     }
 

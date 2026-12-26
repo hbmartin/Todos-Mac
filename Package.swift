@@ -17,7 +17,7 @@ let package = Package(
     targets: [
         .target(name: "TodoModel", swiftSettings: [.swiftLanguageMode(.v6)]),
         .target(name: "SyncEngine", dependencies: ["TodoModel"], swiftSettings: [.swiftLanguageMode(.v6)]),
-        .target(name: "TodoDocument", dependencies: ["TodoModel", .product(name: "Automerge", package: "automerge-swift")]),
+        .target(name: "TodoDocument", dependencies: ["TodoModel", .product(name: "Automerge", package: "automerge-swift")], swiftSettings: [.swiftLanguageMode(.v6)]),
         .target(name: "RemindersBridge", dependencies: ["SyncEngine", "TodoDocument"]),
         .target(name: "LANSync", dependencies: [
             "OpenSSL", "TodoDocument", .product(name: "AutomergeRepo", package: "automerge-repo-swift"),
