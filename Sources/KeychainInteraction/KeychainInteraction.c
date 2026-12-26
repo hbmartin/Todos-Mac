@@ -2,7 +2,7 @@
 #include <Security/Security.h>
 
 // kSecUseAuthenticationContext doesn't suppress prompts for login-keychain
-// keys. Only call this in the short-lived verification process.
+// keys. This setting applies to the entire calling process.
 bool disableKeychainPrompts(void) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
