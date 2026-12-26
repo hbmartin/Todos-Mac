@@ -295,7 +295,38 @@ import TodoModel
         #expect(fake.rows.first?.item.title == "milk today!")
     }
 
-    @Test func deleteBeforeUnlink() async throws {
+    @Test func unlinkAfterRestartDuringReview() async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        let document = try TodoDocument()
+        let store = ShadowStore(url: file)
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        fake.rows = (0..<7).map {
+            AppleItem(identifier: String($0), item: TodoItem(title: "Task", listId: "inbox"))
+        }
+        bridge.toggles["inbox"] = true
+        try await bridge.pass()
+        let kept = fake.rows[0].item.id
+        try document.edit {
+            $0.todos = $0.todos.filter { $0.key == kept }
+            $0.todos[kept]?.title = "Updated"
+            $0.todos[kept]?.notes = "Saved"
+        }
+        bridge.toggles["inbox"] = false
+        try await bridge.pass()
+        #expect(bridge.status.held == 6)
+        let resumed = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        try await resumed.pass()
+        #expect(resumed.status.held == 6)
+        resumed.decision = true
+        try await resumed.pass()
+        #expect(fake.rows.first?.item.notes == "Saved")
+        try await resumed.pass()
+        #expect(resumed.status.enabled.isEmpty)
+        #expect(fake.rows.map { $0.item.title } == ["Updated"])
+    }
+
+    @Test(arguments: [true, false]) func retryBeforeUnlink(delete: Bool) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
         let document = try TodoDocument()
@@ -304,16 +335,28 @@ import TodoModel
         fake.rows = [AppleItem(identifier: "apple", item: item)]
         bridge.toggles["inbox"] = true
         try await bridge.pass()
-        try document.edit { $0.todos[item.id] = nil }
+        try document.edit {
+            if delete {
+                $0.todos[item.id] = nil
+            } else {
+                $0.todos[item.id]?.title = "Updated"
+                $0.todos[item.id]?.notes = "Saved"
+            }
+        }
         bridge.toggles["inbox"] = false
-        fake.rejected = ["apple"]
+        fake.rejected = [delete ? "apple" : item.id]
         try await bridge.pass()
         #expect(!bridge.status.healthy)
         #expect(bridge.status.enabled.contains("inbox"))
         #expect(fake.rows.count == 1)
         fake.rejected = []
         try await bridge.pass()
-        #expect(fake.rows.isEmpty)
+        if delete {
+            #expect(fake.rows.isEmpty)
+        } else {
+            #expect(fake.rows.first?.item.title == "Updated")
+            #expect(fake.rows.first?.item.notes == "Saved")
+        }
         try await bridge.pass()
         #expect(bridge.status.enabled.isEmpty)
         #expect(fake.lists.count == 1)

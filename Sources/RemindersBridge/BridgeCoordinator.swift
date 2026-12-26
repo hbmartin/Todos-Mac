@@ -169,9 +169,21 @@ public struct BridgeStatus: Equatable, Sendable {
         }
     }
 
-    private func finishUnlinks() async throws {
+    private func finishUnlinks(calendars: [AppleList]) async throws {
         for id in shadow.unlinking {
             let branch = try document.fork()
+            // A missing document list can be an interrupted unlink. Otherwise
+            // reconcile outstanding edits before removing the Apple identifiers.
+            if calendars.contains(where: { $0.id == shadow.calendars[id] }) {
+                let remote = try branch.snapshot(dueFallback: shadow.snapshot.todos)
+                if remote.lists[id] != nil {
+                    let previous = shadow.snapshot.todos.values.filter { $0.listId == id }
+                    let current = remote.todos.values.filter { $0.listId == id }
+                    guard previous.count == current.count, current.allSatisfy({ item in
+                        shadow.snapshot.todos[item.id]?.sameFields(as: item) == true
+                    }) else { continue }
+                }
+            }
             try branch.edit { $0.unlink(id) }
             try await publish(branch)
             for item in shadow.snapshot.todos.values where item.listId == id {
@@ -217,27 +229,14 @@ public struct BridgeStatus: Equatable, Sendable {
         if historyOnly && !hasHistory { return }
         let calendars = try gateway.calendars()
         status.lists = calendars
-        try await finishUnlinks()
-        var deferredUnlinks = [String: Bool]()
         let requests = toggles
         for (identifier, enabled) in requests {
             if let id = shadow.calendars.first(where: { $0.value == identifier })?.key {
-                if !enabled {
-                    // The menu checkpoints deletes before disabling sharing. Keep the
-                    // Apple identifiers until those deletes pass review and EventKit.
-                    if calendars.contains(where: { $0.id == identifier }) {
-                        let remote = try document.fork().snapshot(dueFallback: shadow.snapshot.todos)
-                        if remote.lists[id] != nil, shadow.snapshot.todos.values.contains(where: {
-                            $0.listId == id && remote.todos[$0.id] == nil
-                        }) {
-                            deferredUnlinks[identifier] = false
-                            continue
-                        }
-                    }
-                    // Persist intent before the document deletion can reach another replica.
+                if enabled {
+                    shadow.unlinking.remove(id)
+                } else {
+                    // Persist intent across approval, retries and interrupted publication.
                     shadow.unlinking.insert(id)
-                    try store.save(shadow)
-                    try await finishUnlinks()
                 }
             } else if enabled, calendars.contains(where: { $0.id == identifier }) {
                 let id = newID()
@@ -247,6 +246,7 @@ public struct BridgeStatus: Equatable, Sendable {
             try store.save(shadow)
             if toggles[identifier] == enabled { toggles[identifier] = nil }
         }
+        try await finishUnlinks(calendars: calendars)
         var apple = DocumentSnapshot()
         // Never let a journal entry claim another list's successful create.
         guard Set(shadow.calendars.values).count == shadow.calendars.count else {
@@ -277,7 +277,7 @@ public struct BridgeStatus: Equatable, Sendable {
         }
         let selected = apple.lists.keys.compactMap { shadow.calendars[$0] }
         let reminders = try await gateway.fetch(selected)
-        guard toggles == deferredUnlinks, calendars == (try gateway.calendars()) else {
+        guard toggles.isEmpty, calendars == (try gateway.calendars()) else {
             schedule()
             return
         }
@@ -479,8 +479,9 @@ public struct BridgeStatus: Equatable, Sendable {
         status.lastSync = shadow.lastSuccess
         // Refresh the menu only after the published revision has a durable merge base.
         status.lists = try gateway.calendars()
-        if !deferredUnlinks.isEmpty, retry.items.isDisjoint(with: plan.deleteTodos) {
+        if !shadow.unlinking.isEmpty, pending == 0, retry.errors.isEmpty {
             schedule()
+            return
         }
         status.healthy = healthy
         status.pendingWrites = pending
