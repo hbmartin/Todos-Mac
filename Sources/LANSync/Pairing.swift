@@ -1,3 +1,4 @@
+import AutomergeRepo
 import CryptoKit
 import Foundation
 import KeychainInteraction
@@ -28,11 +29,6 @@ struct TLSIdentityStore {
             let message = Data("Todos Sync signing access check".utf8)
             guard SecKeyCreateSignature(key, .ecdsaSignatureMessageX962SHA256, message as CFData, nil) != nil
             else { throw SigningFailure.denied }
-        }
-
-        @concurrent func authorize() async throws {
-            do { try sign() }
-            catch is LANError { throw SigningFailure.denied }
         }
     }
 
@@ -122,39 +118,53 @@ enum SigningFailure: LocalizedError {
     }
 }
 
-// The second check runs in the same signed executable with interaction
-// disabled. The process exits before launching SwiftUI or opening the repo.
-public enum SigningProbe {
-    public static let argument = "--verify-unattended-signing"
+// Separate invocations let Cancel stop an interactive Security call and
+// keep the process-wide prompt setting isolated to the unattended check.
+public enum SigningProbe: String {
+    case authorize = "--authorize-signing"
+    case unattended = "--verify-unattended-signing"
 
-    public static func verify(certificate: String) -> Bool {
-        guard disableKeychainPrompts(), let data = Data(base64Encoded: certificate) else { return false }
+    public func exitCode(certificate: String) -> Int32 {
+        guard self == .authorize || disableKeychainPrompts(),
+            let data = Data(base64Encoded: certificate) else { return 1 }
         let check = TLSIdentityStore.SigningCheck(certificate: data, tag: Data("com.hbmartin.TodosSync.tls".utf8))
-        return (try? check.sign()) != nil
+        do {
+            try check.sign()
+            return 0
+        } catch SigningFailure.missing {
+            return 2
+        } catch {
+            return 1
+        }
     }
 
-    @concurrent static func run(certificate: Data) async throws {
-        let process = Process()
+    @AutomergeRepo func run(_ process: Process, certificate: Data) async throws {
         guard Bundle.main.bundleIdentifier == "com.hbmartin.TodosSync",
             let executable = Bundle.main.executableURL else { throw SigningFailure.denied }
         process.executableURL = executable
-        process.arguments = [argument, certificate.base64EncodedString()]
+        process.arguments = [rawValue, certificate.base64EncodedString()]
         let timeout = Task {
+            guard self == .unattended else { return }
             try await Task.sleep(for: .seconds(10))
             if process.isRunning { process.terminate() }
         }
         defer { timeout.cancel() }
-        let succeeded = await withCheckedContinuation { continuation in
+        let result: Int32 = await withCheckedContinuation { continuation in
             process.terminationHandler = { child in
-                continuation.resume(returning: child.terminationReason == .exit && child.terminationStatus == 0)
+                continuation.resume(returning: child.terminationReason == .exit ? child.terminationStatus : -1)
             }
             do { try process.run() }
             catch {
                 process.terminationHandler = nil
-                continuation.resume(returning: false)
+                continuation.resume(returning: -1)
             }
         }
-        guard succeeded else { throw SigningFailure.singleUse }
+        switch result {
+        case 0: return
+        case 2: throw SigningFailure.missing
+        case 1 where self == .unattended: throw SigningFailure.singleUse
+        default: throw SigningFailure.denied
+        }
     }
 }
 

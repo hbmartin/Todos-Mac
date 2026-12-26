@@ -152,25 +152,28 @@ struct LANTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let host = try await RepoHost(directory: directory, ephemeral: true, preferredPort: 0)
         for error in [SigningFailure.denied, .singleUse, .missing] {
-            try await host.preparePairing { _ in throw error }
+            try await host.preparePairing { _, _ in throw error }
             let status = await host.networkStatus
             #expect(status.pairingAccess == .failed(error.localizedDescription))
             #expect(status.pin == nil)
             #expect(status.seconds == 0)
         }
         let started = AsyncStream<Void>.makeStream()
-        let finish = AsyncStream<Void>.makeStream()
         let pending = Task {
-            try await host.preparePairing { _ in
+            try await host.preparePairing { process, _ in
+                defer { started.continuation.finish() }
+                process.executableURL = URL(fileURLWithPath: "/bin/sleep")
+                process.arguments = ["5"]
+                try process.run()
                 started.continuation.finish()
-                for await _ in finish.stream {}
+                while process.isRunning { try await Task.sleep(for: .milliseconds(10)) }
+                #expect(process.terminationReason == .uncaughtSignal)
             }
         }
         for await _ in started.stream {}
         #expect(await host.networkStatus.pairingAccess == .checking)
         #expect(await host.pairingStatus == nil)
         await host.closePairing()
-        finish.continuation.finish()
         try await pending.value
         #expect(await host.pairingStatus == nil)
         #expect(await host.networkStatus.pairingAccess == .idle)
@@ -217,9 +220,9 @@ struct LANTests {
         #expect(try host.document.snapshot().lists[list.id]?.name == list.name)
         #expect(await host.networkStatus.canRetryIdentity)
         try FileManager.default.removeItem(at: directory.appendingPathComponent("certificate.der"))
-        try await host.preparePairing { check in
+        try await host.preparePairing { _, check in
             let check = try #require(check)
-            try await check.authorize()
+            try check.sign()
         }
         #expect(await host.pairingStatus != nil)
         #expect(await host.port != nil)

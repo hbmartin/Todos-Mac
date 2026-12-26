@@ -9,8 +9,8 @@ import SwiftUI
 @main enum Launcher {
     @MainActor static func main() {
         let args = CommandLine.arguments
-        if args.count == 3, args[1] == SigningProbe.argument {
-            exit(SigningProbe.verify(certificate: args[2]) ? 0 : 1)
+        if args.count == 3, let probe = SigningProbe(rawValue: args[1]) {
+            exit(probe.exitCode(certificate: args[2]))
         }
         TodosSyncApp.main()
     }
