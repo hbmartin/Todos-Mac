@@ -1,4 +1,4 @@
-// swift-tools-version: 6.0
+// swift-tools-version: 6.2
 import PackageDescription
 
 let modules = ["TodoModel", "SyncEngine", "TodoDocument", "RemindersBridge", "LANSync", "AppFeatures"]
@@ -15,8 +15,8 @@ let package = Package(
         .package(url: "https://github.com/apple/swift-certificates", from: "1.6.0")
     ],
     targets: [
-        .target(name: "TodoModel"),
-        .target(name: "SyncEngine", dependencies: ["TodoModel"]),
+        .target(name: "TodoModel", swiftSettings: [.swiftLanguageMode(.v6)]),
+        .target(name: "SyncEngine", dependencies: ["TodoModel"], swiftSettings: [.swiftLanguageMode(.v6)]),
         .target(name: "TodoDocument", dependencies: ["TodoModel", .product(name: "Automerge", package: "automerge-swift")]),
         .target(name: "RemindersBridge", dependencies: ["SyncEngine", "TodoDocument"]),
         .target(name: "LANSync", dependencies: [
