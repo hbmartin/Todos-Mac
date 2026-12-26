@@ -27,10 +27,14 @@ struct MenuDrafts: Codable, Sendable {
     public func update(_ status: BridgeStatus) { store.send(.status(status)) }
     public func update(_ status: NetworkStatus) { store.send(.network(status)) }
 
-    public func restoreDrafts(from url: URL) throws {
+    public func restoreDrafts(from url: URL) {
         guard FileManager.default.fileExists(atPath: url.path) else { return }
-        let drafts = try JSONDecoder().decode(MenuDrafts.self, from: Data(contentsOf: url))
-        store.send(.restore(drafts))
+        do {
+            let drafts = try JSONDecoder().decode(MenuDrafts.self, from: Data(contentsOf: url))
+            store.send(.restore(drafts))
+        } catch {
+            store.send(.failure("Couldn’t read the draft backup. Recover it from " + url.path))
+        }
     }
 
     public func finishPendingEdits(
@@ -60,6 +64,15 @@ struct MenuDrafts: Codable, Sendable {
         let hasDrafts = !text.isEmpty || (add != nil && (list == nil || add?.listId == list))
         guard let url, list == nil else { return !hasDrafts }
         do {
+            if FileManager.default.fileExists(atPath: url.path) {
+                // Never overwrite a backup that could not be restored.
+                do {
+                    _ = try JSONDecoder().decode(MenuDrafts.self, from: Data(contentsOf: url))
+                } catch {
+                    if !hasDrafts { return true }
+                    try FileManager.default.moveItem(at: url, to: url.appendingPathExtension(UUID().uuidString))
+                }
+            }
             if hasDrafts {
                 let saved = MenuDrafts(input: store.quickAdd, add: add, text: text)
                 try JSONEncoder().encode(saved).write(to: url, options: .atomic)

@@ -285,6 +285,19 @@ import TodoModel
         #expect(writes == [.delete(first.id)])
     }
 
+    @Test func unreadableDraftsDoNotBlockStartupOrQuit() async throws {
+        let url = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let invalid = Data("broken".utf8)
+        try invalid.write(to: url)
+        let menu = MenuController(mutate: { _ in Data() }, bridge: { _ in },
+            lan: { _ in }, login: { $0 }, enabled: false)
+        menu.restoreDrafts(from: url)
+        #expect(menu.store.error != nil)
+        #expect(await menu.finishPendingEdits(savingDraftsTo: url))
+        #expect(try Data(contentsOf: url) == invalid)
+    }
+
     @Test func recoverFailedDraftsOnLaunch() async throws {
         let url = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: url) }
@@ -318,7 +331,7 @@ import TodoModel
             }, bridge: { _ in }, lan: { _ in }, login: { $0 }, enabled: false)
         }
         resumed.update(snapshot, heads: Data([2]))
-        try resumed.restoreDrafts(from: url)
+        resumed.restoreDrafts(from: url)
         #expect(resumed.store.failedAdd == failed)
         #expect(resumed.store.quickAdd == "  New reminder ")
         await resumed.store.send(.addTodoButtonTapped).finish()
