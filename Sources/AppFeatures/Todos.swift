@@ -71,7 +71,7 @@ struct Todos {
                 mode, bridge.healthy ? "Bridge healthy" : "Bridge needs attention",
                 "Last successful Reminders sync " + (bridge.lastSync?.ISO8601Format() ?? "never"),
                 "Pending Apple writes " + (bridge.pendingWrites.map(String.init) ?? "unknown"),
-                bridge.held > 0 ? "Deletion review pending" : nil,
+                bridge.hasDeletionReview ? "Deletion review pending" : nil,
                 bridge.error == nil ? nil : "Reminders error",
                 error == nil && (adding || failedAdd == nil) ? nil : "Action failed",
                 bridge.fallbackReason,

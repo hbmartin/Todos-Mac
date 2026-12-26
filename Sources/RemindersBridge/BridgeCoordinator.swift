@@ -61,6 +61,7 @@ public struct BridgeStatus: Equatable, Sendable {
     public var disconnecting: [String: String] = [:]
     public var unlinkReview: UnlinkReview?
     public var held = 0
+    public var hasDeletionReview: Bool { held > 0 || !deletionPreview.isEmpty }
     public var deletionPreview: [String] = []
     public var pendingWrites: Int?
     public var lastSync: Date?
