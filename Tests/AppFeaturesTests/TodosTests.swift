@@ -299,6 +299,34 @@ import TodoModel
         #expect(await !menu.finishPendingEdits(in: list.id))
     }
 
+    @Test func quickAddRetriedDuringDisconnect() async {
+        let item = TodoItem(title: "Before", listId: list.id)
+        let failed = TodoItem(title: "Add", listId: list.id)
+        let gate = AsyncStream<Void>.makeStream()
+        let menu = withDependencies {
+            $0.continuousClock = clock
+        } operation: {
+            MenuController(mutate: { mutation in
+                if case .add = mutation { throw CocoaError(.fileWriteOutOfSpace) }
+                for await _ in gate.stream {}
+                return Data()
+            }, bridge: { _ in }, lan: { _ in }, login: { $0 }, enabled: false)
+        }
+        var snapshot = DocumentSnapshot()
+        snapshot.lists[list.id] = list
+        snapshot.todos[item.id] = item
+        menu.update(snapshot, heads: Data())
+        menu.store.send(.restore(MenuDrafts(input: failed.title, add: failed, text: [:])))
+        menu.store.send(.todos(.element(id: item.id, action: .edit(.title, "After"))))
+        let disconnect = Task { await menu.finishPendingEdits(in: list.id) }
+        for await _ in menu.store.publisher.first(where: { $0.todos[id: item.id]?.drafts[.title]?.saving == true }).values {}
+        await menu.store.send(.addTodoButtonTapped).finish()
+        gate.continuation.finish()
+        #expect(await !disconnect.value)
+        #expect(menu.store.failedAdd == failed)
+        #expect(await menu.finishPendingEdits(in: list.id))
+    }
+
     @Test func unlinkLeavesOtherUndoActive() async {
         let other = TodoList(name: "Other")
         let first = TodoItem(title: "First", listId: list.id)
@@ -326,7 +354,7 @@ import TodoModel
         #expect(writes == [.delete(first.id)])
     }
 
-    @Test func resolvedBackupSurvivesFailedCleanupWithoutRestoring() async throws {
+    @Test(arguments: [true, false]) func failedCleanupRespectsDraftReactivation(reactivate: Bool) async throws {
         let files = FileManager.default
         let directory = files.temporaryDirectory.appending(path: UUID().uuidString)
         try files.createDirectory(at: directory, withIntermediateDirectories: false)
@@ -347,9 +375,12 @@ import TodoModel
         menu.store.send(.binding(.set(\.quickAdd, "")))
         #expect(await menu.finishPendingEdits(savingDraftsTo: url))
         #expect(files.fileExists(atPath: url.path))
+        if reactivate {
+            menu.store.send(.binding(.set(\.quickAdd, "Resolved")))
+        }
         let resumed = makeMenu()
         resumed.restoreDrafts(from: url)
-        #expect(resumed.store.quickAdd.isEmpty)
+        #expect(resumed.store.quickAdd == (reactivate ? "Resolved" : ""))
         try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
         let newer = MenuDrafts(input: "New draft", add: nil, text: [:])
         try JSONEncoder().encode(newer).write(to: url)

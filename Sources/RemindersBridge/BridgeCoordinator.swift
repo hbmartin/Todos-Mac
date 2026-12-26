@@ -120,7 +120,11 @@ public struct BridgeStatus: Equatable, Sendable {
         status.lastSync = shadow.lastSuccess
     }
 
-    public func start() {
+    public func start(refresh: Bool = false) {
+        if refresh {
+            let deadline = now()
+            for id in unlinkRetries.keys { unlinkRetries[id]?.deadline = deadline }
+        }
         if let eventKit = gateway as? EventKitGateway, !eventKit.authorized {
             failure(BridgeError.access)
             return
@@ -535,6 +539,18 @@ public struct BridgeStatus: Equatable, Sendable {
         var plan = Reconciler.plan(
             shadow: shadow.snapshot, apple: apple, document: remote,
             linked: shadow.linked, listSizes: sizes)
+        // Count only deletes eligible for this pass. Keep deferred rows in the
+        // merge base so their absence from the document still means delete.
+        let start = now()
+        let waiting = Set(unlinkRetries.compactMap { $0.value.deadline > start ? $0.key : nil })
+        var retry = Retry()
+        for id in plan.deleteTodos {
+            if let list = apple.todos[id]?.listId, waiting.contains(list) {
+                plan.deleteTodos.remove(id)
+                plan.deletionCount -= 1
+                retry.items.insert(id)
+            }
+        }
         defer { decision = nil }
         if plan.needsApproval {
             let affected = Set(
@@ -624,14 +640,10 @@ public struct BridgeStatus: Equatable, Sendable {
                 try mergeText(titles: titles, notes: notes, fork: fork, destination: destination)
             }
         }
-        var retry = Retry()
         retry.ambiguous = ambiguous.intersection(plan.target.todos.keys)
         if !retry.ambiguous.isEmpty {
             retry.errors.append("Multiple reminders match an interrupted create.")
         }
-        // Other lists and incoming notifications still reconcile during backoff.
-        let start = now()
-        let waiting = Set(unlinkRetries.compactMap { $0.value.deadline > start ? $0.key : nil })
         try apply(&plan, apple: apple, identifiers: &ids, retry: &retry, waiting: waiting)
         try branch.write(plan.target)
         // Keep newly assigned UUIDs stable if the Mac stops after publishing the
@@ -665,24 +677,29 @@ public struct BridgeStatus: Equatable, Sendable {
         let pendingItems = retry.items.union(retry.ambiguous).union(shadow.pending.keys)
         let pendingLists = retry.lists.union(shadow.pendingLists.keys)
         let pending = pendingItems.count + pendingLists.count
+        let failedDeletes = plan.deleteTodos.intersection(retry.items)
+        var needsFollowUp = false
         for id in shadow.unlinking {
             let failures = pendingItems.contains {
                 remote.todos[$0]?.listId == id || apple.todos[$0]?.listId == id
             }
             guard failures || pendingLists.contains(id) else {
                 unlinkRetries[id] = nil
+                needsFollowUp = true
                 continue
             }
+            // A move blocked by the other calendar's timer consumes no attempt.
+            guard retry.failedCalendars.contains(id) else { continue }
             // A new pass would require fresh deletion consent. Offer the disconnect
             // review directly instead of cycling through the same bulk prompt.
-            let failedBulkDelete = plan.needsApproval && plan.deleteTodos.contains {
-                retry.items.contains($0) && apple.todos[$0]?.listId == id
-            }
+            let failedBulkDelete = Plan.needsApproval(for: failedDeletes.count)
+                && failedDeletes.contains { apple.todos[$0]?.listId == id }
             let attempt = unlinkRetries[id]?.attempt ?? 0
-            if failedBulkDelete || (attempt >= 2 && !waiting.contains(id)) {
+            if failedBulkDelete || attempt >= 2 {
+                needsFollowUp = true
                 shadow.rejectedUnlinks = (shadow.rejectedUnlinks ?? []).union([id])
                 unlinkRetries[id] = nil
-            } else if !waiting.contains(id) {
+            } else {
                 let delay: Duration = attempt == 0 ? .seconds(5) : .seconds(30)
                 let deadline = now().advanced(by: delay)
                 unlinkRetries[id] = (attempt + 1, deadline)
@@ -701,9 +718,7 @@ public struct BridgeStatus: Equatable, Sendable {
         status.lastSync = shadow.lastSuccess
         // Refresh the menu only after the published revision has a durable merge base.
         status.lists = try gateway.calendars()
-        if shadow.unlinking.contains(where: { unlinkRetries[$0] == nil }) {
-            schedule()
-        }
+        if needsFollowUp { schedule() }
         if !shadow.unlinking.isEmpty, pending == 0, retry.errors.isEmpty {
             return
         }
@@ -720,6 +735,7 @@ public struct BridgeStatus: Equatable, Sendable {
     }
 
     private struct Retry {
+        var failedCalendars = Set<String>()
         var errors = [String]()
         var ambiguous = Set<String>()
         var lists = Set<String>()
@@ -747,6 +763,7 @@ public struct BridgeStatus: Equatable, Sendable {
             } catch {
                 retry.errors.append(error.localizedDescription)
                 retry.lists.insert(list.id)
+                retry.failedCalendars.insert(list.id)
                 shadow.pendingLists[list.id] = nil
                 try store.save(shadow)
                 continue
@@ -756,10 +773,12 @@ public struct BridgeStatus: Equatable, Sendable {
         }
         for item in plan.target.todos.values where apple.todos[item.id]?.sameFields(as: item) != true {
             if retry.ambiguous.contains(item.id) { continue }
-            guard !waiting.contains(item.listId), !waiting.contains(apple.todos[item.id]?.listId ?? ""),
-                let calendar = shadow.calendars[item.listId] else {
+            let source = apple.todos[item.id]?.listId
+            let requiredMove = plan.needsApproval && source.map(plan.deleteLists.contains) == true
+            let paused = waiting.contains(item.listId) || source.map(waiting.contains) == true
+            guard requiredMove || !paused, let calendar = shadow.calendars[item.listId] else {
                 retry.items.insert(item.id)
-                if let source = apple.todos[item.id]?.listId { protectedLists.insert(source) }
+                if let source { protectedLists.insert(source) }
                 continue
             }
             if identifiers[item.id] == nil {
@@ -778,7 +797,11 @@ public struct BridgeStatus: Equatable, Sendable {
                 try store.save(shadow)
                 retry.errors.append(error.localizedDescription)
                 retry.items.insert(item.id)
-                if let source = apple.todos[item.id]?.listId { protectedLists.insert(source) }
+                retry.failedCalendars.insert(item.listId)
+                if let source {
+                    protectedLists.insert(source)
+                    retry.failedCalendars.insert(source)
+                }
                 continue
             }
             identifiers[item.id] = saved.identifier
@@ -794,15 +817,12 @@ public struct BridgeStatus: Equatable, Sendable {
         }
         for id in plan.deleteTodos {
             guard let key = identifiers[id] else { continue }
-            if !plan.needsApproval, let source = apple.todos[id]?.listId, waiting.contains(source) {
-                retry.items.insert(id)
-                continue
-            }
             do { try gateway.delete(key, list: false) }
             catch BridgeError.missingObject { continue }
             catch {
                 retry.errors.append(error.localizedDescription)
                 retry.items.insert(id)
+                if let source = apple.todos[id]?.listId { retry.failedCalendars.insert(source) }
             }
         }
         for id in plan.deleteLists {
