@@ -112,7 +112,7 @@ public struct BridgeStatus: Equatable, Sendable {
         }
     }
 
-    private init(
+    init(
         gateway: RemindersGateway, document: TodoDocument.Reader, store: ShadowStore,
         publish: @escaping (TodoDocument, Data?) async throws -> Void
     ) throws {
@@ -538,6 +538,8 @@ public struct BridgeStatus: Equatable, Sendable {
                     apple.todos[key] = base
                 } else if let base, apple.todos[key]?.sameFields(as: base) != true,
                     apple.todos[key]?.sameFields(as: current) != true {
+                    // This review is saved before the final sync checkpoint.
+                    shadow.ambiguousCreates = ambiguous.isEmpty ? nil : ambiguous
                     shadow.rejectedUnlinks = (shadow.rejectedUnlinks ?? []).union([id])
                     try store.save(shadow)
                     schedule()
@@ -554,8 +556,10 @@ public struct BridgeStatus: Equatable, Sendable {
         let waiting = Set(unlinkRetries.compactMap { $0.value.deadline > start ? $0.key : nil })
         var retry = Retry()
         let requestedDeletes = plan.deleteTodos
+        // An observed undo ends the previous rejection even during review.
+        rejectedDeletes.formIntersection(requestedDeletes)
         var retryDue = false
-        for id in requestedDeletes.intersection(rejectedDeletes) {
+        for id in rejectedDeletes {
             guard let list = apple.todos[id]?.listId else { continue }
             let paused = waiting.contains(list)
             let excluded = heldPlan.map { !$0.deleteTodos.contains(id) } ?? paused
@@ -613,9 +617,6 @@ public struct BridgeStatus: Equatable, Sendable {
                 plan.deleteLists.removeAll()
             }
         }
-        heldPlan = nil
-        status.held = 0
-        status.deletionPreview = []
         if !plan.mergeTitles.isEmpty || !plan.mergeNotes.isEmpty {
             let historical = try document.fork(at: shadow.heads)
             let base = try historical.snapshot()
@@ -675,7 +676,11 @@ public struct BridgeStatus: Equatable, Sendable {
             shadow.identifiers.merge(imported) { _, identifier in identifier }
             try store.save(shadow)
         }
+        // A failed Restore must retain consent requirements even below the threshold.
         try await publish(branch, nil)
+        heldPlan = nil
+        status.held = 0
+        status.deletionPreview = []
         shadow.snapshot = try branch.snapshot()
         shadow.heads = branch.heads
         // Keep the observed Apple values as the merge base for pending writes.
@@ -699,7 +704,13 @@ public struct BridgeStatus: Equatable, Sendable {
         let pendingItems = retry.items.union(retry.ambiguous).union(shadow.pending.keys)
         let pendingLists = retry.lists.union(shadow.pendingLists.keys)
         let pending = pendingItems.count + pendingLists.count
-        let failedDeletes = requestedDeletes.intersection(retry.items)
+        var deletesByList = [String: Int]()
+        var activeDeletes = 0
+        for key in requestedDeletes.intersection(retry.items) {
+            guard let list = apple.todos[key]?.listId else { continue }
+            deletesByList[list, default: 0] += 1
+            if !waiting.contains(list) { activeDeletes += 1 }
+        }
         var needsFollowUp = retryDue
         for id in shadow.unlinking {
             let failures = pendingItems.contains {
@@ -713,10 +724,11 @@ public struct BridgeStatus: Equatable, Sendable {
             // A move blocked by the other calendar's timer consumes no attempt.
             let ambiguousCreate = retry.ambiguous.contains { remote.todos[$0]?.listId == id }
             guard ambiguousCreate || retry.failedCalendars.contains(id) else { continue }
-            // A new pass would require fresh deletion consent. Offer the disconnect
-            // review directly instead of cycling through the same bulk prompt.
-            let failedBulkDelete = Plan.needsApproval(for: failedDeletes.count)
-                && failedDeletes.contains { apple.todos[$0]?.listId == id }
+            // Include this list's earlier rejections, even if approval bypassed
+            // its delay. Other lists still in backoff have independent retries.
+            let ownDeletes = deletesByList[id] ?? 0
+            let nextCount = activeDeletes + (waiting.contains(id) ? ownDeletes : 0)
+            let failedBulkDelete = ownDeletes > 0 && Plan.needsApproval(for: nextCount)
             let attempt = unlinkRetries[id]?.attempt ?? 0
             if ambiguousCreate || failedBulkDelete || attempt >= 2 {
                 needsFollowUp = true
