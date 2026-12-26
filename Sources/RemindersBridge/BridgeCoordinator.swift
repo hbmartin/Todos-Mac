@@ -678,9 +678,13 @@ public struct BridgeStatus: Equatable, Sendable {
         let approved = requiresConsent && decision == true
         try apply(&plan, apple: apple, identifiers: &ids, retry: &retry, waiting: waiting,
             approved: approved)
-        // EventKit deletes have already run even if publication fails. Restore,
-        // however, takes effect only when the restored document is published.
-        if approved { clearDeletionReview() }
+        // Individual deletes have run. A surviving list can gain new reminders
+        // before publication recovers, so keep that list under review.
+        if approved {
+            heldPlan?.deleteTodos.removeAll()
+            heldPlan?.deleteLists.formIntersection(retry.lists)
+            if heldPlan?.deleteLists.isEmpty == true { clearDeletionReview() }
+        }
         try branch.write(plan.target)
         // Keep newly assigned UUIDs stable if the Mac stops after publishing the
         // import but before the final snapshot and heads reach disk.

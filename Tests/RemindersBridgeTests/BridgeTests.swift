@@ -833,6 +833,44 @@ import TodoModel
         #expect(fake.rows.count == remaining)
     }
 
+    @Test func failedPublishAfterRejectedListDeleteProtectsNewReminders() async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        fake.lists.append(AppleList(id: "home", name: "Home"))
+        let document = try TodoDocument()
+        var diskFull = false
+        let bridge = try BridgeCoordinator(gateway: fake, document: document.reader, store: .init(url: file)) { branch, _ in
+            if diskFull { throw CocoaError(.fileWriteOutOfSpace) }
+            try document.merge(branch)
+        }
+        fake.rows = (0..<6).map { AppleItem(identifier: String($0), item: TodoItem(title: "Task", listId: "home")) }
+        bridge.toggles = ["inbox": true, "home": true]
+        try await bridge.pass()
+        let inbox = try #require(bridge.documentList(for: "inbox"))
+        try document.edit {
+            $0.unlink(inbox)
+            $0.todos.removeAll()
+        }
+        try await bridge.pass()
+        #expect(bridge.status.held == 6)
+        fake.rejected = ["inbox"]
+        diskFull = true
+        bridge.resolve(apply: true)
+        await #expect(throws: CocoaError.self) { try await bridge.pass() }
+        #expect(fake.rows.isEmpty)
+        #expect(!bridge.status.hasDeletionReview)
+        diskFull = false
+        fake.rejected = []
+        fake.rows.append(AppleItem(identifier: "new", item: TodoItem(title: "New", listId: "inbox")))
+        try await bridge.pass()
+        #expect(bridge.status.deletionPreview == ["Entire list · Inbox", "Inbox · New"])
+        #expect(fake.rows.count == 1)
+        bridge.resolve(apply: false)
+        try await bridge.pass()
+        #expect(try document.snapshot().lists[inbox]?.name == "Inbox")
+        #expect(fake.rows.count == 1)
+    }
+
     @Test(arguments: [true, false]) func failedPublishAfterApply(rejectOne: Bool) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
