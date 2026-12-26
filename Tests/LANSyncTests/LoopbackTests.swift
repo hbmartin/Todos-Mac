@@ -10,6 +10,16 @@ import TodoModel
 
 @testable import LANSync
 
+private extension URLSessionWebSocketTask {
+    // The SDK's generated async receive thunk races its completion handler
+    // under Thread Sanitizer. Use the callback API with a checked continuation.
+    func receiveMessage() async throws -> Message {
+        try await withCheckedThrowingContinuation { continuation in
+            receive { continuation.resume(with: $0) }
+        }
+    }
+}
+
 private final class Pin: NSObject, URLSessionDelegate {
     let expected: String
     init(_ fingerprint: String) { expected = fingerprint }
@@ -62,7 +72,7 @@ struct LoopbackTests {
             socket.resume()
             let frame = SyncV1Msg.JoinMsg(senderId: sender)
             try await socket.send(.data(RepoWireCodec.encode(.join(frame))))
-            guard case .data(let data) = try await socket.receive(),
+            guard case .data(let data) = try await socket.receiveMessage(),
                 case .peer = try RepoWireCodec.decode(data)
             else { throw LANError.protocolViolation }
             return socket
@@ -84,7 +94,7 @@ struct LoopbackTests {
         await #expect(throws: (any Error).self) { try await join(credentials[4], sender: sender) }
         let replacement = try await join(credentials[0], sender: sender)
         #expect(await host.peers == 16)
-        guard case .data(let fresh) = try await replacement.receive(),
+        guard case .data(let fresh) = try await replacement.receiveMessage(),
             case .sync = try RepoWireCodec.decode(fresh)
         else { throw LANError.protocolViolation }
         replacement.cancel(with: .normalClosure, reason: nil)
@@ -117,30 +127,30 @@ struct LoopbackTests {
         let cancelled = session.webSocketTask(with: request)
         cancelled.resume()
         try await cancelled.send(.data(Data("Pixel-8".utf8)))
-        _ = try await cancelled.receive()
+        _ = try await cancelled.receiveMessage()
         await host.closePairing()
-        await #expect(throws: (any Error).self) { try await cancelled.receive() }
+        await #expect(throws: (any Error).self) { try await cancelled.receiveMessage() }
         try await host.openPairing()
         let oversized = session.webSocketTask(with: request)
         oversized.resume()
         try await oversized.send(.data(Data(repeating: 65, count: 8192)))
-        await #expect(throws: (any Error).self) { try await oversized.receive() }
+        await #expect(throws: (any Error).self) { try await oversized.receiveMessage() }
         let invalid = session.webSocketTask(with: request)
         invalid.resume()
         try await invalid.send(.data(RepoWireCodec.encode(.join(.init(senderId: newID())))))
-        await #expect(throws: (any Error).self) { try await invalid.receive() }
+        await #expect(throws: (any Error).self) { try await invalid.receiveMessage() }
         #expect(await host.peers == 0)
         for attempt in 0..<3 {
             #expect(await host.pairingStatus != nil)
             let socket = session.webSocketTask(with: request)
             socket.resume()
             try await socket.send(.data(Data("Pixel-8".utf8)))
-            guard case .data(let bytes) = try await socket.receive(), bytes.count == 400 else {
+            guard case .data(let bytes) = try await socket.receiveMessage(), bytes.count == 400 else {
                 throw LANError.protocolViolation
             }
             if attempt == 0 { try await Task.sleep(for: .milliseconds(3200)) }
             try await socket.send(.data(Data(repeating: 1, count: 416)))
-            await #expect(throws: (any Error).self) { try await socket.receive() }
+            await #expect(throws: (any Error).self) { try await socket.receiveMessage() }
         }
         #expect(await host.pairingStatus == nil)
         #expect(host.pairing.devices.count == 1)
@@ -169,7 +179,7 @@ struct LoopbackTests {
         defer { session.invalidateAndCancel() }
         let denied = session.webSocketTask(with: url)
         denied.resume()
-        await #expect(throws: (any Error).self) { try await denied.receive() }
+        await #expect(throws: (any Error).self) { try await denied.receiveMessage() }
         var request = URLRequest(url: url)
         request.setValue("Bearer " + fields["secret"]!, forHTTPHeaderField: "Authorization")
         let socket = session.webSocketTask(with: request)
@@ -181,7 +191,7 @@ struct LoopbackTests {
         let frame = SyncV1Msg.JoinMsg(senderId: repo.peerId)
         try await socket.send(.data(RepoWireCodec.encode(.join(frame))))
         func receive() async throws -> SyncV1Msg {
-            guard case .data(let data) = try await socket.receive() else { throw LANError.protocolViolation }
+            guard case .data(let data) = try await socket.receiveMessage() else { throw LANError.protocolViolation }
             return try RepoWireCodec.decode(data)
         }
         guard case .peer(let peer) = try await receive() else { throw LANError.protocolViolation }
@@ -278,7 +288,7 @@ extension LoopbackTests {
             return socket
         }
         func receive(_ socket: URLSessionWebSocketTask) async throws -> Data {
-            guard case .data(let data) = try await socket.receive() else { throw LANError.protocolViolation }
+            guard case .data(let data) = try await socket.receiveMessage() else { throw LANError.protocolViolation }
             return data
         }
         func report(_ socket: URLSessionWebSocketTask, healthy: Bool) async throws {
@@ -324,7 +334,7 @@ extension LoopbackTests {
         try await host.revoke(device)
         #expect(await host.networkStatus.devices.map(\.id).contains(device) == false)
         for socket in [phone, sibling, pending, legacy] {
-            await #expect(throws: (any Error).self) { try await socket.receive() }
+            await #expect(throws: (any Error).self) { try await socket.receiveMessage() }
             if socket === legacy {
                 #expect(socket.closeCode.rawValue != 4003)
             } else {
@@ -341,7 +351,7 @@ extension LoopbackTests {
     }
 }
 
-extension LoopbackTests {
+extension KeychainTests {
     @Test(.timeLimit(.minutes(1)))
     func offlineRejectionAfterRestart() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(newID())
@@ -442,7 +452,7 @@ extension LoopbackTests {
         let response = try #require(socket.response as? HTTPURLResponse)
         try #require(response.value(forHTTPHeaderField: "X-Todos-Features") == required)
         func receive() async throws -> Data {
-            guard case .data(let data) = try await socket.receive() else { throw LANError.protocolViolation }
+            guard case .data(let data) = try await socket.receiveMessage() else { throw LANError.protocolViolation }
             return data
         }
         let sender = newID()
@@ -507,7 +517,7 @@ extension LoopbackTests {
             let socket = session.webSocketTask(with: request)
             socket.resume()
             try await socket.send(.data(RepoWireCodec.encode(.join(.init(senderId: newID())))))
-            for _ in 0..<3 { _ = try await socket.receive() } // peer, health, initial sync
+            for _ in 0..<3 { _ = try await socket.receiveMessage() } // peer, health, initial sync
             sockets.append(socket)
         }
 
@@ -519,7 +529,7 @@ extension LoopbackTests {
         try #require(await host.peers == 3)
         for socket in sockets {
             for i in 0..<300 {
-                guard case .data(let bytes) = try await socket.receive() else { throw LANError.protocolViolation }
+                guard case .data(let bytes) = try await socket.receiveMessage() else { throw LANError.protocolViolation }
                 let report = try CBORDecoder().decode([String: String].self, from: bytes)
                 try #require(report["state"] == (i.isMultiple(of: 2) ? "healthy" : "attention"))
             }
