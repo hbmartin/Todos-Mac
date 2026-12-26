@@ -44,7 +44,9 @@ struct Todos {
         var quickAdd = ""
         var adding = false
         var failedAdd: TodoItem?
-        var hasUnsubmittedInput: Bool { failedAdd == nil && !quickAdd.isEmpty }
+        var hasUnsubmittedInput: Bool {
+            failedAdd == nil && !quickAdd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
         var failedWrites: [Mutation] = []
         var writing: [Mutation] = []
         var removing: [String: Deletion] = [:]
@@ -172,7 +174,7 @@ struct Todos {
                     return delayedSort()
                 }
             case .restore(let saved):
-                if saved.add == nil, !saved.input.isEmpty {
+                if saved.add == nil, !saved.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     state.quickAdd = saved.input
                     // Older backups have no destination. Require an explicit choice in that case too.
                     state.selection = state.lists.first { $0.id == saved.inputListID }?.id ?? ""
@@ -316,7 +318,7 @@ struct Todos {
                 let title = state.quickAdd.trimmingCharacters(in: .whitespacesAndNewlines)
                 if title.isEmpty {
                     state.failedAdd = nil
-                    if state.quickAdd.isEmpty, state.selection.isEmpty { state.selection = state.lists.first?.id ?? "" }
+                    if state.selection.isEmpty { state.selection = state.lists.first?.id ?? "" }
                 } else if var item = state.failedAdd {
                     item.title = title
                     if !state.selection.isEmpty { item.listId = state.selection }
