@@ -14,6 +14,7 @@ struct Shadow: Codable {
     var marks: [String: Int64] = [:]
     var rows: [String: String] = [:]
     var unlinking: Set<String> = []
+    var rejectedUnlinks: Set<String>?
     var existingLists: [String: Set<String>] = [:]
     var existingItems: [String: Set<String>] = [:]
     var pending: [String: TodoItem] = [:]
@@ -48,6 +49,7 @@ public struct BridgeStatus: Equatable, Sendable {
     }
     public var lists: [AppleList] = []
     public var enabled: Set<String> = []
+    public var disconnecting: [String: String] = [:]
     public var unlinkReview: UnlinkReview?
     public var held = 0
     public var deletionPreview: [String] = []
@@ -138,6 +140,10 @@ public struct BridgeStatus: Equatable, Sendable {
         schedule()
     }
 
+    public func documentList(for identifier: String) -> String? {
+        shadow.calendars.first { $0.value == identifier }?.key
+    }
+
     public func toggle(_ id: String, enabled: Bool) {
         toggles[id] = enabled
         schedule()
@@ -184,6 +190,12 @@ public struct BridgeStatus: Equatable, Sendable {
         }
     }
 
+    private func updateSharing() {
+        status.disconnecting = shadow.calendars.filter { shadow.unlinking.contains($0.key) }
+            .reduce(into: [:]) { $0[$1.value] = $1.key }
+        status.enabled = Set(shadow.calendars.values).subtracting(status.disconnecting.keys)
+    }
+
     private func finishUnlinks(calendars: [AppleList]) async throws {
         let approval = approvedUnlink
         approvedUnlink = nil
@@ -217,7 +229,7 @@ public struct BridgeStatus: Equatable, Sendable {
                 if !edits.isEmpty {
                     let calendar = calendars.first { $0.id == identifier } ?? AppleList(
                         id: identifier, name: (shadow.snapshot.lists[id]?.name ?? "List") + " (unavailable)", writable: false)
-                    if calendar.writable { continue }
+                    if calendar.writable && shadow.rejectedUnlinks?.contains(id) != true { continue }
                     let review = UnlinkReview(calendar: calendar, edits: edits.sorted(), heads: heads)
                     guard let approval, approval.calendar == calendar, approval.edits == review.edits,
                         document.isCurrent(approval.heads), document.isCurrent(heads)
@@ -249,6 +261,7 @@ public struct BridgeStatus: Equatable, Sendable {
             shadow.calendars[id] = nil
             shadow.linked[id] = nil
             shadow.unlinking.remove(id)
+            shadow.rejectedUnlinks?.remove(id)
             try store.save(shadow)
         }
     }
@@ -288,7 +301,14 @@ public struct BridgeStatus: Equatable, Sendable {
         let requests = toggles
         for (identifier, enabled) in requests {
             if let id = shadow.calendars.first(where: { $0.value == identifier })?.key {
+                shadow.rejectedUnlinks?.remove(id)
                 if enabled {
+                    // If publication won the race with cancellation, finish clearing
+                    // the old link before importing this calendar under a fresh ID.
+                    if shadow.unlinking.contains(id), try document.fork().snapshot().lists[id] == nil {
+                        schedule()
+                        continue
+                    }
                     shadow.unlinking.remove(id)
                 } else {
                     // Persist intent across approval, retries and interrupted publication.
@@ -302,9 +322,10 @@ public struct BridgeStatus: Equatable, Sendable {
             try store.save(shadow)
             if toggles[identifier] == enabled { toggles[identifier] = nil }
         }
+        updateSharing()
         try await finishUnlinks(calendars: calendars)
         if status.unlinkReview != nil {
-            status.enabled = Set(shadow.calendars.values)
+            updateSharing()
             status.healthy = false
             status.error = nil
             status.pendingWrites = nil
@@ -338,7 +359,7 @@ public struct BridgeStatus: Equatable, Sendable {
                 id: id, name: calendar.name,
                 createdAt: shadow.snapshot.lists[id]?.createdAt ?? shadow.linked[id] ?? Date())
         }
-        status.enabled = Set(shadow.calendars.values)
+        updateSharing()
         guard apple.lists.count == shadow.calendars.count else {
             throw BridgeError.incompleteSnapshot
         }
@@ -359,6 +380,12 @@ public struct BridgeStatus: Equatable, Sendable {
             } else {
                 remote.todos[item.id] = nil
             }
+        }
+        // A peer may have removed the list while EventKit was fetching.
+        // Complete the unlink before a missing list can become an Apple delete.
+        guard shadow.unlinking.allSatisfy({ remote.lists[$0] != nil }) else {
+            schedule()
+            return
         }
         var sizes = [String: Int]()
         var ids = shadow.identifiers
@@ -407,6 +434,22 @@ public struct BridgeStatus: Equatable, Sendable {
             item.id = id
             ids[id] = value.identifier
             apple.todos[id] = item
+        }
+        // Stop importing as soon as sharing is disabled. Unchanged document
+        // rows use the last synced values, so they also produce no Apple writes.
+        for id in shadow.unlinking {
+            if remote.lists[id]?.name == shadow.snapshot.lists[id]?.name {
+                apple.lists[id] = shadow.snapshot.lists[id]
+            }
+            let keys = Set(apple.todos.keys).union(shadow.snapshot.todos.keys)
+            for key in keys where apple.todos[key]?.listId == id || shadow.snapshot.todos[key]?.listId == id {
+                let base = shadow.snapshot.todos[key]
+                if let current = remote.todos[key] {
+                    if base?.sameFields(as: current) == true { apple.todos[key] = base }
+                } else if base == nil {
+                    apple.todos[key] = nil
+                }
+            }
         }
         var plan = Reconciler.plan(
             shadow: shadow.snapshot, apple: apple, document: remote,
@@ -534,10 +577,18 @@ public struct BridgeStatus: Equatable, Sendable {
         }
         shadow.existingItems = shadow.existingItems.filter { shadow.pending[$0.key] != nil }
         shadow.existingLists = shadow.existingLists.filter { shadow.pendingLists[$0.key] != nil }
-        status.enabled = Set(shadow.calendars.values)
+        updateSharing()
         let pendingItems = retry.items.union(retry.ambiguous).union(shadow.pending.keys)
         let pendingLists = retry.lists.union(shadow.pendingLists.keys)
         let pending = pendingItems.count + pendingLists.count
+        for id in shadow.unlinking {
+            let failures = pendingItems.contains {
+                remote.todos[$0]?.listId == id || apple.todos[$0]?.listId == id
+            }
+            if failures || pendingLists.contains(id) {
+                shadow.rejectedUnlinks = (shadow.rejectedUnlinks ?? []).union([id])
+            }
+        }
         let healthy = retry.errors.isEmpty && pending == 0 && shadow.unlinking.isEmpty
         var committed = shadow
         if healthy { committed.lastSuccess = Date() }
@@ -546,8 +597,10 @@ public struct BridgeStatus: Equatable, Sendable {
         status.lastSync = shadow.lastSuccess
         // Refresh the menu only after the published revision has a durable merge base.
         status.lists = try gateway.calendars()
-        if !shadow.unlinking.isEmpty, pending == 0, retry.errors.isEmpty {
+        if !shadow.unlinking.isEmpty {
             schedule()
+        }
+        if !shadow.unlinking.isEmpty, pending == 0, retry.errors.isEmpty {
             return
         }
         status.healthy = healthy

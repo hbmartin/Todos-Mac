@@ -89,7 +89,7 @@ public struct AppView: View {
             }
             if let review = store.bridge.unlinkReview {
                 Text("Stop sharing “\(review.calendar.name)”?").font(.headline)
-                Text("This list is read-only or unavailable. Discarding removes these changes from Todos Sync and paired devices. Apple reminders stay intact.")
+                Text("Reminders sync is paused. Retry saving these changes or discard them from Todos Sync and paired devices. Apple reminders stay intact.")
                     .font(.caption).fixedSize(horizontal: false, vertical: true)
                 ScrollView {
                     LazyVStack(alignment: .leading) {
@@ -99,6 +99,7 @@ public struct AppView: View {
                     }
                 }.frame(maxHeight: 110)
                 HStack {
+                    Button("Retry") { store.send(.bridge(.toggle(review.calendar.id, false))) }
                     Button("Keep Sharing") { store.send(.bridge(.toggle(review.calendar.id, true))) }
                     Button("Discard Edits and Stop Sharing", role: .destructive) {
                         store.send(.bridge(.discardAndUnlink(review)))
@@ -255,7 +256,7 @@ public struct AppView: View {
                 .font(.caption)
             ForEach(store.bridge.lists, id: \.id) { list in
                 Toggle(
-                    list.name,
+                    store.bridge.disconnecting[list.id] == nil ? list.name : list.name + " · Disconnecting — turn on to cancel",
                     isOn: Binding(
                         get: { store.bridge.enabled.contains(list.id) },
                         set: { store.send(.bridge(.toggle(list.id, $0))) }))
