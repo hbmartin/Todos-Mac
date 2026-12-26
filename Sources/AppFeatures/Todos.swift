@@ -45,6 +45,7 @@ struct Todos {
         var adding = false
         var failedAdd: TodoItem?
         var failedWrites: [Mutation] = []
+        var writing: [Mutation] = []
         var removing: [String: Deletion] = [:]
         var lists: [TodoList] = []
         var todos: IdentifiedArrayOf<Todo.State> = []
@@ -75,8 +76,15 @@ struct Todos {
         }
 
         var savingEdits: Bool {
-            adding || !removing.isEmpty || todos.contains { todo in
-                todo.drafts.values.contains { !$0.failed }
+            savingEdits(in: nil)
+        }
+
+        func savingEdits(in list: String?) -> Bool {
+            if adding || !writing.isEmpty { return true }
+            if list == nil && !removing.isEmpty { return true }
+            return todos.contains { todo in
+                guard list == nil || todo.item.listId == list else { return false }
+                return removing[todo.id] != nil || todo.drafts.values.contains { !$0.failed }
             }
         }
 
@@ -88,6 +96,7 @@ struct Todos {
     enum Action: BindableAction, Sendable {
         case binding(BindingAction<State>)
         case snapshot(DocumentSnapshot, Data = Data())
+        case restore(MenuDrafts)
         case retry(Mutation)
         case wrote(Mutation, Bool)
         case added(TodoItem?)
@@ -115,8 +124,13 @@ struct Todos {
     @Dependency(\.uuid) var uuid
     private enum CancelID { case todoCompletion }
 
-    func write(_ mutation: Mutation) -> Effect<Action> {
-        .run { send in
+    func write(_ mutation: Mutation, state: inout State) -> Effect<Action> {
+        if case .delete = mutation {
+            state.removing[mutation.target] = .saving
+        } else {
+            state.writing.append(mutation)
+        }
+        return .run { send in
             _ = try await mutate(mutation)
             await send(.wrote(mutation, true))
         } catch: { _, send in
@@ -145,6 +159,19 @@ struct Todos {
                 } else if sort {
                     return delayedSort()
                 }
+            case .restore(let saved):
+                if let item = saved.add, state.todos[id: item.id] == nil {
+                    state.failedAdd = item
+                    state.quickAdd = saved.input
+                    if state.lists.contains(where: { $0.id == item.listId }) { state.selection = item.listId }
+                }
+                for (id, fields) in saved.text {
+                    guard let row = state.todos[id: id] else { continue }
+                    for (field, draft) in fields {
+                        let current = field == .title ? row.item.title : row.item.notes
+                        if current != draft.value { state.todos[id: id]?.drafts[field] = draft }
+                    }
+                }
             case .addTodoButtonTapped:
                 let title = state.quickAdd.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !state.adding, !title.isEmpty, state.lists.contains(where: { $0.id == state.selection }) else { return .none }
@@ -160,9 +187,9 @@ struct Todos {
             case .retry(let mutation):
                 guard state.failedWrites.contains(mutation) else { return .none }
                 state.failedWrites.removeAll { $0 == mutation }
-                if case .delete(let id) = mutation { state.removing[id] = .saving }
-                return write(mutation)
+                return write(mutation, state: &state)
             case .wrote(let mutation, let success):
+                if let index = state.writing.firstIndex(of: mutation) { state.writing.remove(at: index) }
                 if case .delete(let id) = mutation { state.removing[id] = nil }
                 state.failedWrites.removeAll { $0.target == mutation.target && $0.operation == mutation.operation }
                 if !success, state.todos[id: mutation.target] != nil {
@@ -207,8 +234,7 @@ struct Todos {
                 return .cancel(id: id)
             case .expire(let id):
                 guard state.removing[id] == .undoable else { return .none }
-                state.removing[id] = .saving
-                return .merge(.cancel(id: id), write(.delete(id)))
+                return .merge(.cancel(id: id), write(.delete(id), state: &state))
             case .sortCompletedTodos:
                 state.todos.sort { $1.item.completed && !$0.item.completed }
             case .todos(.element(let id, let action)):
@@ -224,10 +250,10 @@ struct Todos {
                     } catch: { _, send in
                         await send(.savedText(id, field, draft.value, nil))
                     }
-                case .move(let list): return write(.move(id, list))
-                case .complete(let done): return .merge(write(.complete(id, done)), delayedSort())
-                case .priority(let value): return write(.priority(id, value))
-                case .due(let value): return write(.due(id, value))
+                case .move(let list): return write(.move(id, list), state: &state)
+                case .complete(let done): return .merge(write(.complete(id, done), state: &state), delayedSort())
+                case .priority(let value): return write(.priority(id, value), state: &state)
+                case .due(let value): return write(.due(id, value), state: &state)
                 case .delete:
                     guard state.removing[id] == nil else { return .none }
                     state.removing[id] = .undoable

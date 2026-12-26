@@ -64,8 +64,10 @@ import TodoModel
         } withDependencies: {
             $0.continuousClock = clock
         }
-        await store.send(.todos(.element(id: first.id, action: .complete(true))))
-        await store.receive(\.wrote)
+        await store.send(.todos(.element(id: first.id, action: .complete(true)))) {
+            $0.writing = [.complete(first.id, true)]
+        }
+        await store.receive(\.wrote) { $0.writing = [] }
         var snapshot = DocumentSnapshot()
         snapshot.lists[list.id] = list
         snapshot.todos[first.id] = first
@@ -238,6 +240,94 @@ import TodoModel
         }
         #expect(store.state.failedWrites.count == 3)
         await clock.advance(by: .seconds(1))
+    }
+
+    @Test func quitWaitsForFailedPriority() async {
+        let item = TodoItem(title: "Task", listId: list.id)
+        let menu = MenuController(mutate: { _ in
+            await Task.yield()
+            throw CocoaError(.fileWriteOutOfSpace)
+        }, bridge: { _ in }, lan: { _ in }, login: { $0 }, enabled: false)
+        var snapshot = DocumentSnapshot()
+        snapshot.lists[list.id] = list
+        snapshot.todos[item.id] = item
+        menu.update(snapshot, heads: Data())
+        menu.store.send(.todos(.element(id: item.id, action: .priority(.high))))
+        #expect(menu.store.savingEdits)
+        #expect(await !menu.finishPendingEdits())
+        #expect(menu.store.failedWrites == [.priority(item.id, .high)])
+    }
+
+    @Test func unlinkLeavesOtherUndoActive() async {
+        let other = TodoList(name: "Other")
+        let first = TodoItem(title: "First", listId: list.id)
+        let second = TodoItem(title: "Second", listId: other.id)
+        var writes: [Mutation] = []
+        let menu = withDependencies {
+            $0.continuousClock = clock
+        } operation: {
+            MenuController(mutate: { mutation in
+                writes.append(mutation)
+                return Data()
+            },
+                bridge: { _ in }, lan: { _ in }, login: { $0 }, enabled: false)
+        }
+        var snapshot = DocumentSnapshot()
+        snapshot.lists = [list.id: list, other.id: other]
+        snapshot.todos = [first.id: first, second.id: second]
+        menu.update(snapshot, heads: Data())
+        menu.store.send(.todos(.element(id: first.id, action: .delete)))
+        menu.store.send(.todos(.element(id: second.id, action: .delete)))
+        #expect(await menu.finishPendingEdits(in: list.id))
+        #expect(menu.store.removing[second.id] == .undoable)
+        menu.store.send(.undo(second.id))
+        await clock.advance(by: .seconds(7))
+        #expect(writes == [.delete(first.id)])
+    }
+
+    @Test func recoverFailedDraftsOnLaunch() async throws {
+        let url = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let item = TodoItem(title: "Task", listId: list.id)
+        var snapshot = DocumentSnapshot()
+        snapshot.lists[list.id] = list
+        snapshot.todos[item.id] = item
+        let menu = withDependencies {
+            $0.uuid = .incrementing
+            $0.continuousClock = clock
+        } operation: {
+            MenuController(mutate: { _ in throw CocoaError(.fileWriteOutOfSpace) },
+                bridge: { _ in }, lan: { _ in }, login: { $0 }, enabled: false)
+        }
+        menu.update(snapshot, heads: Data([1]))
+        menu.store.send(.binding(.set(\.quickAdd, "  New reminder ")))
+        await menu.store.send(.addTodoButtonTapped).finish()
+        let failed = try #require(menu.store.failedAdd)
+        #expect(await !menu.finishPendingEdits())
+        for field in [TextFieldKind.title, .notes] {
+            menu.store.send(.todos(.element(id: item.id, action: .edit(field, "Draft"))))
+        }
+        #expect(await menu.finishPendingEdits(savingDraftsTo: url))
+        var writes: [Mutation] = []
+        let resumed = withDependencies {
+            $0.continuousClock = clock
+        } operation: {
+            MenuController(mutate: {
+                writes.append($0)
+                return Data([3])
+            }, bridge: { _ in }, lan: { _ in }, login: { $0 }, enabled: false)
+        }
+        resumed.update(snapshot, heads: Data([2]))
+        try resumed.restoreDrafts(from: url)
+        #expect(resumed.store.failedAdd == failed)
+        #expect(resumed.store.quickAdd == "  New reminder ")
+        await resumed.store.send(.addTodoButtonTapped).finish()
+        #expect(await resumed.finishPendingEdits(savingDraftsTo: url))
+        #expect(writes.contains(.add(failed)))
+        for field in [TextFieldKind.title, .notes] {
+            #expect(writes.contains(.text(item.id, field, "Draft", Data([1]))))
+        }
+        #expect(!FileManager.default.fileExists(atPath: url.path))
     }
 
     @Test func oldDeleteFailureDoesNotBlockQuit() async {

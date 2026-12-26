@@ -4,6 +4,12 @@ import RemindersBridge
 import SwiftUI
 import TodoModel
 
+struct MenuDrafts: Codable, Sendable {
+    let input: String
+    let add: TodoItem?
+    let text: [String: [TextFieldKind: TextDraft]]
+}
+
 @MainActor public final class MenuController {
     let store: StoreOf<Todos>
 
@@ -21,23 +27,50 @@ import TodoModel
     public func update(_ status: BridgeStatus) { store.send(.status(status)) }
     public func update(_ status: NetworkStatus) { store.send(.network(status)) }
 
-    public func finishPendingEdits() async -> Bool {
-        let adding = store.adding
-        let deletes = Set(store.removing.keys)
+    public func restoreDrafts(from url: URL) throws {
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        let drafts = try JSONDecoder().decode(MenuDrafts.self, from: Data(contentsOf: url))
+        store.send(.restore(drafts))
+    }
+
+    public func finishPendingEdits(
+        in list: String? = nil, savingDraftsTo url: URL? = nil,
+        discardIfBackupFails: () -> Bool = { false }
+    ) async -> Bool {
+        let deletes = Set(store.removing.keys.filter { list == nil || store.todos[id: $0]?.item.listId == list })
+        let writes = store.writing
+        let previousFailures = store.failedWrites
         for id in deletes { store.send(.expire(id)) }
-        for todo in store.todos {
+        for todo in store.todos where list == nil || todo.item.listId == list {
             for (field, draft) in todo.drafts where !draft.saving {
                 store.send(.todos(.element(id: todo.id, action: .commit(field))))
             }
         }
-        // Wait through in-flight saves, including a second save if typing continued.
-        for await _ in store.publisher.savingEdits.first(where: { !$0 }).values {}
-        let failedDelete = store.failedWrites.contains {
-            if case .delete(let id) = $0 { return deletes.contains(id) }
-            return false
+        for await _ in store.publisher.first(where: { !$0.savingEdits(in: list) }).values {}
+        let failed = store.failedWrites.contains { mutation in
+            if case .delete(let id) = mutation { return deletes.contains(id) }
+            return writes.contains(mutation) || !previousFailures.contains(mutation)
         }
-        let failedAdd = adding && store.failedAdd != nil
-        return !failedDelete && !failedAdd && !store.todos.contains { !$0.drafts.isEmpty }
+        if failed { return false }
+        var text: [String: [TextFieldKind: TextDraft]] = [:]
+        for row in store.todos where !row.drafts.isEmpty && (list == nil || row.item.listId == list) {
+            text[row.id] = row.drafts
+        }
+        let add = store.failedAdd
+        let hasDrafts = !text.isEmpty || (add != nil && (list == nil || add?.listId == list))
+        guard let url, list == nil else { return !hasDrafts }
+        do {
+            if hasDrafts {
+                let saved = MenuDrafts(input: store.quickAdd, add: add, text: text)
+                try JSONEncoder().encode(saved).write(to: url, options: .atomic)
+            } else if FileManager.default.fileExists(atPath: url.path) {
+                try FileManager.default.removeItem(at: url)
+            }
+            return true
+        } catch {
+            report(error)
+            return hasDrafts && discardIfBackupFails()
+        }
     }
 
     public func report(_ error: Error) { store.send(.failure(error.localizedDescription)) }
