@@ -52,6 +52,7 @@ struct MenuDrafts: Codable, Sendable {
         }
         for await _ in store.publisher.first(where: { !$0.savingEdits(in: list) }).values {}
         let failed = store.failedWrites.contains { mutation in
+            if case .text = mutation { return false }
             if case .delete(let id) = mutation { return deletes.contains(id) }
             return writes.contains(mutation) || !previousFailures.contains(mutation)
         }
@@ -59,6 +60,11 @@ struct MenuDrafts: Codable, Sendable {
         var text: [String: [TextFieldKind: TextDraft]] = [:]
         for row in store.todos where !row.drafts.isEmpty && (list == nil || row.item.listId == list) {
             text[row.id] = row.drafts
+        }
+        if list == nil {
+            for case let .text(id, field, value, base) in store.failedWrites where text[id]?[field] == nil {
+                text[id, default: [:]][field] = TextDraft(value: value, base: base, failed: true)
+            }
         }
         let add = store.failedAdd
         let hasDrafts = !text.isEmpty || (add != nil && (list == nil || add?.listId == list))
@@ -166,7 +172,17 @@ public struct AppView: View {
                 }
             }
             ForEach(Array(store.failedWrites.enumerated()), id: \.offset) { _, mutation in
-                if let todo = store.todos[id: mutation.target] {
+                if case let .text(_, field, value, _) = mutation {
+                    HStack {
+                        Text("Recovered \(field.rawValue) from a deleted reminder").lineLimit(2)
+                        Button("Copy") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(value, forType: .string)
+                        }
+                        Button("Discard", role: .destructive) { store.send(.discardRecovered(mutation)) }
+                    }
+                    Text(value).font(.caption).lineLimit(2).textSelection(.enabled)
+                } else if let todo = store.todos[id: mutation.target] {
                     HStack {
                         Text("Couldn’t \(mutation.operation) “\(todo.item.title)”").lineLimit(1)
                         Button("Retry") { store.send(.retry(mutation)) }

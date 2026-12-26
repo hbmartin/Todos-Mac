@@ -97,6 +97,7 @@ struct Todos {
         case binding(BindingAction<State>)
         case snapshot(DocumentSnapshot, Data = Data())
         case restore(MenuDrafts)
+        case discardRecovered(Mutation)
         case retry(Mutation)
         case wrote(Mutation, Bool)
         case added(TodoItem?)
@@ -147,7 +148,15 @@ struct Todos {
                 if snapshot.lists[state.selection] == nil { state.selection = state.lists.first?.id ?? "" }
                 let first = state.todos.isEmpty
                 var sort = false
-                state.failedWrites.removeAll { snapshot.todos[$0.target] == nil }
+                state.failedWrites.removeAll { mutation in
+                    if case .text = mutation { return false }
+                    return snapshot.todos[mutation.target] == nil
+                }
+                for row in state.todos where snapshot.todos[row.id] == nil {
+                    for (field, draft) in row.drafts {
+                        state.failedWrites.append(.text(row.id, field, draft.value, draft.base))
+                    }
+                }
                 state.todos.removeAll { snapshot.todos[$0.id] == nil }
                 for item in snapshot.todos.values.sorted(by: { $0.createdAt > $1.createdAt }) {
                     let old = state.todos[id: item.id]
@@ -166,8 +175,11 @@ struct Todos {
                     if state.lists.contains(where: { $0.id == item.listId }) { state.selection = item.listId }
                 }
                 for (id, fields) in saved.text {
-                    guard let row = state.todos[id: id] else { continue }
                     for (field, draft) in fields {
+                        guard let row = state.todos[id: id] else {
+                            state.failedWrites.append(.text(id, field, draft.value, draft.base))
+                            continue
+                        }
                         let current = field == .title ? row.item.title : row.item.notes
                         if current != draft.value { state.todos[id: id]?.drafts[field] = draft }
                     }
@@ -184,6 +196,8 @@ struct Todos {
                 } catch: { _, send in
                     await send(.added(item))
                 }
+            case .discardRecovered(let mutation):
+                if case .text = mutation { state.failedWrites.removeAll { $0 == mutation } }
             case .retry(let mutation):
                 guard state.failedWrites.contains(mutation) else { return .none }
                 state.failedWrites.removeAll { $0 == mutation }

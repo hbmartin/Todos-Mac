@@ -298,6 +298,33 @@ import TodoModel
         #expect(try Data(contentsOf: url) == invalid)
     }
 
+    @Test func recoveredTextSurvivesRowDeletion() async throws {
+        let url = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let item = TodoItem(title: "Task", listId: list.id)
+        let draft = TextDraft(value: "Keep this", base: Data([1]), failed: true)
+        let saved = MenuDrafts(input: "", add: nil, text: [item.id: [.notes: draft]])
+        try JSONEncoder().encode(saved).write(to: url)
+        let menu = MenuController(mutate: { _ in Data() }, bridge: { _ in },
+            lan: { _ in }, login: { $0 }, enabled: false)
+        var snapshot = DocumentSnapshot()
+        snapshot.lists[list.id] = list
+        snapshot.todos[item.id] = item
+        menu.update(snapshot, heads: Data([1]))
+        menu.restoreDrafts(from: url)
+        snapshot.todos.removeAll()
+        menu.update(snapshot, heads: Data([2]))
+        #expect(await menu.finishPendingEdits(savingDraftsTo: url))
+        let resumed = MenuController(mutate: { _ in Data() }, bridge: { _ in },
+            lan: { _ in }, login: { $0 }, enabled: false)
+        resumed.restoreDrafts(from: url)
+        let recovered = Mutation.text(item.id, .notes, draft.value, draft.base)
+        #expect(resumed.store.failedWrites == [recovered])
+        resumed.store.send(.discardRecovered(recovered))
+        #expect(await resumed.finishPendingEdits(savingDraftsTo: url))
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+    }
+
     @Test func recoverFailedDraftsOnLaunch() async throws {
         let url = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: url) }
