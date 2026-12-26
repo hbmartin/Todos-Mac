@@ -82,6 +82,7 @@ public struct BridgeStatus: Equatable, Sendable {
     var decision: Bool?
     var approvedUnlink: UnlinkReview?
     var now: () -> ContinuousClock.Instant = { .now }
+    private var pendingDeletes = Set<String>()
     private var unlinkRetries: [String: (attempt: Int, deadline: ContinuousClock.Instant)] = [:]
     private var publishingUnlink: String?
     var jobs = [Task<Void, Never>]()
@@ -172,10 +173,10 @@ public struct BridgeStatus: Equatable, Sendable {
                 }
                 shadow.unlinking.remove(list)
                 if status.unlinkReview?.calendar.id == id { status.unlinkReview = nil }
-                if approvedUnlink?.calendar.id == id { approvedUnlink = nil }
             } else {
                 shadow.unlinking.insert(list)
             }
+            if approvedUnlink?.calendar.id == id { approvedUnlink = nil }
             unlinkRetries[list] = nil
             shadow.rejectedUnlinks?.remove(list)
             updateSharing()
@@ -539,12 +540,13 @@ public struct BridgeStatus: Equatable, Sendable {
         var plan = Reconciler.plan(
             shadow: shadow.snapshot, apple: apple, document: remote,
             linked: shadow.linked, listSizes: sizes)
-        // Count only deletes eligible for this pass. Keep deferred rows in the
-        // merge base so their absence from the document still means delete.
+        // Only older pending deletes are independent of this batch. New deletes
+        // belong in the same preview and Restore, even across a retry deadline.
         let start = now()
         let waiting = Set(unlinkRetries.compactMap { $0.value.deadline > start ? $0.key : nil })
         var retry = Retry()
-        for id in plan.deleteTodos {
+        let requestedDeletes = plan.deleteTodos
+        for id in requestedDeletes.intersection(pendingDeletes) {
             if let list = apple.todos[id]?.listId, waiting.contains(list) {
                 plan.deleteTodos.remove(id)
                 plan.deletionCount -= 1
@@ -689,13 +691,14 @@ public struct BridgeStatus: Equatable, Sendable {
                 continue
             }
             // A move blocked by the other calendar's timer consumes no attempt.
-            guard retry.failedCalendars.contains(id) else { continue }
+            let ambiguousCreate = retry.ambiguous.contains { remote.todos[$0]?.listId == id }
+            guard ambiguousCreate || retry.failedCalendars.contains(id) else { continue }
             // A new pass would require fresh deletion consent. Offer the disconnect
             // review directly instead of cycling through the same bulk prompt.
             let failedBulkDelete = Plan.needsApproval(for: failedDeletes.count)
                 && failedDeletes.contains { apple.todos[$0]?.listId == id }
             let attempt = unlinkRetries[id]?.attempt ?? 0
-            if failedBulkDelete || attempt >= 2 {
+            if ambiguousCreate || failedBulkDelete || attempt >= 2 {
                 needsFollowUp = true
                 shadow.rejectedUnlinks = (shadow.rejectedUnlinks ?? []).union([id])
                 unlinkRetries[id] = nil
@@ -715,6 +718,7 @@ public struct BridgeStatus: Equatable, Sendable {
         if healthy { committed.lastSuccess = Date() }
         try store.save(committed)
         shadow = committed
+        pendingDeletes = requestedDeletes.intersection(retry.items)
         status.lastSync = shadow.lastSuccess
         // Refresh the menu only after the published revision has a durable merge base.
         status.lists = try gateway.calendars()
@@ -778,7 +782,13 @@ public struct BridgeStatus: Equatable, Sendable {
             let paused = waiting.contains(item.listId) || source.map(waiting.contains) == true
             guard requiredMove || !paused, let calendar = shadow.calendars[item.listId] else {
                 retry.items.insert(item.id)
-                if let source { protectedLists.insert(source) }
+                if let source {
+                    protectedLists.insert(source)
+                    // A failed destination create also blocks the source unlink.
+                    if !paused, retry.failedCalendars.contains(item.listId) {
+                        retry.failedCalendars.insert(source)
+                    }
+                }
                 continue
             }
             if identifiers[item.id] == nil {
@@ -817,6 +827,11 @@ public struct BridgeStatus: Equatable, Sendable {
         }
         for id in plan.deleteTodos {
             guard let key = identifiers[id] else { continue }
+            // Explicit approval covers the whole batch. Small deletes can wait.
+            if !plan.needsApproval, let list = apple.todos[id]?.listId, waiting.contains(list) {
+                retry.items.insert(id)
+                continue
+            }
             do { try gateway.delete(key, list: false) }
             catch BridgeError.missingObject { continue }
             catch {
