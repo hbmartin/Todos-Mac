@@ -146,6 +146,16 @@ public struct BridgeStatus: Equatable, Sendable {
 
     public func toggle(_ id: String, enabled: Bool) {
         toggles[id] = enabled
+        // Persist the stop request before the debounced pass or a possible Quit.
+        if !enabled, let list = documentList(for: id) {
+            shadow.unlinking.insert(list)
+            updateSharing()
+            status.healthy = false
+            do {
+                try store.save(shadow)
+                changed(status)
+            } catch { failure(error) }
+        }
         schedule()
     }
 
@@ -435,19 +445,28 @@ public struct BridgeStatus: Equatable, Sendable {
             ids[id] = value.identifier
             apple.todos[id] = item
         }
-        // Stop importing as soon as sharing is disabled. Unchanged document
-        // rows use the last synced values, so they also produce no Apple writes.
+        // Freeze imports for disconnecting lists. If both sides changed a row,
+        // pause for review before a merge could expose new Apple content.
         for id in shadow.unlinking {
             if remote.lists[id]?.name == shadow.snapshot.lists[id]?.name {
                 apple.lists[id] = shadow.snapshot.lists[id]
             }
             let keys = Set(apple.todos.keys).union(shadow.snapshot.todos.keys)
-            for key in keys where apple.todos[key]?.listId == id || shadow.snapshot.todos[key]?.listId == id {
+            for key in keys where apple.todos[key]?.listId == id || shadow.snapshot.todos[key]?.listId == id
+                || remote.todos[key]?.listId == id {
                 let base = shadow.snapshot.todos[key]
-                if let current = remote.todos[key] {
-                    if base?.sameFields(as: current) == true { apple.todos[key] = base }
-                } else if base == nil {
-                    apple.todos[key] = nil
+                guard let current = remote.todos[key] else {
+                    if base == nil { apple.todos[key] = nil }
+                    continue
+                }
+                if base?.sameFields(as: current) == true {
+                    apple.todos[key] = base
+                } else if let base, apple.todos[key]?.sameFields(as: base) != true,
+                    apple.todos[key]?.sameFields(as: current) != true {
+                    shadow.rejectedUnlinks = (shadow.rejectedUnlinks ?? []).union([id])
+                    try store.save(shadow)
+                    schedule()
+                    return
                 }
             }
         }

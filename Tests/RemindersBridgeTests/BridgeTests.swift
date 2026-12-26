@@ -358,7 +358,8 @@ import TodoModel
         #expect(try document.snapshot().todos[item.id]?.notes == "Later edit")
         let resumed = try BridgeCoordinator(gateway: fake, document: document, store: store)
         try await resumed.pass()
-        resumed.approvedUnlink = try #require(resumed.status.unlinkReview)
+        let approval = try #require(resumed.status.unlinkReview)
+        resumed.approvedUnlink = approval
         try await resumed.pass()
         #expect(resumed.status.unlinkReview == nil)
         #expect(resumed.status.enabled.isEmpty)
