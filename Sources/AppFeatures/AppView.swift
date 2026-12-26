@@ -372,6 +372,8 @@ public struct AppView: View {
                         .accessibilityLabel(pin.map(String.init).joined(separator: " "))
                     Text(String(format: "Expires in %d:%02d", network.seconds / 60, network.seconds % 60))
                         .monospacedDigit().foregroundStyle(.secondary)
+                    Text("If Keychain asks, allow Todos Sync to sign the connection. If your phone times out, reconnect with this PIN before it expires.")
+                        .font(.caption).fixedSize(horizontal: false, vertical: true)
                     ForEach(addresses, id: \.self) { endpoint in
                         HStack {
                             VStack(alignment: .leading) {
