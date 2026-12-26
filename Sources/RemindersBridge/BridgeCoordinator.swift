@@ -203,6 +203,13 @@ public struct BridgeStatus: Equatable, Sendable {
         schedule()
     }
 
+    private func clearDeletionReview() {
+        heldPlan = nil
+        heldItems.removeAll()
+        status.held = 0
+        status.deletionPreview = []
+    }
+
     private func failure(_ error: Error) {
         // Keep the consent requirement, but require a fresh preview after recovery.
         decision = nil
@@ -417,9 +424,7 @@ public struct BridgeStatus: Equatable, Sendable {
                 ? "Multiple reminders match an interrupted save. Resolve duplicates in Reminders, then click Retry."
                 : nil
             status.pendingWrites = nil
-            heldPlan = nil
-            status.held = 0
-            status.deletionPreview = []
+            clearDeletionReview()
             decision = nil
             changed(status)
             return
@@ -670,8 +675,12 @@ public struct BridgeStatus: Equatable, Sendable {
         if !retry.ambiguous.isEmpty {
             retry.errors.append("Multiple reminders match an interrupted create.")
         }
+        let approved = requiresConsent && decision == true
         try apply(&plan, apple: apple, identifiers: &ids, retry: &retry, waiting: waiting,
-            approved: requiresConsent && decision == true)
+            approved: approved)
+        // EventKit deletes have already run even if publication fails. Restore,
+        // however, takes effect only when the restored document is published.
+        if approved { clearDeletionReview() }
         try branch.write(plan.target)
         // Keep newly assigned UUIDs stable if the Mac stops after publishing the
         // import but before the final snapshot and heads reach disk.
@@ -680,11 +689,8 @@ public struct BridgeStatus: Equatable, Sendable {
             shadow.identifiers.merge(imported) { _, identifier in identifier }
             try store.save(shadow)
         }
-        // A failed Restore must retain consent requirements even below the threshold.
         try await publish(branch, nil)
-        heldPlan = nil
-        status.held = 0
-        status.deletionPreview = []
+        clearDeletionReview()
         shadow.snapshot = try branch.snapshot()
         shadow.heads = branch.heads
         // Keep the observed Apple values as the merge base for pending writes.
@@ -708,12 +714,18 @@ public struct BridgeStatus: Equatable, Sendable {
         let pendingItems = retry.items.union(retry.ambiguous).union(shadow.pending.keys)
         let pendingLists = retry.lists.union(shadow.pendingLists.keys)
         let pending = pendingItems.count + pendingLists.count
+        // Approval can bypass several timers. Calendars that rejected deletes
+        // together will retry together, including their earlier rejections.
+        let failedDeleteLists = Set(plan.deleteTodos.intersection(retry.rejectedDeletes).compactMap {
+            apple.todos[$0]?.listId
+        })
+        let deferredLists = waiting.subtracting(failedDeleteLists)
         var deletesByList = [String: Int]()
         var activeDeletes = 0
         for key in requestedDeletes.intersection(retry.items) {
             guard let list = apple.todos[key]?.listId else { continue }
             deletesByList[list, default: 0] += 1
-            if !waiting.contains(list) { activeDeletes += 1 }
+            if !deferredLists.contains(list) { activeDeletes += 1 }
         }
         var needsFollowUp = retryDue
         for id in shadow.unlinking {
@@ -731,7 +743,7 @@ public struct BridgeStatus: Equatable, Sendable {
             // Include this list's earlier rejections, even if approval bypassed
             // its delay. Other lists still in backoff have independent retries.
             let ownDeletes = deletesByList[id] ?? 0
-            let nextCount = activeDeletes + (waiting.contains(id) ? ownDeletes : 0)
+            let nextCount = activeDeletes + (deferredLists.contains(id) ? ownDeletes : 0)
             let failedBulkDelete = ownDeletes > 0 && Plan.needsApproval(for: nextCount)
             let attempt = unlinkRetries[id]?.attempt ?? 0
             if ambiguousCreate || failedBulkDelete || attempt >= 2 {
