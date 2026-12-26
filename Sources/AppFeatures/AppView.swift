@@ -298,7 +298,7 @@ public struct AppView: View {
                 if store.lists.isEmpty && store.hasUnsubmittedInput {
                     Text("Share a list to finish your Quick Add draft.")
                 }
-                ScrollView { controls }.frame(maxHeight: 420)
+                ScrollView { controls }.frame(minHeight: 140, idealHeight: 330, maxHeight: 420)
             } else {
                 Picker("List", selection: $store.selection) {
                     if store.selection.isEmpty { Text("Choose a list for this draft").tag("") }

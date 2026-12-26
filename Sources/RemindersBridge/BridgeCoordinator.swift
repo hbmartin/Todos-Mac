@@ -154,9 +154,8 @@ public struct BridgeStatus: Equatable, Sendable {
     }
 
     public func refreshPermissions() {
-        guard let eventKit = gateway as? EventKitGateway else { return }
-        let authorized = eventKit.authorized
-        let denied = watcher.diskAccessDenied
+        let authorized = gateway.authorized
+        let denied = authorized && watcher.diskAccessDenied
         guard status.remindersAuthorized != authorized || status.needsDiskAccess != denied else { return }
         start()
     }
@@ -165,12 +164,12 @@ public struct BridgeStatus: Equatable, Sendable {
         if refresh {
             refreshRetries = Set(unlinkRetries.keys).union(approvedLists.keys)
         }
-        status.remindersAuthorized = (gateway as? EventKitGateway)?.authorized ?? true
-        status.needsDiskAccess = watcher.diskAccessDenied
+        status.remindersAuthorized = gateway.authorized
         if !status.remindersAuthorized {
             failure(BridgeError.access)
             return
         }
+        status.needsDiskAccess = watcher.diskAccessDenied
         watcher.start(gateway: gateway) { [weak self] in self?.schedule(historyOnly: true) }
         status.mode = watcher.mode
         changed(status)
@@ -257,8 +256,13 @@ public struct BridgeStatus: Equatable, Sendable {
         status.healthy = false
         status.pendingWrites = nil
         if case BridgeError.access = error {
-            status.remindersAuthorized = (gateway as? EventKitGateway)?.authorized ?? false
-            status.error = "Allow full Reminders access in Privacy & Security, then refresh."
+            status.remindersAuthorized = gateway.authorized
+            if !status.remindersAuthorized {
+                watcher.stop()
+                status.mode = watcher.mode
+                status.needsDiskAccess = false
+            }
+            status.error = "Allow full Reminders access in Privacy & Security. If prompted, quit and reopen Todos Sync."
         } else if case BridgeError.incompleteSnapshot = error {
             status.error = "Reminders unavailable. Restore access or disable unavailable lists to resume sync."
         } else {
@@ -426,6 +430,7 @@ public struct BridgeStatus: Equatable, Sendable {
     }
 
     private func reconcile(historyOnly: Bool) async throws {
+        guard gateway.authorized else { throw BridgeError.access }
         let hasHistory = history()
         if historyOnly && !hasHistory { return }
         let calendars = try gateway.calendars()
@@ -774,6 +779,19 @@ public struct BridgeStatus: Equatable, Sendable {
             retry.errors.append("Multiple reminders match an interrupted create.")
         }
         let approved = requiresConsent && decision == true
+        if approved && !requestedUnlinks.isEmpty {
+            // Apply bypasses backoff for reviewed deletes and required moves.
+            // Run pending edits in that same attempt, leaving excluded deletes
+            // for the follow-up pass.
+            var forced = plan.deleteLists
+            forced.formUnion(plan.deleteTodos.compactMap { apple.todos[$0]?.listId })
+            for item in plan.target.todos.values {
+                if let source = apple.todos[item.id]?.listId, plan.deleteLists.contains(source) {
+                    forced.insert(item.listId)
+                }
+            }
+            waiting.subtract(forced.intersection(requestedUnlinks))
+        }
         try apply(&plan, apple: apple, identifiers: &ids, retry: &retry, waiting: waiting,
             approved: approved)
         // Until publication succeeds, Restore must still cover every rejected

@@ -18,6 +18,7 @@ enum BridgeError: Error {
 }
 
 @MainActor protocol RemindersGateway: AnyObject {
+    var authorized: Bool { get }
     func calendars() throws -> [AppleList]
     func fetch(_ calendars: [String]) async throws -> [AppleItem]
     func saveList(_ name: String, identifier: String?) throws -> String

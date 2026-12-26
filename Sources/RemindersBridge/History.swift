@@ -148,10 +148,17 @@ struct SchemaProbe {
         }
     }
 
-    func start(gateway: RemindersGateway, wake: @escaping () -> Void) {
+    func stop() {
         sources.values.forEach { $0.cancel() }
         sources.removeAll()
         probes.removeAll()
+        mode = "EventKit-only — waiting for access"
+        diagnostics = ""
+    }
+
+    func start(gateway: RemindersGateway, wake: @escaping () -> Void) {
+        stop()
+        guard gateway.authorized else { return }
         do {
             let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
                 .filter { $0.lastPathComponent.hasPrefix("Data-") && $0.pathExtension == "sqlite" }
