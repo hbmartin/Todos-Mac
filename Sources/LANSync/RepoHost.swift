@@ -76,6 +76,7 @@ import TodoModel
 
     private var identityWarning: String?
     public var warning: String? {
+        if signingRequest != nil { return "Checking the Todos Sync signing key. Respond to the Keychain prompt if it appears." }
         let warnings = [identityWarning, listener?.warning].compactMap { $0 }
         return warnings.isEmpty ? nil : warnings.joined(separator: " ")
     }
@@ -92,14 +93,29 @@ import TodoModel
             storageFailure: storageFailure)
     }
 
-    public func openPairing() throws {
+    private var signingRequest: UUID?
+
+    public func openPairing() async throws {
+        guard signingRequest == nil else { return }
         if let failure { throw failure }
         guard let listener, listener.port != nil else { throw LANError.disconnected }
         listener.closePairing()
+        if let check = listener.identity.signingCheck {
+            let request = UUID()
+            signingRequest = request
+            defer { if signingRequest == request { signingRequest = nil } }
+            try await check.run()
+            try Task.checkCancellation()
+            guard signingRequest == request else { return }
+            guard listener.port != nil else { throw LANError.disconnected }
+        }
         listener.window.open()
     }
 
-    public func closePairing() { listener?.closePairing() }
+    public func closePairing() {
+        signingRequest = nil
+        listener?.closePairing()
+    }
 
     public convenience init(directory: URL, ephemeral: Bool = false, preferredPort: UInt16 = 47321) async throws {
         try await self.init(directory: directory, ephemeral: ephemeral, preferredPort: preferredPort,
@@ -222,5 +238,8 @@ import TodoModel
 
     public func setBridgeHealthy(_ healthy: Bool) { listener?.setHealthy(healthy) }
 
-    public func stop() async { await listener?.disconnect() }
+    public func stop() async {
+        signingRequest = nil
+        await listener?.disconnect()
+    }
 }

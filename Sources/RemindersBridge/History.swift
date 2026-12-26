@@ -137,6 +137,17 @@ struct SchemaProbe {
     var directory = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Group Containers/group.com.apple.reminders/Container_v1/Stores")
 
+    // macOS exposes no Full Disk Access authorization API. Only offer it
+    // for a permission failure, not for missing stores or unsupported schemas.
+    var diskAccessDenied: Bool {
+        do {
+            _ = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+            return false
+        } catch {
+            return (error as? CocoaError)?.code == .fileReadNoPermission
+        }
+    }
+
     func start(gateway: RemindersGateway, wake: @escaping () -> Void) {
         sources.values.forEach { $0.cancel() }
         sources.removeAll()
