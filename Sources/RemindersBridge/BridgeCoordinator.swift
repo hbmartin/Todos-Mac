@@ -201,7 +201,14 @@ public struct BridgeStatus: Equatable, Sendable {
                 var edits = affected.compactMap { key -> String? in
                     guard let item = remote.todos[key] else { return previous[key].map { "Delete · " + $0.title } }
                     guard let old = previous[key] else { return "Add · " + item.title }
-                    if old.listId != item.listId { return "Move · " + item.title }
+                    if old.listId != item.listId {
+                        var originalList = item
+                        originalList.listId = old.listId
+                        if old.listId == id, !old.sameFields(as: originalList) {
+                            return "Move and edits · " + item.title
+                        }
+                        return "Move · " + item.title
+                    }
                     return old.sameFields(as: item) ? nil : "Edit · " + item.title
                 }
                 if let list = remote.lists[id], let old = shadow.snapshot.lists[id], old.name != list.name {
@@ -223,8 +230,14 @@ public struct BridgeStatus: Equatable, Sendable {
             try branch.edit { snapshot in
                 // Undo moves across the boundary so the other list cannot receive
                 // a spurious deletion or a duplicate on the next reconciliation.
-                for key in affected where remote.lists[id] != nil && previous[key]?.listId != remote.todos[key]?.listId {
-                    snapshot.todos[key] = previous[key]
+                if remote.lists[id] != nil {
+                    for key in affected {
+                        if let original = previous[key]?.listId, original != id {
+                            snapshot.todos[key]?.listId = original
+                        } else {
+                            snapshot.todos[key] = nil
+                        }
+                    }
                 }
                 snapshot.unlink(id)
             }

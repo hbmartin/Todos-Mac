@@ -351,18 +351,22 @@ import TodoModel
         let inbox = try #require(before.todos[first.id]?.listId)
         let work = try #require(before.todos[second.id]?.listId)
         try document.edit {
+            $0.todos[first.id]?.notes = "Discarded"
             $0.todos[first.id]?.listId = work
             $0.todos[second.id]?.listId = inbox
+            $0.todos[second.id]?.notes = "Preserved"
         }
         bridge.toggles["inbox"] = false
         try await bridge.pass()
         let review = try #require(bridge.status.unlinkReview)
-        #expect(review.edits == ["Move · First", "Move · Second"])
+        #expect(review.edits == ["Move and edits · First", "Move · Second"])
         bridge.approvedUnlink = review
         try await bridge.pass()
         #expect(try document.snapshot().todos.values.map(\.title) == ["Second"])
+        #expect(try document.snapshot().todos[second.id]?.notes == "Preserved")
         #expect(fake.rows.map { $0.item.listId } == ["inbox", "work"])
-        #expect(fake.writes == 0)
+        #expect(fake.rows.map { $0.item.notes } == ["", "Preserved"])
+        #expect(fake.writes == 1)
     }
 
     @Test func cancelReadOnlyUnlink() async throws {
