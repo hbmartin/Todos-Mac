@@ -80,12 +80,33 @@ public struct BridgeStatus: Equatable, Sendable {
     var scheduled = false
     private var historyOnly = true
     var toggles: [String: Bool] = [:]
+    // EventKit generates fresh model UUIDs on fetch. Compare the actual Apple
+    // identifiers and reminder fields when retrying an approved calendar delete.
+    private struct ListContents: Equatable {
+        let calendar: String
+        let name: String
+        let rows: [String: TodoItem]
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.calendar == rhs.calendar && lhs.name == rhs.name && lhs.rows.count == rhs.rows.count
+                && lhs.rows.allSatisfy { id, item in
+                    // Alarm and other Apple-only edits can change just lastModifiedDate.
+                    guard let other = rhs.rows[id] else { return false }
+                    return item.updatedAt == other.updatedAt && item.sameFields(as: other)
+                }
+        }
+    }
+
+    private var listDeletionError: String?
+    private var approvedLists = [String: ListContents]()
+    private var previewLists = [String: ListContents]()
     var heldPlan: Plan?
     var heldItems = Set<String>()
     var decision: Bool?
     var approvedUnlink: UnlinkReview?
     var now: () -> ContinuousClock.Instant = { .now }
     private var rejectedDeletes = Set<String>()
+    private var refreshRetries = Set<String>()
     private var unlinkRetries: [String: (attempt: Int, deadline: ContinuousClock.Instant)] = [:]
     private var publishingUnlink: String?
     var jobs = [Task<Void, Never>]()
@@ -126,8 +147,7 @@ public struct BridgeStatus: Equatable, Sendable {
 
     public func start(refresh: Bool = false) {
         if refresh {
-            let deadline = now()
-            for id in unlinkRetries.keys { unlinkRetries[id]?.deadline = deadline }
+            refreshRetries = Set(unlinkRetries.keys)
         }
         if let eventKit = gateway as? EventKitGateway, !eventKit.authorized {
             failure(BridgeError.access)
@@ -206,6 +226,7 @@ public struct BridgeStatus: Equatable, Sendable {
     private func hideDeletionReview() {
         decision = nil
         heldItems.removeAll()
+        previewLists.removeAll()
         status.held = 0
         status.deletionPreview = []
     }
@@ -559,12 +580,31 @@ public struct BridgeStatus: Equatable, Sendable {
         // Only actual rejections can belong to an older batch. Keep its exclusions
         // stable while the user reviews, even if a retry timer fires meanwhile.
         let start = now()
-        let waiting = Set(unlinkRetries.compactMap { $0.value.deadline > start ? $0.key : nil })
+        var waiting = Set(unlinkRetries.compactMap { $0.value.deadline > start ? $0.key : nil })
         var retry = Retry()
         let requestedDeletes = plan.deleteTodos
         // An observed undo ends the previous rejection even during review.
         rejectedDeletes.formIntersection(requestedDeletes)
-        var retryDue = false
+        // Refresh can make independent groups due together. Release one deadline
+        // per pass if combining them would reopen the bulk approval prompt.
+        refreshRetries.formIntersection(unlinkRetries.keys)
+        if !refreshRetries.isEmpty {
+            let due = Set(unlinkRetries.keys).subtracting(waiting).union(refreshRetries)
+            let count = rejectedDeletes.filter { id in
+                guard let list = apple.todos[id]?.listId else { return false }
+                return !shadow.unlinking.contains(list) || due.contains(list)
+            }.count
+            if Plan.needsApproval(for: count),
+                let first = due.compactMap({ unlinkRetries[$0]?.deadline }).min()
+            {
+                refreshRetries = due.filter { unlinkRetries[$0]?.deadline != first }
+            } else {
+                refreshRetries.removeAll()
+            }
+            waiting.subtract(due)
+            waiting.formUnion(refreshRetries)
+        }
+        var retryDue = !refreshRetries.isEmpty
         for id in rejectedDeletes {
             guard let list = apple.todos[id]?.listId else { continue }
             let paused = waiting.contains(list)
@@ -582,7 +622,26 @@ public struct BridgeStatus: Equatable, Sendable {
             !$0.deleteTodos.isDisjoint(with: plan.deleteTodos)
                 || !$0.deleteLists.isDisjoint(with: plan.deleteLists)
         } ?? false
-        let requiresConsent = plan.needsApproval || stillUnderReview
+        var contents = [String: ListContents]()
+        var unapprovedCount = plan.deletionCount
+        var changedList = false
+        approvedLists = approvedLists.filter { plan.deleteLists.contains($0.key) }
+        for id in plan.deleteLists {
+            guard let calendar = shadow.calendars[id], let list = apple.lists[id] else {
+                throw BridgeError.incompleteSnapshot
+            }
+            var rows = [String: TodoItem]()
+            for row in reminders where row.item.listId == calendar {
+                rows[row.identifier] = row.item
+            }
+            let current = ListContents(calendar: calendar, name: list.name, rows: rows)
+            contents[id] = current
+            if let previous = approvedLists[id] {
+                if previous == current { unapprovedCount -= rows.count }
+                else { changedList = true }
+            }
+        }
+        let requiresConsent = Plan.needsApproval(for: unapprovedCount) || stillUnderReview || changedList
         if requiresConsent {
             let affected = Set(
                 apple.todos.values.compactMap { item in
@@ -598,16 +657,18 @@ public struct BridgeStatus: Equatable, Sendable {
                 return (listNames[item.listId] ?? "List") + " · " + (item.title.isEmpty ? "Untitled" : item.title)
             }.sorted()
             let preview = lists + rows
-            guard let decision, affected == heldItems, status.deletionPreview == preview, heldPlan?.deleteLists == plan.deleteLists,
+            guard let decision, contents == previewLists, affected == heldItems,
+                status.deletionPreview == preview, heldPlan?.deleteLists == plan.deleteLists,
                 heldPlan?.deleteTodos == plan.deleteTodos, heldPlan?.deletionCount == plan.deletionCount
             else {
+                previewLists = contents
                 heldItems = affected
                 heldPlan = plan
                 status.healthy = false
                 status.held = plan.deletionCount
                 status.deletionPreview = preview
                 status.pendingWrites = nil
-                status.error = nil
+                status.error = changedList || stillUnderReview ? listDeletionError : nil
                 changed(status)
                 return
             }
@@ -675,13 +736,14 @@ public struct BridgeStatus: Equatable, Sendable {
         let approved = requiresConsent && decision == true
         try apply(&plan, apple: apple, identifiers: &ids, retry: &retry, waiting: waiting,
             approved: approved)
-        // A rejected or protected list can gain reminders even after a successful
-        // publish. Require a fresh preview for it, but release individual deletes.
+        // Until publication succeeds, Restore must still cover every rejected
+        // reminder from the reviewed batch if a calendar survived.
+        let survivingLists = plan.deleteLists.intersection(retry.lists)
+        listDeletionError = survivingLists.isEmpty ? nil : retry.writeError
         if approved {
-            let survivingLists = plan.deleteLists.intersection(retry.lists)
-            heldPlan?.deleteTodos.removeAll()
-            heldPlan?.deleteLists = survivingLists
-            if survivingLists.isEmpty { heldPlan = nil }
+            heldPlan?.deleteLists.formIntersection(retry.lists)
+            heldPlan?.deleteTodos.formIntersection(retry.rejectedDeletes)
+            if heldPlan?.deleteLists.isEmpty == true { heldPlan = nil }
             hideDeletionReview()
         }
         try branch.write(plan.target)
@@ -693,10 +755,13 @@ public struct BridgeStatus: Equatable, Sendable {
             try store.save(shadow)
         }
         try await publish(branch, nil)
-        if !approved {
-            heldPlan = nil
-            hideDeletionReview()
+        // Published approvals cover only unchanged calendars. A retry is not
+        // an open preview and must not exclude individual rejected deletes.
+        approvedLists = contents.filter {
+            survivingLists.contains($0.key) && (approved || approvedLists[$0.key] != nil)
         }
+        heldPlan = nil
+        hideDeletionReview()
         shadow.snapshot = try branch.snapshot()
         shadow.heads = branch.heads
         // Keep the observed Apple values as the merge base for pending writes.
@@ -728,10 +793,17 @@ public struct BridgeStatus: Equatable, Sendable {
             let attempt = unlinkRetries[id]?.attempt ?? 0
             if attempt < 2 { retryDelays[id] = attempt == 0 ? .seconds(5) : .seconds(30) }
         }
+        var sharedDeletes = 0
         var deletesByDelay = [Duration: Int]()
         var deletingLists = Set<String>()
         for key in requestedDeletes.intersection(retry.items) {
-            guard let list = apple.todos[key]?.listId, let delay = retryDelays[list] else { continue }
+            guard let list = apple.todos[key]?.listId else { continue }
+            // Shared calendars retry on every pass alongside each timer group.
+            if !shadow.unlinking.contains(list) {
+                sharedDeletes += 1
+                continue
+            }
+            guard let delay = retryDelays[list] else { continue }
             deletingLists.insert(list)
             deletesByDelay[delay, default: 0] += 1
         }
@@ -749,7 +821,7 @@ public struct BridgeStatus: Equatable, Sendable {
             // A move blocked by the other calendar's timer consumes no attempt.
             guard ambiguousLists.contains(id) || retry.failedCalendars.contains(id) else { continue }
             guard let delay = retryDelays[id],
-                !deletingLists.contains(id) || !Plan.needsApproval(for: deletesByDelay[delay, default: 0])
+                !deletingLists.contains(id) || !Plan.needsApproval(for: sharedDeletes + deletesByDelay[delay, default: 0])
             else {
                 needsFollowUp = true
                 shadow.rejectedUnlinks = (shadow.rejectedUnlinks ?? []).union([id])
@@ -786,7 +858,7 @@ public struct BridgeStatus: Equatable, Sendable {
         } else if !retry.ambiguous.isEmpty {
             status.error = "Multiple reminders match an interrupted save. Resolve duplicates in Reminders, then refresh."
         } else {
-            status.error = "Check that the list is writable, then refresh. " + (retry.errors.first ?? "")
+            status.error = retry.writeError
         }
         changed(status)
     }
@@ -795,6 +867,9 @@ public struct BridgeStatus: Equatable, Sendable {
         var rejectedDeletes = Set<String>()
         var failedCalendars = Set<String>()
         var errors = [String]()
+        var writeError: String {
+            "Check that the list is writable, then refresh. " + (errors.first ?? "")
+        }
         var ambiguous = Set<String>()
         var lists = Set<String>()
         var items = Set<String>()
