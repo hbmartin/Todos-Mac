@@ -51,7 +51,7 @@ import SwiftUI
         let gateway = EventKitGateway()
         let bridge = try BridgeCoordinator(
             gateway: gateway, document: host.document, directory: directory,
-            publish: { try await host.publish($0) })
+            publish: { try await host.publish($0, expecting: $1) })
         let menu = MenuController(
             currentRow: { id in
                 guard let revision = try? host.document.fork(),
@@ -75,6 +75,9 @@ import SwiftUI
                 case .toggle(let id, let enabled):
                     if !enabled, await self?.controller?.finishPendingEdits() == false { return }
                     bridge.toggle(id, enabled: enabled)
+                case .discardAndUnlink(let review):
+                    guard await self?.controller?.finishPendingEdits() != false else { return }
+                    bridge.discardAndUnlink(review)
                 case .resolve(let apply): bridge.resolve(apply: apply)
                 }
             },

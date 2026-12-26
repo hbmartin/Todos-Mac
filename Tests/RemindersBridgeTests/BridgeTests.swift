@@ -295,6 +295,104 @@ import TodoModel
         #expect(fake.rows.first?.item.title == "milk today!")
     }
 
+    @Test func readOnlyUnlinkRequiresCurrentApproval() async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        let document = try TodoDocument()
+        let store = ShadowStore(url: file)
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        let item = TodoItem(title: "Original", listId: "inbox")
+        let deleted = TodoItem(title: "Keep in Apple", listId: "inbox")
+        fake.rows = [AppleItem(identifier: "a", item: item), AppleItem(identifier: "b", item: deleted)]
+        bridge.toggles["inbox"] = true
+        try await bridge.pass()
+        let id = try #require(store.load().calendars.first?.key)
+        let added = TodoItem(title: "New", listId: id)
+        fake.lists[0].writable = false
+        try document.edit {
+            $0.todos[item.id]?.title = "Draft"
+            $0.todos[deleted.id] = nil
+            $0.todos[added.id] = added
+        }
+        bridge.toggles["inbox"] = false
+        try await bridge.pass()
+        let review = try #require(bridge.status.unlinkReview)
+        #expect(review.edits == ["Add · New", "Delete · Keep in Apple", "Edit · Draft"])
+        try document.edit { $0.todos[item.id]?.notes = "Later edit" }
+        bridge.approvedUnlink = review
+        try await bridge.pass()
+        #expect(bridge.status.unlinkReview != review)
+        #expect(try document.snapshot().todos[item.id]?.notes == "Later edit")
+        let resumed = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        try await resumed.pass()
+        resumed.approvedUnlink = try #require(resumed.status.unlinkReview)
+        try await resumed.pass()
+        #expect(resumed.status.unlinkReview == nil)
+        #expect(resumed.status.enabled.isEmpty)
+        #expect(try document.snapshot() == DocumentSnapshot())
+        #expect(fake.rows.map { $0.item.title } == ["Original", "Keep in Apple"])
+        #expect(fake.writes == 0)
+    }
+
+    @Test func discardMovesAcrossReadOnlyList() async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        fake.lists.append(AppleList(id: "work", name: "Work"))
+        let document = try TodoDocument()
+        let store = ShadowStore(url: file)
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        let first = TodoItem(title: "First", listId: "inbox")
+        let second = TodoItem(title: "Second", listId: "work")
+        fake.rows = [AppleItem(identifier: "a", item: first), AppleItem(identifier: "b", item: second)]
+        bridge.toggles = ["inbox": true, "work": true]
+        try await bridge.pass()
+        fake.lists[0].writable = false
+        let before = try document.snapshot()
+        let inbox = try #require(before.todos[first.id]?.listId)
+        let work = try #require(before.todos[second.id]?.listId)
+        try document.edit {
+            $0.todos[first.id]?.listId = work
+            $0.todos[second.id]?.listId = inbox
+        }
+        bridge.toggles["inbox"] = false
+        try await bridge.pass()
+        let review = try #require(bridge.status.unlinkReview)
+        #expect(review.edits == ["Move · First", "Move · Second"])
+        bridge.approvedUnlink = review
+        try await bridge.pass()
+        #expect(try document.snapshot().todos.values.map(\.title) == ["Second"])
+        #expect(fake.rows.map { $0.item.listId } == ["inbox", "work"])
+        #expect(fake.writes == 0)
+    }
+
+    @Test func cancelReadOnlyUnlink() async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        let document = try TodoDocument()
+        let store = ShadowStore(url: file)
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        let item = TodoItem(title: "Original", listId: "inbox")
+        fake.rows = [AppleItem(identifier: "a", item: item)]
+        bridge.toggles["inbox"] = true
+        try await bridge.pass()
+        fake.lists[0].writable = false
+        fake.rejected = [item.id]
+        try document.edit { $0.todos[item.id]?.title = "Draft" }
+        bridge.toggles["inbox"] = false
+        try await bridge.pass()
+        #expect(bridge.status.unlinkReview != nil)
+        bridge.toggles["inbox"] = true
+        try await bridge.pass()
+        #expect(bridge.status.unlinkReview == nil)
+        #expect(try store.load().unlinking.isEmpty)
+        #expect(try document.snapshot().todos[item.id]?.title == "Draft")
+        fake.lists[0].writable = true
+        fake.rejected = []
+        try await bridge.pass()
+        #expect(bridge.status.enabled == ["inbox"])
+        #expect(fake.rows.first?.item.title == "Draft")
+    }
+
     @Test func unlinkAfterRestartDuringReview() async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
