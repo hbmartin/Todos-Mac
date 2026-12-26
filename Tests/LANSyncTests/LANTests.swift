@@ -114,7 +114,11 @@ struct LANTests {
         window.open(now: .now.advanced(by: .seconds(-120)))
         #expect(window.current == nil)
     }
+}
 
+// Concurrent persistent key creation and cleanup in the same login Keychain
+// can return errSecItemNotFound even with distinct application tags.
+@Suite(.serialized) struct KeychainTests {
     @Test func certificateSelectsMatchingKey() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(newID())
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -146,7 +150,9 @@ struct LANTests {
         #expect(replacement.fingerprint != second.fingerprint)
         #expect(try load().fingerprint == replacement.fingerprint)
     }
+}
 
+extension LANTests {
     @Test func pairingRequiresUnattendedAccess() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(newID())
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -200,7 +206,9 @@ struct LANTests {
             _ = try await RepoHost(directory: directory, ephemeral: true, preferredPort: 0)
         }
     }
+}
 
+extension KeychainTests {
     @Test func localDocumentSurvivesIdentityFailure() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(newID())
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -229,7 +237,9 @@ struct LANTests {
         #expect(try host.document.snapshot().lists[list.id]?.name == list.name)
         await host.stop()
     }
+}
 
+extension LANTests {
     @Test func concurrentPhoneAndMenuTitlesSurviveCheckpointRetry() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(newID())
         defer { try? FileManager.default.removeItem(at: directory) }
