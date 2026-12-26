@@ -260,9 +260,9 @@ public struct AppView: View {
                         .onChange(of: store.adding) { _, adding in
                             if !adding { quickAddFocused = true }
                         }
-                    Button(store.failedAdd == nil ? "Add" : "Retry") { store.send(.addTodoButtonTapped) }.disabled(store.adding || store.quickAdd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button(store.adding || store.failedAdd == nil ? "Add" : "Retry") { store.send(.addTodoButtonTapped) }.disabled(store.adding || store.quickAdd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
-                if let failed = store.failedAdd {
+                if !store.adding, let failed = store.failedAdd {
                     if let list = store.lists.first(where: { $0.id == failed.listId }) {
                         Text("Couldn’t add to \(list.name). Retry saves to that list.").foregroundStyle(.red)
                     } else {

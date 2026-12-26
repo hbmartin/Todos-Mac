@@ -70,7 +70,7 @@ struct Todos {
                 "Pending Apple writes " + (bridge.pendingWrites.map(String.init) ?? "unknown"),
                 bridge.held > 0 ? "Deletion review pending" : nil,
                 bridge.error == nil ? nil : "Reminders error",
-                error == nil && failedAdd == nil ? nil : "Action failed",
+                error == nil && (adding || failedAdd == nil) ? nil : "Action failed",
                 bridge.fallbackReason,
             ].compactMap { $0 }.joined(separator: "\n")
         }
@@ -191,6 +191,8 @@ struct Todos {
                 state.adding = true
                 let item = state.failedAdd ?? TodoItem(
                     id: uuid().uuidString.lowercased(), title: title, listId: state.selection)
+                // Preserve the ID in the recovery file before the checkpoint can succeed.
+                state.failedAdd = item
                 return .run { send in
                     _ = try await mutate(.add(item))
                     await send(.added(nil))

@@ -38,9 +38,14 @@ import TodoModel
         } withDependencies: {
             $0.uuid = .incrementing
         }
+        store.exhaustivity = .off
         await store.send(.addTodoButtonTapped) { $0.adding = true }
+        let interrupted = MenuDrafts(store.state)
+        #expect(interrupted.add?.id == UUID(0).uuidString.lowercased())
+        store.exhaustivity = .on
         await store.receive(\.added) {
             $0.adding = false
+            $0.failedAdd = nil
             $0.quickAdd = ""
         }
         await store.finish()
