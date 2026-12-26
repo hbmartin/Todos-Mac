@@ -26,7 +26,7 @@ let package = Package(
         ], swiftSettings: [.swiftLanguageMode(.v6)]),
         .target(name: "AppFeatures", dependencies: [
             "TodoModel", "RemindersBridge", "LANSync", .product(name: "ComposableArchitecture", package: "swift-composable-architecture")
-        ]),
+        ], swiftSettings: [.swiftLanguageMode(.v6)]),
         .executableTarget(name: "todos-sync-host", dependencies: ["LANSync", "TodoDocument"])
     ] + modules.dropFirst().map { .testTarget(name: $0 + "Tests", dependencies: [.byName(name: $0)], resources: $0 == "LANSync" ? [.copy("Fixtures")] : []) },
     swiftLanguageModes: [.v5]
