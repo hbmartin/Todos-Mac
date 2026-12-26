@@ -887,8 +887,10 @@ import TodoModel
         #expect(fake.rows.contains { $0.identifier == "new" })
     }
 
-    @Test(arguments: [true, false])
-    func restoreMixedRejections(failPublish: Bool) async throws {
+    enum ReviewTrigger: CaseIterable { case failedPublish, notes, modificationDate }
+
+    @Test(arguments: ReviewTrigger.allCases)
+    func restoreMixedRejections(trigger: ReviewTrigger) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
         fake.lists.append(AppleList(id: "home", name: "Home"))
@@ -913,13 +915,17 @@ import TodoModel
         try await bridge.pass()
         #expect(bridge.status.held == 6)
         bridge.resolve(apply: true)
-        if failPublish {
+        switch trigger {
+        case .failedPublish:
             diskFull = true
             await #expect(throws: CocoaError.self) { try await bridge.pass() }
             diskFull = false
-        } else {
+        case .notes:
             try await bridge.pass()
             fake.rows[1].item.notes = "Updated in Apple"
+        case .modificationDate:
+            try await bridge.pass()
+            fake.rows[1].item.updatedAt.addTimeInterval(1)
         }
         fake.rejected = []
         try await bridge.pass()

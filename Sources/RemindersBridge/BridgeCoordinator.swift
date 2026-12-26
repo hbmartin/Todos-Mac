@@ -89,7 +89,11 @@ public struct BridgeStatus: Equatable, Sendable {
 
         static func == (lhs: Self, rhs: Self) -> Bool {
             lhs.calendar == rhs.calendar && lhs.name == rhs.name && lhs.rows.count == rhs.rows.count
-                && lhs.rows.allSatisfy { rhs.rows[$0.key]?.sameFields(as: $0.value) == true }
+                && lhs.rows.allSatisfy { id, item in
+                    // Alarm and other Apple-only edits can change just lastModifiedDate.
+                    guard let other = rhs.rows[id] else { return false }
+                    return item.updatedAt == other.updatedAt && item.sameFields(as: other)
+                }
         }
     }
 
