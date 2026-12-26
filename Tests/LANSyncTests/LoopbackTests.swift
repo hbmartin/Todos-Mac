@@ -95,7 +95,10 @@ struct LoopbackTests {
         #expect(await host.peers == 15)
         _ = try await join(credentials[0])
         #expect(await host.peers == 16)
+        let stopping = Date()
         await host.stop()
+        let offline = try PairingStore(directory: directory).devices(connected: [])
+        #expect(offline.filter { ($0.lastSeen ?? .distantPast) >= stopping }.count == 4)
     }
 
     @Test(.timeLimit(.minutes(1)))

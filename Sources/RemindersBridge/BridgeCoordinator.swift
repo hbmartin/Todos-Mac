@@ -169,9 +169,21 @@ public struct BridgeStatus: Equatable, Sendable {
         }
     }
 
-    private func finishUnlinks() async throws {
+    private func finishUnlinks(calendars: [AppleList]) async throws {
         for id in shadow.unlinking {
             let branch = try document.fork()
+            // A missing document list can be an interrupted unlink. Otherwise
+            // reconcile outstanding edits before removing the Apple identifiers.
+            if calendars.contains(where: { $0.id == shadow.calendars[id] }) {
+                let remote = try branch.snapshot(dueFallback: shadow.snapshot.todos)
+                if remote.lists[id] != nil {
+                    let previous = shadow.snapshot.todos.values.filter { $0.listId == id }
+                    let current = remote.todos.values.filter { $0.listId == id }
+                    guard previous.count == current.count, current.allSatisfy({ item in
+                        shadow.snapshot.todos[item.id]?.sameFields(as: item) == true
+                    }) else { continue }
+                }
+            }
             try branch.edit { $0.unlink(id) }
             try await publish(branch)
             for item in shadow.snapshot.todos.values where item.listId == id {
@@ -217,15 +229,14 @@ public struct BridgeStatus: Equatable, Sendable {
         if historyOnly && !hasHistory { return }
         let calendars = try gateway.calendars()
         status.lists = calendars
-        try await finishUnlinks()
         let requests = toggles
         for (identifier, enabled) in requests {
             if let id = shadow.calendars.first(where: { $0.value == identifier })?.key {
-                if !enabled {
-                    // Persist intent before the document deletion can reach another replica.
+                if enabled {
+                    shadow.unlinking.remove(id)
+                } else {
+                    // Persist intent across approval, retries and interrupted publication.
                     shadow.unlinking.insert(id)
-                    try store.save(shadow)
-                    try await finishUnlinks()
                 }
             } else if enabled, calendars.contains(where: { $0.id == identifier }) {
                 let id = newID()
@@ -235,6 +246,7 @@ public struct BridgeStatus: Equatable, Sendable {
             try store.save(shadow)
             if toggles[identifier] == enabled { toggles[identifier] = nil }
         }
+        try await finishUnlinks(calendars: calendars)
         var apple = DocumentSnapshot()
         // Never let a journal entry claim another list's successful create.
         guard Set(shadow.calendars.values).count == shadow.calendars.count else {
@@ -456,7 +468,6 @@ public struct BridgeStatus: Equatable, Sendable {
         shadow.existingItems = shadow.existingItems.filter { shadow.pending[$0.key] != nil }
         shadow.existingLists = shadow.existingLists.filter { shadow.pendingLists[$0.key] != nil }
         status.enabled = Set(shadow.calendars.values)
-        status.lists = try gateway.calendars()
         let pendingItems = retry.items.union(retry.ambiguous).union(shadow.pending.keys)
         let pendingLists = retry.lists.union(shadow.pendingLists.keys)
         let pending = pendingItems.count + pendingLists.count
@@ -466,6 +477,12 @@ public struct BridgeStatus: Equatable, Sendable {
         try store.save(committed)
         shadow = committed
         status.lastSync = shadow.lastSuccess
+        // Refresh the menu only after the published revision has a durable merge base.
+        status.lists = try gateway.calendars()
+        if !shadow.unlinking.isEmpty, pending == 0, retry.errors.isEmpty {
+            schedule()
+            return
+        }
         status.healthy = healthy
         status.pendingWrites = pending
         if healthy {

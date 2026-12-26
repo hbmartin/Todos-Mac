@@ -162,10 +162,99 @@ import TodoModel
         snapshot.todos[item.id] = item
         menu.update(snapshot, heads: Data())
         menu.store.send(.todos(.element(id: item.id, action: .delete)))
-        #expect(menu.hasPendingDeletes)
-        #expect(await menu.finishDeletes() == succeeds)
-        #expect(!menu.hasPendingDeletes)
+        #expect(menu.store.savingEdits)
+        #expect(await menu.finishPendingEdits() == succeeds)
+        #expect(!menu.store.savingEdits)
         #expect(changes == [.delete(item.id)])
+    }
+
+    @Test(arguments: [TextFieldKind.title, .notes])
+    func quitDuringDebounce(field: TextFieldKind) async {
+        let item = TodoItem(title: "Original", listId: list.id)
+        var writes: [Mutation] = []
+        let menu = withDependencies {
+            $0.continuousClock = clock
+        } operation: {
+            MenuController(mutate: {
+                writes.append($0)
+                if writes.count == 1 { throw CocoaError(.fileWriteOutOfSpace) }
+                return Data([2])
+            }, bridge: { _ in }, lan: { _ in }, login: { $0 }, enabled: false)
+        }
+        var snapshot = DocumentSnapshot()
+        snapshot.lists[list.id] = list
+        snapshot.todos[item.id] = item
+        menu.update(snapshot, heads: Data([1]))
+        menu.store.send(.todos(.element(id: item.id, action: .edit(field, "Draft"))))
+        #expect(await !menu.finishPendingEdits())
+        #expect(menu.store.todos[id: item.id]?.drafts[field]?.failed == true)
+        #expect(await menu.finishPendingEdits())
+        await clock.advance(by: .seconds(1))
+        #expect(writes == Array(repeating: .text(item.id, field, "Draft", Data([1])), count: 2))
+        #expect(menu.store.todos[id: item.id]?.drafts.isEmpty == true)
+    }
+
+    @Test func saveBeforeSnapshot() async {
+        let item = TodoItem(title: "", listId: list.id)
+        let old = Data([1])
+        let saved = Data([2])
+        let draft = TextDraft(value: "AB", base: old, saving: true)
+        let initial = Todos.State(todos: [.init(item: item, heads: old, drafts: [.title: draft])])
+        let store = TestStore(initialState: initial) { reducer { _ in } }
+        store.exhaustivity = .off
+        await store.send(.savedText(item.id, .title, "AB", saved))
+        #expect(store.state.todos[id: item.id]?.item.title == "AB")
+        #expect(store.state.todos[id: item.id]?.heads == saved)
+    }
+
+    @Test func saveAfterPeerSnapshotKeepsMergedText() async {
+        let item = TodoItem(title: "Today: Call", listId: list.id)
+        let draft = TextDraft(value: "Call Sam", base: Data([1]), saving: true)
+        let initial = Todos.State(todos: [.init(item: item, heads: Data([2]), drafts: [.title: draft])])
+        let store = TestStore(initialState: initial) {
+            Todos(currentRow: { _ in
+                var merged = item
+                merged.title = "Today: Call Sam"
+                return (merged, Data([2, 3]))
+            }, mutate: { _ in Data() }, bridge: { _ in }, lan: { _ in }, login: { $0 })
+        }
+        await store.send(.savedText(item.id, .title, "Call Sam", Data([3]))) {
+            $0.todos[id: item.id]?.item.title = "Today: Call Sam"
+            $0.todos[id: item.id]?.heads = Data([2, 3])
+            $0.todos[id: item.id]?.drafts = [:]
+        }
+    }
+
+    @Test func failedRowWritesKeepPersistedValues() async {
+        let item = TodoItem(title: "Original", listId: list.id)
+        let store = TestStore(initialState: Todos.State(todos: [.init(item: item)])) {
+            reducer { _ in throw CocoaError(.fileWriteOutOfSpace) }
+        } withDependencies: { $0.continuousClock = clock }
+        store.exhaustivity = .off
+        for action in [Todo.Action.priority(.high), .due(DueDate(rawValue: "2026-12-30")), .complete(true)] {
+            await store.send(.todos(.element(id: item.id, action: action)))
+            await store.receive(\.wrote)
+            #expect(store.state.todos[id: item.id]?.item == item)
+        }
+        #expect(store.state.failedWrites.count == 3)
+        await clock.advance(by: .seconds(1))
+    }
+
+    @Test func oldDeleteFailureDoesNotBlockQuit() async {
+        let old = TodoItem(title: "Old", listId: list.id)
+        let new = TodoItem(title: "New", listId: list.id)
+        let menu = withDependencies {
+            $0.continuousClock = clock
+        } operation: {
+            MenuController(mutate: { _ in Data() }, bridge: { _ in }, lan: { _ in }, login: { $0 }, enabled: false)
+        }
+        var snapshot = DocumentSnapshot()
+        snapshot.lists[list.id] = list
+        snapshot.todos = [old.id: old, new.id: new]
+        menu.update(snapshot, heads: Data())
+        menu.store.send(.wrote(.delete(old.id), false))
+        menu.store.send(.todos(.element(id: new.id, action: .delete)))
+        #expect(await menu.finishPendingEdits())
     }
 
     @Test func diagnosticsExcludeContent() {

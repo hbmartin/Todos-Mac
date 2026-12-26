@@ -8,28 +8,36 @@ import TodoModel
     let store: StoreOf<Todos>
 
     public init(
+        currentRow: @escaping @Sendable (String) -> (TodoItem, Data)? = { _ in nil },
         mutate: @escaping TodoStoreClient, bridge: @escaping BridgeClient,
         lan: @escaping LANSyncClient, login: @escaping LoginItemClient, enabled: Bool
     ) {
         store = Store(initialState: Todos.State(login: enabled)) {
-            Todos(mutate: mutate, bridge: bridge, lan: lan, login: login)
+            Todos(currentRow: currentRow, mutate: mutate, bridge: bridge, lan: lan, login: login)
         }
     }
 
     public func update(_ snapshot: DocumentSnapshot, heads: Data) { store.send(.snapshot(snapshot, heads)) }
     public func update(_ status: BridgeStatus) { store.send(.status(status)) }
     public func update(_ status: NetworkStatus) { store.send(.network(status)) }
-    public var hasPendingDeletes: Bool { !store.removing.isEmpty }
 
-    public func finishDeletes() async -> Bool {
-        for id in store.removing.keys { store.send(.expire(id)) }
-        for await pending in store.publisher.removing.values {
-            if pending.isEmpty { break }
+    public func finishPendingEdits() async -> Bool {
+        let adding = store.adding
+        let deletes = Set(store.removing.keys)
+        for id in deletes { store.send(.expire(id)) }
+        for todo in store.todos {
+            for (field, draft) in todo.drafts where !draft.saving {
+                store.send(.todos(.element(id: todo.id, action: .commit(field))))
+            }
         }
-        return !store.failedWrites.contains {
-            if case .delete = $0 { return true }
+        // Wait through in-flight saves, including a second save if typing continued.
+        for await _ in store.publisher.savingEdits.first(where: { !$0 }).values {}
+        let failedDelete = store.failedWrites.contains {
+            if case .delete(let id) = $0 { return deletes.contains(id) }
             return false
         }
+        let failedAdd = adding && store.failedAdd != nil
+        return !failedDelete && !failedAdd && !store.todos.contains { !$0.drafts.isEmpty }
     }
 
     public func report(_ error: Error) { store.send(.failure(error.localizedDescription)) }
@@ -37,6 +45,7 @@ import TodoModel
 
 public struct AppView: View {
     @Bindable private var store: StoreOf<Todos>
+    @FocusState private var quickAddFocused: Bool
     @State private var settings = false
     @State private var issuingLink = false
     @State private var revoking: PairedDevice?
@@ -132,9 +141,13 @@ public struct AppView: View {
                     ForEach(Filter.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                 }.pickerStyle(.segmented).labelsHidden()
                 HStack {
-                    TextField("Add a reminder", text: $store.quickAdd).disabled(store.adding).onSubmit {
-                        store.send(.addTodoButtonTapped)
-                    }
+                    TextField("Add a reminder", text: $store.quickAdd)
+                        .focused($quickAddFocused)
+                        .disabled(store.adding)
+                        .onSubmit { store.send(.addTodoButtonTapped) }
+                        .onChange(of: store.adding) { _, adding in
+                            if !adding { quickAddFocused = true }
+                        }
                     Button(store.failedAdd == nil ? "Add" : "Retry") { store.send(.addTodoButtonTapped) }.disabled(store.adding || store.quickAdd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
                 if let failed = store.failedAdd {

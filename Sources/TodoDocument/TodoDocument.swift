@@ -34,6 +34,7 @@ public final class TodoDocument: Sendable {
     // Clients may inspect or fork the live document, but only its owner publishes changes.
     public struct Reader: Sendable {
         fileprivate let source: TodoDocument
+        public func isCurrent(_ heads: Data) -> Bool { source.raw.heads() == heads.heads() }
         public func snapshot() throws -> DocumentSnapshot { try source.snapshot() }
         public func snapshots() -> AsyncThrowingStream<DocumentSnapshot, Error> { source.snapshots() }
         public func revisions() -> AsyncThrowingStream<(DocumentSnapshot, Data), Error> {
