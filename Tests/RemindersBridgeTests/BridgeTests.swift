@@ -528,7 +528,8 @@ import TodoModel
         if siblings == 0 { try await bridge.pass() }
         bridge.toggles["inbox"] = false
         try await bridge.pass()
-        bridge.approvedUnlink = try #require(bridge.status.unlinkReview)
+        let approval = try #require(bridge.status.unlinkReview)
+        bridge.approvedUnlink = approval
         try await bridge.pass()
         #expect(try document.snapshot().lists[work]?.name == "Work")
         #expect(try document.snapshot().todos[item.id]?.listId == work)
@@ -584,7 +585,8 @@ import TodoModel
             #expect(bridge.status.unlinkReview?.unavailable == false)
             #expect(try document.snapshot().todos[item.id] != nil)
         }
-        bridge.approvedUnlink = try #require(bridge.status.unlinkReview)
+        let approval = try #require(bridge.status.unlinkReview)
+        bridge.approvedUnlink = approval
         try await bridge.pass()
         #expect(try document.snapshot().lists.isEmpty)
     }

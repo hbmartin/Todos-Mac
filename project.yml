@@ -15,7 +15,8 @@ targets:
       base:
         PRODUCT_NAME: Todos Sync
         PRODUCT_BUNDLE_IDENTIFIER: com.hbmartin.TodosSync
-        SWIFT_VERSION: "5.0"
+        SWIFT_VERSION: "6.0"
+        SWIFT_TREAT_WARNINGS_AS_ERRORS: YES
         CODE_SIGN_STYLE: Automatic
         CODE_SIGN_IDENTITY: Apple Development
         ENABLE_APP_SANDBOX: NO
