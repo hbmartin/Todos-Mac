@@ -5,6 +5,7 @@ import TodoDocument
 import TodoModel
 
 struct Shadow: Codable {
+    var lastSuccess: Date?
     var snapshot = DocumentSnapshot()
     var heads = Data()
     var calendars: [String: String] = [:]
@@ -42,6 +43,8 @@ public struct BridgeStatus: Equatable, Sendable {
     public var lists: [AppleList] = []
     public var enabled: Set<String> = []
     public var held = 0
+    public var deletionPreview: [String] = []
+    public var pendingWrites: Int?
     public var lastSync: Date?
     public var error: String?
     public init() {}
@@ -58,7 +61,6 @@ public struct BridgeStatus: Equatable, Sendable {
     var scheduled = false
     private var historyOnly = true
     var toggles: [String: Bool] = [:]
-    private var rejectionUntil = Date.distantPast
     var heldPlan: Plan?
     var heldItems = Set<String>()
     var decision: Bool?
@@ -94,6 +96,7 @@ public struct BridgeStatus: Equatable, Sendable {
         self.store = store
         self.publish = publish
         shadow = try store.load()
+        status.lastSync = shadow.lastSuccess
     }
 
     public func start() {
@@ -138,13 +141,13 @@ public struct BridgeStatus: Equatable, Sendable {
 
     private func failure(_ error: Error) {
         status.healthy = false
-        rejectionUntil = .distantPast
+        status.pendingWrites = nil
         if case BridgeError.access = error {
             status.error = "Allow full Reminders access in Privacy & Security, then refresh."
         } else if case BridgeError.incompleteSnapshot = error {
             status.error = "Reminders unavailable. Restore access or disable unavailable lists to resume sync."
         } else {
-            status.error = String(describing: error)
+            status.error = "Sync paused. Check Reminders and available disk space, then refresh. " + error.localizedDescription
         }
         changed(status)
     }
@@ -336,13 +339,25 @@ public struct BridgeStatus: Equatable, Sendable {
                     plan.deleteLists.contains(item.listId) || plan.deleteTodos.contains(item.id)
                         ? ids[item.id] : nil
                 })
-            guard let decision, affected == heldItems, heldPlan?.deleteLists == plan.deleteLists,
+            let deletedCalendars = Set(plan.deleteLists.compactMap { shadow.calendars[$0] })
+            let listNames = Dictionary(uniqueKeysWithValues: calendars.map { ($0.id, $0.name) })
+            let lists = deletedCalendars.compactMap { listNames[$0] }.sorted().map { "Entire list · " + $0 }
+            let rows = reminders.compactMap { reminder -> String? in
+                let item = reminder.item
+                guard affected.contains(reminder.identifier) || deletedCalendars.contains(item.listId) else { return nil }
+                return (listNames[item.listId] ?? "List") + " · " + (item.title.isEmpty ? "Untitled" : item.title)
+            }.sorted()
+            let preview = lists + rows
+            guard let decision, affected == heldItems, status.deletionPreview == preview, heldPlan?.deleteLists == plan.deleteLists,
                 heldPlan?.deleteTodos == plan.deleteTodos, heldPlan?.deletionCount == plan.deletionCount
             else {
                 heldItems = affected
                 heldPlan = plan
                 status.healthy = false
                 status.held = plan.deletionCount
+                status.deletionPreview = preview
+                status.pendingWrites = nil
+                status.error = nil
                 changed(status)
                 return
             }
@@ -360,6 +375,7 @@ public struct BridgeStatus: Equatable, Sendable {
         }
         heldPlan = nil
         status.held = 0
+        status.deletionPreview = []
         if !plan.mergeTitles.isEmpty || !plan.mergeNotes.isEmpty {
             let historical = try document.fork(at: shadow.heads)
             let base = try historical.snapshot()
@@ -439,17 +455,25 @@ public struct BridgeStatus: Equatable, Sendable {
         }
         shadow.existingItems = shadow.existingItems.filter { shadow.pending[$0.key] != nil }
         shadow.existingLists = shadow.existingLists.filter { shadow.pendingLists[$0.key] != nil }
-        try store.save(shadow)
         status.enabled = Set(shadow.calendars.values)
         status.lists = try gateway.calendars()
-        status.lastSync = Date()
-        status.healthy = retry.errors.isEmpty && retry.items.isEmpty && retry.lists.isEmpty
-            && shadow.pending.isEmpty && shadow.pendingLists.isEmpty && shadow.unlinking.isEmpty
-        if let first = retry.errors.first {
-            status.error = "Reminders rejected \(retry.errors.count) change(s), retrying: " + first
-            rejectionUntil = Date().addingTimeInterval(30)
-        } else if Date() >= rejectionUntil {
+        let pendingItems = retry.items.union(retry.ambiguous).union(shadow.pending.keys)
+        let pendingLists = retry.lists.union(shadow.pendingLists.keys)
+        let pending = pendingItems.count + pendingLists.count
+        let healthy = retry.errors.isEmpty && pending == 0 && shadow.unlinking.isEmpty
+        var committed = shadow
+        if healthy { committed.lastSuccess = Date() }
+        try store.save(committed)
+        shadow = committed
+        status.lastSync = shadow.lastSuccess
+        status.healthy = healthy
+        status.pendingWrites = pending
+        if healthy {
             status.error = nil
+        } else if !retry.ambiguous.isEmpty {
+            status.error = "Multiple reminders match an interrupted save. Resolve duplicates in Reminders, then refresh."
+        } else {
+            status.error = "Check that the list is writable, then refresh. " + (retry.errors.first ?? "")
         }
         changed(status)
     }

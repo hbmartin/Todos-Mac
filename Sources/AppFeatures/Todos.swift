@@ -1,5 +1,6 @@
 import ComposableArchitecture
 import Foundation
+import LANSync
 import RemindersBridge
 import TodoModel
 
@@ -17,7 +18,7 @@ enum Filter: String, CaseIterable, Hashable {
     }
 }
 
-public typealias TodoStoreClient = @MainActor @Sendable (Mutation) async throws -> Void
+public typealias TodoStoreClient = @MainActor @Sendable (Mutation) async throws -> Data
 public enum BridgeCommand: Sendable {
     case access, disk, refresh
     case toggle(String, Bool)
@@ -33,32 +34,61 @@ public typealias LoginItemClient = @MainActor @Sendable (Bool) async throws -> B
 
 @Reducer
 struct Todos {
+    enum Deletion: Sendable { case undoable, saving }
+
     @ObservableState
     struct State: Equatable {
         var filter: Filter = .all
         var selection = ""
         var quickAdd = ""
+        var adding = false
+        var failedAdd: TodoItem?
+        var failedWrites: [Mutation] = []
+        var removing: [String: Deletion] = [:]
         var lists: [TodoList] = []
         var todos: IdentifiedArrayOf<Todo.State> = []
         var bridge = BridgeStatus()
-        var peers = 0
-        var devices: [String] = []
-        var pairing: String?
-        var storageFailure: String?
-        var networkMessage: String?
+        var network: NetworkStatus?
         var login = false
         var error: String?
 
+        // Only allow known fields. Failure messages can contain reminder text or file paths.
+        var diagnostics: String {
+            let mode = bridge.mode.hasPrefix("EventKit-only") ? "EventKit-only" :
+                (bridge.mode == "Waiting for access" ? "Waiting for access" : "Transaction watching")
+            let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
+            return [
+                "Todos Sync " + version,
+                "Automerge Repo v1 · " + NetworkStatus.capabilities.joined(separator: ", "),
+                "Listening port " + (network?.port.map(String.init) ?? "unavailable"),
+                network?.message == nil ? nil : "LAN warning",
+                network?.storageFailure == nil ? nil : "Checkpoint failed",
+                mode, bridge.healthy ? "Bridge healthy" : "Bridge needs attention",
+                "Last successful Reminders sync " + (bridge.lastSync?.ISO8601Format() ?? "never"),
+                "Pending Apple writes " + (bridge.pendingWrites.map(String.init) ?? "unknown"),
+                bridge.held > 0 ? "Deletion review pending" : nil,
+                bridge.error == nil ? nil : "Reminders error",
+                error == nil && failedAdd == nil ? nil : "Action failed",
+                bridge.fallbackReason,
+            ].compactMap { $0 }.joined(separator: "\n")
+        }
+
         var filteredTodos: IdentifiedArrayOf<Todo.State> {
-            todos.filter { $0.item.listId == selection && filter.includes(isComplete: $0.item.completed) }
+            todos.filter { removing[$0.id] == nil && $0.item.listId == selection && filter.includes(isComplete: $0.item.completed) }
         }
     }
 
     enum Action: BindableAction, Sendable {
         case binding(BindingAction<State>)
-        case snapshot(DocumentSnapshot)
+        case snapshot(DocumentSnapshot, Data = Data())
+        case retry(Mutation)
+        case wrote(Mutation, Bool)
+        case added(TodoItem?)
+        case savedText(String, TextFieldKind, String, Data?)
+        case undo(String)
+        case expire(String)
         case status(BridgeStatus)
-        case network(Int, [String], String?, String?, String?)
+        case network(NetworkStatus)
         case addTodoButtonTapped
         case sortCompletedTodos
         case todos(IdentifiedActionOf<Todo>)
@@ -78,10 +108,11 @@ struct Todos {
     private enum CancelID { case todoCompletion }
 
     func write(_ mutation: Mutation) -> Effect<Action> {
-        .run { _ in
-            try await mutate(mutation)
-        } catch: { error, send in
-            await send(.failure(error.localizedDescription))
+        .run { send in
+            _ = try await mutate(mutation)
+            await send(.wrote(mutation, true))
+        } catch: { _, send in
+            await send(.wrote(mutation, false))
         }
     }
 
@@ -89,16 +120,17 @@ struct Todos {
         BindingReducer()
         Reduce { state, action in
             switch action {
-            case .snapshot(let snapshot):
+            case .snapshot(let snapshot, let heads):
                 state.lists = snapshot.lists.values.sorted { $0.name < $1.name }
                 if snapshot.lists[state.selection] == nil { state.selection = state.lists.first?.id ?? "" }
                 let first = state.todos.isEmpty
                 var sort = false
+                state.failedWrites.removeAll { snapshot.todos[$0.target] == nil }
                 state.todos.removeAll { snapshot.todos[$0.id] == nil }
                 for item in snapshot.todos.values.sorted(by: { $0.createdAt > $1.createdAt }) {
                     let old = state.todos[id: item.id]
                     if old?.item.completed != item.completed { sort = true }
-                    state.todos[id: item.id] = Todo.State(item: item, draft: old?.draft)
+                    state.todos[id: item.id] = Todo.State(item: item, heads: heads, drafts: old?.drafts ?? [:])
                 }
                 if first {
                     state.todos.sort { $1.item.completed && !$0.item.completed }
@@ -107,37 +139,95 @@ struct Todos {
                 }
             case .addTodoButtonTapped:
                 let title = state.quickAdd.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !title.isEmpty, state.lists.contains(where: { $0.id == state.selection }) else { return .none }
-                state.quickAdd = ""
-                return write(
-                    .add(TodoItem(id: uuid().uuidString.lowercased(), title: title, listId: state.selection)))
+                guard !state.adding, !title.isEmpty, state.lists.contains(where: { $0.id == state.selection }) else { return .none }
+                state.adding = true
+                let item = state.failedAdd ?? TodoItem(
+                    id: uuid().uuidString.lowercased(), title: title, listId: state.selection)
+                return .run { send in
+                    _ = try await mutate(.add(item))
+                    await send(.added(nil))
+                } catch: { _, send in
+                    await send(.added(item))
+                }
+            case .retry(let mutation):
+                guard state.failedWrites.contains(mutation) else { return .none }
+                state.failedWrites.removeAll { $0 == mutation }
+                if case .delete(let id) = mutation { state.removing[id] = .saving }
+                return write(mutation)
+            case .wrote(let mutation, let success):
+                if case .delete(let id) = mutation { state.removing[id] = nil }
+                state.failedWrites.removeAll { $0.target == mutation.target && $0.operation == mutation.operation }
+                if !success, state.todos[id: mutation.target] != nil {
+                    state.failedWrites.append(mutation)
+                }
+            case .added(let failed):
+                state.adding = false
+                state.failedAdd = failed
+                if failed == nil { state.quickAdd = "" }
+            case .savedText(let id, let field, let value, let heads):
+                guard var draft = state.todos[id: id]?.drafts[field] else { return .none }
+                draft.saving = false
+                guard let heads else {
+                    draft.failed = true
+                    state.todos[id: id]?.drafts[field] = draft
+                    return .none
+                }
+                if draft.value == value {
+                    state.todos[id: id]?.drafts[field] = nil
+                } else {
+                    // Continue typing from the saved branch, before merging concurrent peer edits.
+                    draft.base = heads
+                    state.todos[id: id]?.drafts[field] = draft
+                    return .send(.todos(.element(id: id, action: .commit(field))))
+                }
+            case .undo(let id):
+                guard state.removing[id] == .undoable else { return .none }
+                state.removing[id] = nil
+                return .cancel(id: id)
+            case .expire(let id):
+                guard state.removing[id] == .undoable else { return .none }
+                state.removing[id] = .saving
+                return .merge(.cancel(id: id), write(.delete(id)))
             case .sortCompletedTodos:
                 state.todos.sort { $1.item.completed && !$0.item.completed }
             case .todos(.element(let id, let action)):
                 switch action {
-                case .title: break
-                case .commit(let title): return write(.title(id, title))
+                case .edit: break
+                case .commit(let field):
+                    guard let draft = state.todos[id: id]?.drafts[field], !draft.saving else { return .none }
+                    state.todos[id: id]?.drafts[field]?.saving = true
+                    state.todos[id: id]?.drafts[field]?.failed = false
+                    return .run { send in
+                        let heads = try await mutate(.text(id, field, draft.value, draft.base))
+                        await send(.savedText(id, field, draft.value, heads))
+                    } catch: { _, send in
+                        await send(.savedText(id, field, draft.value, nil))
+                    }
+                case .move(let list): return write(.move(id, list))
                 case .complete(let done): return .merge(write(.complete(id, done)), delayedSort())
                 case .priority(let value): return write(.priority(id, value))
                 case .due(let value): return write(.due(id, value))
-                case .delete: return write(.delete(id))
+                case .delete:
+                    guard state.removing[id] == nil else { return .none }
+                    state.removing[id] = .undoable
+                    return .run { send in
+                        try await clock.sleep(for: .seconds(6))
+                        await send(.expire(id))
+                    }.cancellable(id: id)
                 }
             case .bridge(let command):
-                return .run { _ in
+                return .run { send in
                     try await bridge(command)
+                    await send(.failure(nil))
                 } catch: { error, send in
                     await send(.failure(error.localizedDescription))
                 }
             case .status(let status): state.bridge = status
-            case .network(let peers, let devices, let pairing, let message, let storageFailure):
-                state.storageFailure = storageFailure
-                state.pairing = pairing
-                state.networkMessage = message
-                state.peers = peers
-                state.devices = devices
+            case .network(let status): state.network = status
             case .lan(let command):
-                return .run { _ in
+                return .run { send in
                     try await lan(command)
+                    await send(.failure(nil))
                 } catch: { error, send in
                     await send(.failure(error.localizedDescription))
                 }
@@ -147,8 +237,11 @@ struct Todos {
                 } catch: { error, send in
                     await send(.failure(error.localizedDescription))
                 }
-            case .loginChanged(let value): state.login = value
+            case .loginChanged(let value):
+                state.login = value
+                state.error = nil
             case .failure(let message): state.error = message
+            case .binding(\.quickAdd): state.failedAdd = nil
             case .binding: break
             }
             return .none

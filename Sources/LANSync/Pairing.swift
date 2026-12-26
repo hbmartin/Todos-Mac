@@ -91,6 +91,7 @@ public final class PairingStore: @unchecked Sendable {
         var version = 2
         var active: [String: String] = [:]
         var revoked: Set<String> = []
+        var lastSeen: [String: Date]?
 
         func validate() throws {
             let hashes = Set(active.values)
@@ -124,6 +125,24 @@ public final class PairingStore: @unchecked Sendable {
         try records.validate()
     }
 
+    func devices(connected: Set<String>) -> [PairedDevice] {
+        lock.withLock {
+            records.active.keys.sorted().map {
+                PairedDevice(id: $0, connected: connected.contains($0), lastSeen: records.lastSeen?[$0])
+            }
+        }
+    }
+
+    func seen(_ id: String) {
+        lock.withLock {
+            guard let file, records.active[id] != nil else { return }
+            if records.lastSeen == nil { records.lastSeen = [:] }
+            records.lastSeen?[id] = Date()
+            // Best effort metadata. Never make sync depend on updating the display timestamp.
+            try? JSONEncoder().encode(records).write(to: file, options: .atomic)
+        }
+    }
+
     func issue(name: String = "CLI") throws -> String {
         let token = SymmetricKey(size: .bits256).withUnsafeBytes { hex($0) }
         let label = name.prefix(40).filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
@@ -141,6 +160,7 @@ public final class PairingStore: @unchecked Sendable {
                 updated.active[id] = hash
             } else if let retired = updated.active.removeValue(forKey: id) {
                 updated.revoked.insert(retired)
+                updated.lastSeen?[id] = nil
             } else {
                 return
             }

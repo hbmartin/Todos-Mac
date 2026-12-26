@@ -8,7 +8,7 @@ A macOS 15+ menu bar app that bridges selected Apple Reminders lists to a single
 2. Copy `Config/Local.xcconfig.example` to `Config/Local.xcconfig` and set your Apple Development team ID. This file stays local.
 3. Run `xcodegen generate` at the repository root, open `TodosSync.xcodeproj` and run the TodosSync scheme with Apple Development signing. Use a consistent signing identity so macOS retains permission grants.
 4. Open the checklist menu and choose **Allow Reminders**. Enable the lists to sync. The first import includes incomplete reminders. A completed reminder joins if modified after linking.
-5. Use the gear to manage lists, pairing and launch at login. For transaction watching, grant Todos Sync Full Disk Access in System Settings, relaunch and check the mode. **Copy diagnostics** includes detected table and column names or the access error. EventKit-only mode uses change notifications and a periodic full diff.
+5. Use the gear to manage lists, pairing and launch at login. For transaction watching, grant Todos Sync Full Disk Access in System Settings, relaunch and check the mode. **Copy diagnostics** includes the app version, protocol capabilities, listening port, bridge mode, pending writes and last successful Reminders sync. EventKit-only mode uses change notifications and a periodic full diff.
 
 All Apple reads and writes use EventKit. The non-sandboxed app opens the private databases read-only to check history. It stores the repo, checkpoint, selected calendars, shadow and pending creates under `~/Library/Application Support/com.hbmartin.TodosSync`. The signing key for LAN TLS lives in Keychain.
 
@@ -18,7 +18,7 @@ Disabling a list removes it from the shared document and leaves the Apple list i
 
 ## Pair a JVM peer
 
-Allow Local Network access. In the gear menu choose **Pair device**. Select the Mac from the peer’s discovery list and enter the six-digit PIN. The window closes after two minutes, three incorrect proofs, Cancel, or success.
+Allow Local Network access. In the gear menu choose **Pair Android device**. Select the Mac from the peer’s discovery list and enter the six-digit PIN. The window closes after two minutes, three incorrect proofs, Cancel, or success.
 
 For Tailscale, run `"$peer" pin mac-hostname Pixel-8` to supply the address and device label directly. Add `:port` to the hostname if needed. The Mac listens on TCP 47321 by default. Set `TODOS_PORT` or run `defaults write com.hbmartin.TodosSync SyncPort -int 47322` before launch to override it. If the port is busy the menu shows the fallback port.
 

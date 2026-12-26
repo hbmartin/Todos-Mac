@@ -1,4 +1,5 @@
 import ComposableArchitecture
+import LANSync
 import RemindersBridge
 import SwiftUI
 import TodoModel
@@ -15,11 +16,22 @@ import TodoModel
         }
     }
 
-    public func update(_ snapshot: DocumentSnapshot) { store.send(.snapshot(snapshot)) }
+    public func update(_ snapshot: DocumentSnapshot, heads: Data) { store.send(.snapshot(snapshot, heads)) }
     public func update(_ status: BridgeStatus) { store.send(.status(status)) }
-    public func update(peers: Int, devices: [String], pairing: String?, message: String?, storageFailure: String?) {
-        store.send(.network(peers, devices, pairing, message, storageFailure))
+    public func update(_ status: NetworkStatus) { store.send(.network(status)) }
+    public var hasPendingDeletes: Bool { !store.removing.isEmpty }
+
+    public func finishDeletes() async -> Bool {
+        for id in store.removing.keys { store.send(.expire(id)) }
+        for await pending in store.publisher.removing.values {
+            if pending.isEmpty { break }
+        }
+        return !store.failedWrites.contains {
+            if case .delete = $0 { return true }
+            return false
+        }
     }
+
     public func report(_ error: Error) { store.send(.failure(error.localizedDescription)) }
 }
 
@@ -27,7 +39,8 @@ public struct AppView: View {
     @Bindable private var store: StoreOf<Todos>
     @State private var settings = false
     @State private var issuingLink = false
-    @State private var revoking: String?
+    @State private var revoking: PairedDevice?
+    @State private var addresses: [ManualAddress] = []
 
     public init(_ controller: MenuController) { store = controller.store }
 
@@ -36,27 +49,27 @@ public struct AppView: View {
             HStack {
                 Text("Todos Sync").font(.headline)
                 Spacer()
-                Text("\(store.peers) peers").foregroundStyle(.secondary)
+                Text(store.network?.port.map { "Port " + String($0) } ?? "Not listening")
+                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 Button {
                     store.send(.bridge(.refresh))
                 } label: {
                     Image(systemName: "arrow.clockwise")
-                }
+                }.help("Refresh Apple Reminders").accessibilityLabel("Refresh Apple Reminders")
                 Button {
                     settings.toggle()
                 } label: {
                     Image(systemName: "gearshape")
-                }
+                }.help("Toggle settings").accessibilityLabel("Toggle settings")
             }
-            Text(store.bridge.healthy ? "Reminders healthy" : "Reminders needs attention").font(.caption)
-            Text(store.bridge.mode).font(.caption).fixedSize(horizontal: false, vertical: true)
-            if let date = store.bridge.lastSync {
-                Text("Last sync \(date.formatted())").font(.caption).foregroundStyle(.secondary)
-            }
-            if let message = store.networkMessage {
+            let connected = store.network?.devices.filter(\.connected).map(\.name) ?? []
+            Label(connected.isEmpty ? "No devices connected" : "Connected · " + connected.joined(separator: ", "),
+                systemImage: "network").font(.caption).lineLimit(2)
+            remindersStatus
+            if let message = store.network?.message {
                 Text(message).foregroundStyle(.orange).textSelection(.enabled)
             }
-            if let error = store.storageFailure {
+            if let error = store.network?.storageFailure {
                 Text(error).foregroundStyle(.red).textSelection(.enabled)
             }
             if let error = store.bridge.error {
@@ -67,9 +80,45 @@ public struct AppView: View {
             }
             if store.bridge.held > 0 {
                 Text("Delete \(store.bridge.held) reminders from Apple Reminders?")
+                ScrollView {
+                    LazyVStack(alignment: .leading) {
+                        ForEach(store.bridge.deletionPreview.indices, id: \.self) { index in
+                            Text(store.bridge.deletionPreview[index]).font(.caption)
+                        }
+                    }
+                }.frame(maxHeight: 110)
                 HStack {
                     Button("Restore") { store.send(.bridge(.resolve(false))) }
                     Button("Apply", role: .destructive) { store.send(.bridge(.resolve(true))) }
+                }
+            }
+            ForEach(Array(store.failedWrites.enumerated()), id: \.offset) { _, mutation in
+                if let todo = store.todos[id: mutation.target] {
+                    HStack {
+                        Text("Couldn’t \(mutation.operation) “\(todo.item.title)”").lineLimit(1)
+                        Button("Retry") { store.send(.retry(mutation)) }
+                    }
+                }
+            }
+            ForEach(store.todos.filter { $0.drafts.values.contains(where: \.failed) }) { todo in
+                ForEach([TextFieldKind.title, .notes], id: \.self) { field in
+                    if todo.drafts[field]?.failed == true {
+                        HStack {
+                            Text("Couldn’t save \(field == .title ? "title" : "notes") for “\(todo.item.title)”").lineLimit(1)
+                            Button("Retry") { store.send(.todos(.element(id: todo.id, action: .commit(field)))) }
+                        }
+                    }
+                }
+            }
+            ForEach(store.removing.keys.sorted(), id: \.self) { id in
+                if let todo = store.todos[id: id] {
+                    HStack {
+                        Text("Deleting “\(todo.item.title)”").lineLimit(1)
+                        Spacer()
+                        if store.removing[id] == .undoable {
+                            Button("Undo") { store.send(.undo(id)) }
+                        }
+                    }
                 }
             }
             Divider()
@@ -83,45 +132,92 @@ public struct AppView: View {
                     ForEach(Filter.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                 }.pickerStyle(.segmented).labelsHidden()
                 HStack {
-                    TextField("Add a reminder", text: $store.quickAdd).onSubmit {
+                    TextField("Add a reminder", text: $store.quickAdd).disabled(store.adding).onSubmit {
                         store.send(.addTodoButtonTapped)
                     }
-                    Button("Add") { store.send(.addTodoButtonTapped) }.disabled(store.quickAdd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button(store.failedAdd == nil ? "Add" : "Retry") { store.send(.addTodoButtonTapped) }.disabled(store.adding || store.quickAdd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                if let failed = store.failedAdd {
+                    if let list = store.lists.first(where: { $0.id == failed.listId }) {
+                        Text("Couldn’t add to \(list.name). Retry saves to that list.").foregroundStyle(.red)
+                    } else {
+                        Text("The original list is unavailable. Edit the draft to use the selected list.").foregroundStyle(.red)
+                    }
                 }
                 List {
                     let visible = store.filteredTodos
                     ForEach(store.scope(\.todos, action: \.todos).filter { visible[id: $0.id] != nil }) {
-                        TodoView(store: $0)
+                        TodoView(store: $0, lists: store.lists)
                     }
-                }.frame(height: 330)
+                }.frame(minHeight: 140, idealHeight: 330, maxHeight: 330)
             }
             HStack {
                 Button("Copy diagnostics") {
-                    // Error descriptions may include user data and filesystem paths.
-                    let mode = store.bridge.mode.hasPrefix("EventKit-only") ? "EventKit-only" :
-                        (store.bridge.mode == "Waiting for access" ? "Waiting for access" : "Transaction watching")
-                    copy([
-                        mode, store.bridge.healthy ? "Bridge healthy" : "Bridge needs attention",
-                        store.bridge.held > 0 ? "Deletion review pending" : nil,
-                        store.bridge.error == nil ? nil : "Reminders error",
-                        store.error == nil ? nil : "Action failed",
-                        store.storageFailure == nil ? nil : "Checkpoint failed",
-                        store.networkMessage == nil ? "LAN ready" : "LAN warning",
-                        store.bridge.fallbackReason,
-                    ].compactMap { $0 }.joined(separator: "\n"))
+                    copy(store.state.diagnostics)
                 }
                 Spacer()
                 Button("Quit") { NSApp.terminate(nil) }.keyboardShortcut("q")
             }
-        }.padding().frame(width: 430)
+        }.padding().frame(width: 460)
+        .task(id: store.network?.pin) {
+            guard store.network?.pin != nil else { addresses = []; return }
+            while !Task.isCancelled, let port = store.network?.port {
+                addresses = ManualAddress.current(port: port)
+                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            }
+        }
+    }
+
+    private var remindersStatus: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(store.bridge.healthy ? "Apple Reminders up to date" : "Apple Reminders needs attention")
+                .font(.subheadline.bold())
+            let last = store.bridge.lastSync?.formatted(date: .abbreviated, time: .standard) ?? "Never"
+            Text("Last successful Reminders sync · \(last)")
+            if let count = store.bridge.pendingWrites, count > 0 {
+                Text("\(count) pending Apple writes · Retrying automatically").foregroundStyle(.orange)
+            }
+        }.font(.caption)
+    }
+
+    @ViewBuilder private var pairingControls: some View {
+        if let network = store.network, let pin = network.pin {
+            GroupBox {
+                VStack(spacing: 8) {
+                    Text("Pair Android device").font(.headline)
+                    Text(String(pin.prefix(3)) + " " + pin.suffix(3))
+                        .font(.system(size: 30, weight: .medium, design: .monospaced))
+                        .accessibilityLabel(pin.map(String.init).joined(separator: " "))
+                    Text(String(format: "Expires in %d:%02d", network.seconds / 60, network.seconds % 60))
+                        .monospacedDigit().foregroundStyle(.secondary)
+                    ForEach(addresses, id: \.self) { endpoint in
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text(endpoint.network).font(.caption).foregroundStyle(.secondary)
+                                Text(endpoint.address).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer()
+                            Button("Copy address") { copy(endpoint.address) }
+                                .accessibilityLabel("Copy \(endpoint.network) address \(endpoint.address)")
+                        }
+                    }
+                    Button("Cancel") { store.send(.lan(.cancel)) }
+                }.padding(6).frame(maxWidth: .infinity)
+            }
+        } else {
+            Button("Pair Android device") { store.send(.lan(.pair)) }.disabled(store.network?.port == nil)
+        }
     }
 
     private var controls: some View {
         VStack(alignment: .leading, spacing: 10) {
+            pairingControls
+            Divider()
             HStack {
                 Button("Allow Reminders") { store.send(.bridge(.access)) }
                 Button("Full Disk Access") { store.send(.bridge(.disk)) }
             }
+            Text(store.bridge.mode).font(.caption).fixedSize(horizontal: false, vertical: true)
             Text("Optional disk access enables transaction watching. Relaunch after granting it. EventKit works without it.")
                 .font(.caption)
             Text("Sync lists").font(.headline)
@@ -138,27 +234,27 @@ public struct AppView: View {
             Toggle("Launch at login", isOn: Binding(get: { store.login }, set: { store.send(.login($0)) }))
             Text("Local Network lets paired devices find this Mac and sync shared lists.")
                 .font(.caption)
-            ForEach(store.devices, id: \.self) { device in
-                HStack {
-                    Text("Device \(device)")
-                    Spacer()
-                    Button("Revoke") { revoking = device }
+            if let devices = store.network?.devices, !devices.isEmpty {
+                Text("Paired devices").font(.headline)
+                ForEach(devices) { device in
+                    HStack {
+                        VStack(alignment: .leading) {
+                            Text(device.name + " · " + device.id.suffix(8))
+                            Text(device.connected ? "Connected" : "Offline · Last seen " +
+                                (device.lastSeen?.formatted() ?? "unknown"))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Revoke…") { revoking = device }
+                    }
                 }
-            }
-            .confirmationDialog("Revoke access for \(revoking ?? "")?", isPresented: Binding(
-                get: { revoking != nil }, set: { if !$0 { revoking = nil } }
-            ), presenting: revoking) { device in
-                Button("Revoke", role: .destructive) { store.send(.lan(.revoke(device))) }
-            } message: { _ in
-                Text("This stops future access. Copies already on the device cannot be erased.")
-            }
-            if let pairing = store.pairing {
-                HStack {
-                    Text(pairing).font(.title3.monospacedDigit())
-                    Button("Cancel") { store.send(.lan(.cancel)) }
+                .confirmationDialog("Revoke access for \(revoking?.id ?? "")?", isPresented: Binding(
+                    get: { revoking != nil }, set: { if !$0 { revoking = nil } }
+                ), presenting: revoking) { device in
+                    Button("Revoke", role: .destructive) { store.send(.lan(.revoke(device.id))) }
+                } message: { _ in
+                    Text("This stops future access. Copies already on the device cannot be erased.")
                 }
-            } else {
-                Button("Pair device") { store.send(.lan(.pair)) }
             }
             Button("Create and copy CLI pairing link…") { issuingLink = true }
                 .confirmationDialog("Create a new full-access credential?", isPresented: $issuingLink) {

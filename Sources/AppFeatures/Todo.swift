@@ -2,13 +2,51 @@ import ComposableArchitecture
 import SwiftUI
 import TodoModel
 
+public enum TextFieldKind: Hashable, Sendable { case title, notes }
+
 public enum Mutation: Equatable, Sendable {
     case add(TodoItem)
-    case title(String, String)
+    case text(String, TextFieldKind, String, Data)
+    case move(String, String)
     case complete(String, Bool)
     case priority(String, Priority)
     case due(String, DueDate?)
     case delete(String)
+
+    var target: String {
+        switch self {
+        case .add(let item): item.id
+        case .text(let id, _, _, _), .move(let id, _), .complete(let id, _),
+            .priority(let id, _), .due(let id, _), .delete(let id): id
+        }
+    }
+
+    var operation: String {
+        switch self {
+        case .add: "add"
+        case .text: "edit"
+        case .move: "move"
+        case .complete: "change completion for"
+        case .priority: "change priority for"
+        case .due: "change due date for"
+        case .delete: "delete"
+        }
+    }
+
+    public var base: Data? {
+        if case .text(_, _, _, let heads) = self { return heads }
+        return nil
+    }
+
+    public func validate(in snapshot: DocumentSnapshot) throws {
+        switch self {
+        case .add(let item):
+            guard snapshot.lists[item.listId] != nil else { throw CocoaError(.fileNoSuchFile) }
+        case .move(let id, let list):
+            guard snapshot.todos[id] != nil, snapshot.lists[list] != nil else { throw CocoaError(.fileNoSuchFile) }
+        default: break
+        }
+    }
 
     public func apply(to snapshot: inout DocumentSnapshot) {
         let id: String
@@ -17,9 +55,15 @@ public enum Mutation: Equatable, Sendable {
             guard snapshot.lists[item.listId] != nil else { return }
             snapshot.todos[item.id] = item
             return
-        case .title(let key, let title):
+        case .text(let key, let field, let value, _):
             id = key
-            snapshot.todos[id]?.title = title
+            switch field {
+            case .title: snapshot.todos[id]?.title = value
+            case .notes: snapshot.todos[id]?.notes = value
+            }
+        case .move(let key, let list):
+            id = key
+            snapshot.todos[id]?.listId = list
         case .complete(let key, let value):
             id = key
             guard snapshot.todos[id]?.completed != value else { return }
@@ -39,41 +83,44 @@ public enum Mutation: Equatable, Sendable {
     }
 }
 
+struct TextDraft: Equatable {
+    var value: String
+    var base: Data
+    var saving = false
+    var failed = false
+}
+
 @Reducer
 struct Todo {
     @ObservableState
     struct State: Equatable, Identifiable {
         var item: TodoItem
-        var draft: String?
+        var heads = Data()
+        var drafts: [TextFieldKind: TextDraft] = [:]
         var id: String { item.id }
     }
     enum Action: Sendable, Equatable {
-        case title(String)
-        case commit(String)
+        case edit(TextFieldKind, String)
+        case commit(TextFieldKind)
         case complete(Bool)
         case priority(Priority)
         case due(DueDate?)
+        case move(String)
         case delete
     }
     @Dependency(\.continuousClock) var clock
-    private enum CancelID { case title }
 
     var body: some ReducerOf<Self> {
         Reduce { state, action in
-            switch action {
-            case .title(let title):
-                state.draft = title
+            if case .edit(let field, let value) = action {
+                var draft = state.drafts[field] ?? TextDraft(value: value, base: state.heads)
+                draft.value = value
+                draft.failed = false
+                state.drafts[field] = draft
                 return .run { send in
                     try await clock.sleep(for: .milliseconds(350))
-                    await send(.commit(title))
-                }.cancellable(id: CancelID.title, cancelInFlight: true)
-            case .commit(let title):
-                state.item.title = title
-                state.draft = nil
-            case .complete(let done): state.item.completed = done
-            case .priority(let value): state.item.priority = value
-            case .due(let value): state.item.due = value
-            case .delete: break
+                    await send(.commit(field))
+                }.cancellable(id: field, cancelInFlight: true)
             }
             return .none
         }
@@ -82,6 +129,14 @@ struct Todo {
 
 struct TodoView: View {
     let store: StoreOf<Todo>
+    let lists: [TodoList]
+    @State private var details = false
+
+    private func binding(_ field: TextFieldKind) -> Binding<String> {
+        Binding(
+            get: { store.drafts[field]?.value ?? (field == .title ? store.item.title : store.item.notes) },
+            set: { store.send(.edit(field, $0)) })
+    }
     @State private var editingDate = false
     @State private var date = Date()
     @State private var timed = false
@@ -92,15 +147,24 @@ struct TodoView: View {
                 store.send(.complete(!store.item.completed))
             } label: {
                 Image(systemName: store.item.completed ? "checkmark.circle.fill" : "circle")
-            }.accessibilityLabel("Toggle completion")
-            TextField(
-                "Untitled",
-                text: Binding(
-                    get: { store.draft ?? store.item.title },
-                    set: { store.send(.title($0)) })
-            )
-            .textFieldStyle(.plain)
-            .foregroundStyle(store.item.completed ? .secondary : .primary)
+            }.accessibilityLabel("Toggle completion").help("Toggle completion")
+            TextField("Untitled", text: binding(.title))
+                .textFieldStyle(.plain)
+                .foregroundStyle(store.item.completed ? .secondary : .primary)
+            Button { details.toggle() } label: {
+                Image(systemName: "note.text")
+            }.help("Edit notes or move reminder").accessibilityLabel("Edit notes or move reminder")
+            .popover(isPresented: $details) {
+                VStack(alignment: .leading) {
+                    Text("Notes").font(.headline)
+                    TextEditor(text: binding(.notes)).frame(width: 280, height: 100)
+                    Picker("List", selection: Binding(
+                        get: { store.item.listId }, set: { store.send(.move($0)) }
+                    )) {
+                        ForEach(lists) { Text($0.name).tag($0.id) }
+                    }.disabled(!store.drafts.isEmpty)
+                }.padding()
+            }
             Button {
                 date = store.item.due?.components.date ?? Date()
                 timed = store.item.due?.components.hour != nil
@@ -111,7 +175,7 @@ struct TodoView: View {
                 } else {
                     Image(systemName: "calendar")
                 }
-            }.popover(isPresented: $editingDate) {
+            }.help("Edit due date").accessibilityLabel("Edit due date").popover(isPresented: $editingDate) {
                 VStack {
                     DatePicker(
                         "Due", selection: $date, displayedComponents: timed ? [.date, .hourAndMinute] : .date)
@@ -137,12 +201,12 @@ struct TodoView: View {
                 }
             } label: {
                 Text(["–", "!", "!!", "!!!"][store.item.priority.rawValue])
-            }.menuStyle(.borderlessButton).fixedSize().help("Priority")
+            }.menuStyle(.borderlessButton).fixedSize().help("Priority").accessibilityLabel("Priority")
             Button(role: .destructive) {
                 store.send(.delete)
             } label: {
                 Image(systemName: "trash")
-            }
+            }.help("Delete reminder").accessibilityLabel("Delete reminder").disabled(!store.drafts.isEmpty)
         }.buttonStyle(.plain)
     }
 }
