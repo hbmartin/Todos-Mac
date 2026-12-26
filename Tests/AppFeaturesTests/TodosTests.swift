@@ -263,6 +263,28 @@ import TodoModel
         #expect(menu.store.failedWrites == [.priority(item.id, .high)])
     }
 
+    @Test func unlinkWaitsForQuickAddFailure() async {
+        let menu = withDependencies {
+            $0.uuid = .incrementing
+        } operation: {
+            MenuController(mutate: { _ in
+                await Task.yield()
+                throw CocoaError(.fileWriteOutOfSpace)
+            }, bridge: { _ in }, lan: { _ in }, login: { $0 }, enabled: false)
+        }
+        var snapshot = DocumentSnapshot()
+        snapshot.lists[list.id] = list
+        menu.update(snapshot, heads: Data())
+        menu.store.send(.binding(.set(\.quickAdd, "Call")))
+        menu.store.send(.addTodoButtonTapped)
+        #expect(menu.store.adding)
+        #expect(await !menu.finishPendingEdits(in: list.id))
+        #expect(menu.store.failedAdd?.title == "Call")
+        #expect(await menu.finishPendingEdits(in: list.id))
+        menu.store.send(.addTodoButtonTapped)
+        #expect(await !menu.finishPendingEdits(in: list.id))
+    }
+
     @Test func unlinkLeavesOtherUndoActive() async {
         let other = TodoList(name: "Other")
         let first = TodoItem(title: "First", listId: list.id)
@@ -288,6 +310,39 @@ import TodoModel
         menu.store.send(.undo(second.id))
         await clock.advance(by: .seconds(7))
         #expect(writes == [.delete(first.id)])
+    }
+
+    @Test func resolvedBackupSurvivesFailedCleanupWithoutRestoring() async throws {
+        let files = FileManager.default
+        let directory = files.temporaryDirectory.appending(path: UUID().uuidString)
+        try files.createDirectory(at: directory, withIntermediateDirectories: false)
+        let url = directory.appending(path: "drafts.json")
+        defer {
+            try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+            try? files.removeItem(at: directory)
+        }
+        func makeMenu() -> MenuController {
+            MenuController(mutate: { _ in Data() }, bridge: { _ in },
+                lan: { _ in }, login: { $0 }, enabled: false)
+        }
+        let old = MenuDrafts(input: "Resolved", add: nil, text: [:])
+        try JSONEncoder().encode(old).write(to: url)
+        let menu = makeMenu()
+        menu.restoreDrafts(from: url)
+        try files.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
+        menu.store.send(.binding(.set(\.quickAdd, "")))
+        #expect(await menu.finishPendingEdits(savingDraftsTo: url))
+        #expect(files.fileExists(atPath: url.path))
+        let resumed = makeMenu()
+        resumed.restoreDrafts(from: url)
+        #expect(resumed.store.quickAdd.isEmpty)
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        let newer = MenuDrafts(input: "New draft", add: nil, text: [:])
+        try JSONEncoder().encode(newer).write(to: url)
+        let repaired = makeMenu()
+        repaired.restoreDrafts(from: url)
+        #expect(repaired.store.quickAdd == "New draft")
+        repaired.store.send(.binding(.set(\.quickAdd, "")))
     }
 
     @Test func unreadableDraftsDoNotBlockStartupOrQuit() async throws {

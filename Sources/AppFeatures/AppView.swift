@@ -1,5 +1,6 @@
 import Combine
 import ComposableArchitecture
+import CryptoKit
 import LANSync
 import RemindersBridge
 import SwiftUI
@@ -48,10 +49,24 @@ extension MenuDrafts {
     public func update(_ status: BridgeStatus) { store.send(.status(status)) }
     public func update(_ status: NetworkStatus) { store.send(.network(status)) }
 
+    private func retiredBackupKey(_ url: URL) -> String {
+        "retiredMenuDrafts." + url.standardizedFileURL.path
+    }
+
     public func restoreDrafts(from url: URL) {
         guard FileManager.default.fileExists(atPath: url.path) else { return }
         do {
             let data = try Data(contentsOf: url)
+            let key = retiredBackupKey(url)
+            if let retired = UserDefaults.standard.data(forKey: key) {
+                if retired == Data(SHA256.hash(data: data)) {
+                    if (try? FileManager.default.removeItem(at: url)) != nil {
+                        UserDefaults.standard.removeObject(forKey: key)
+                    }
+                    return
+                }
+                UserDefaults.standard.removeObject(forKey: key)
+            }
             let drafts = try JSONDecoder().decode(MenuDrafts.self, from: data)
             backup = data
             store.send(.restore(drafts))
@@ -72,6 +87,11 @@ extension MenuDrafts {
 
     private func saveDrafts(_ drafts: MenuDrafts, to url: URL) throws {
         let files = FileManager.default
+        if drafts.isEmpty, let backup {
+            // Record retirement before cleanup so even a read or removal failure
+            // cannot resurrect the exact backup this session resolved.
+            UserDefaults.standard.set(Data(SHA256.hash(data: backup)), forKey: retiredBackupKey(url))
+        }
         if files.fileExists(atPath: url.path) {
             // A backup repaired or replaced after launch has never been restored.
             let ownsFile = backup != nil && (try? Data(contentsOf: url)) == backup
@@ -90,6 +110,7 @@ extension MenuDrafts {
             try data.write(to: url, options: .atomic)
             backup = data
         }
+        UserDefaults.standard.removeObject(forKey: retiredBackupKey(url))
     }
 
     public func finishPendingEdits(
@@ -97,6 +118,7 @@ extension MenuDrafts {
         discardIfBackupFails: () -> Bool = { false }
     ) async -> Bool {
         let deletes = Set(store.removing.keys.filter { list == nil || store.todos[id: $0]?.item.listId == list })
+        let previousFailedAdd = store.adding ? nil : store.failedAdd?.id
         let writes = store.writing
         let previousFailures = store.failedWrites
         for id in deletes { store.send(.expire(id)) }
@@ -113,6 +135,7 @@ extension MenuDrafts {
         }
         if failed { return false }
         if let list {
+            if let add = store.failedAdd, add.listId == list, add.id != previousFailedAdd { return false }
             return !store.todos.contains { $0.item.listId == list && !$0.drafts.isEmpty }
         }
         let drafts = MenuDrafts(store.state)
@@ -246,6 +269,11 @@ public struct AppView: View {
             }
             Divider()
             if settings || store.lists.isEmpty {
+                if !store.adding, let add = store.failedAdd,
+                    let list = store.lists.first(where: { $0.id == add.listId }) {
+                    Text("Quick Add failed for “\(list.name)”. Close Settings to retry or clear the draft.")
+                        .foregroundStyle(.red)
+                }
                 if store.lists.isEmpty && store.hasUnsubmittedInput {
                     Text("Share a list to finish your Quick Add draft.")
                 }
