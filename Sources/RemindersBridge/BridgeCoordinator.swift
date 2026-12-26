@@ -204,6 +204,10 @@ public struct BridgeStatus: Equatable, Sendable {
     }
 
     private func failure(_ error: Error) {
+        // Keep the consent requirement, but require a fresh preview after recovery.
+        decision = nil
+        status.held = 0
+        status.deletionPreview = []
         status.healthy = false
         status.pendingWrites = nil
         if case BridgeError.access = error {

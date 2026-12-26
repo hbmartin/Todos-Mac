@@ -833,7 +833,7 @@ import TodoModel
         #expect(fake.rows.count == remaining)
     }
 
-    @Test func failedRestoreKeepsShrunkenPreview() async throws {
+    @Test(arguments: [true, false]) func failedRestoreKeepsShrunkenPreview(emptyList: Bool) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
         let document = try TodoDocument()
@@ -845,22 +845,64 @@ import TodoModel
         fake.rows = (0..<6).map { AppleItem(identifier: String($0), item: TodoItem(title: "Task", listId: "inbox")) }
         bridge.toggles["inbox"] = true
         try await bridge.pass()
-        try document.edit { $0.todos.removeAll() }
+        let inbox = try #require(bridge.documentList(for: "inbox"))
+        try document.edit {
+            if emptyList { $0.unlink(inbox) }
+            else { $0.todos.removeAll() }
+        }
         try await bridge.pass()
-        fake.rows.removeLast()
+        #expect(bridge.status.held == 6)
+        fake.rows.removeLast(emptyList ? 6 : 1)
         try await bridge.pass()
-        #expect(bridge.status.held == 5)
+        let remaining = emptyList ? 0 : 5
+        #expect(bridge.status.held == remaining)
+        #expect(bridge.status.hasDeletionReview)
         diskFull = true
         bridge.resolve(apply: false)
         await #expect(throws: CocoaError.self) { try await bridge.pass() }
         diskFull = false
         try await bridge.pass()
-        #expect(bridge.status.held == 5)
-        #expect(fake.rows.count == 5)
+        #expect(bridge.status.hasDeletionReview)
+        #expect(bridge.status.held == remaining)
+        #expect(fake.rows.count == remaining)
+        #expect(fake.lists.count == 1)
         bridge.resolve(apply: false)
         try await bridge.pass()
-        #expect(try document.snapshot().todos.count == 5)
+        #expect(try document.snapshot().todos.count == remaining)
+        #expect(try document.snapshot().lists[inbox]?.name == "Inbox")
         #expect(!bridge.status.hasDeletionReview)
+    }
+
+    @Test(arguments: [true, false]) func unavailableEmptyListHidesReview(access: Bool) async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        let document = try TodoDocument()
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: .init(url: file))
+        fake.rows = (0..<6).map { AppleItem(identifier: String($0), item: TodoItem(title: "Task", listId: "inbox")) }
+        bridge.toggles["inbox"] = true
+        try await bridge.pass()
+        let inbox = try #require(bridge.documentList(for: "inbox"))
+        try document.edit { $0.unlink(inbox) }
+        try await bridge.pass()
+        fake.rows.removeAll()
+        try await bridge.pass()
+        #expect(bridge.status.deletionPreview == ["Entire list · Inbox"])
+        let calendars = fake.lists
+        fake.access = access
+        if access { fake.lists = [] }
+        bridge.resolve(apply: true)
+        await #expect(throws: BridgeError.self) { try await bridge.pass() }
+        #expect(bridge.status.error != nil)
+        #expect(!bridge.status.hasDeletionReview)
+        fake.lists = calendars
+        fake.access = true
+        try await bridge.pass()
+        #expect(bridge.status.error == nil)
+        #expect(bridge.status.deletionPreview == ["Entire list · Inbox"])
+        #expect(fake.lists == calendars)
+        bridge.resolve(apply: false)
+        try await bridge.pass()
+        #expect(try document.snapshot().lists[inbox]?.name == "Inbox")
     }
 
     @Test func repeatedDeleteJoinsOpenPreview() async throws {
