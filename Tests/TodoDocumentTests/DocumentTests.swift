@@ -17,6 +17,18 @@ struct DocumentTests {
         #expect(DueDate(date)?.rawValue == "2026-03-08T02:30")
     }
 
+    @Test(.timeLimit(.minutes(1))) func firstRevisionWaitsForRepair() async throws {
+        let doc = try TodoDocument()
+        try doc.raw.put(obj: .ROOT, key: "schemaVersion", value: .Int(2))
+        #expect(throws: SchemaError.self) { try doc.snapshot() }
+        var revisions = doc.reader.revisions().makeAsyncIterator()
+        try await Task.sleep(for: .milliseconds(50))
+        try doc.raw.put(obj: .ROOT, key: "schemaVersion", value: .Int(1))
+        let repaired = try await revisions.next()
+        #expect(repaired?.0 == DocumentSnapshot())
+        #expect(repaired?.1 == doc.heads)
+    }
+
     @Test func recoversAfterInvalidVersion() async throws {
         let doc = try TodoDocument()
         var stream = doc.snapshots().makeAsyncIterator()
