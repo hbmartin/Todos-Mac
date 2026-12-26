@@ -47,6 +47,8 @@ public struct UnlinkReview: Equatable, Sendable {
 
 public struct BridgeStatus: Equatable, Sendable {
     public fileprivate(set) var healthy = false
+    public fileprivate(set) var remindersAuthorized = false
+    public fileprivate(set) var needsDiskAccess = false
     public var mode = "Waiting for access"
     public var diagnostics = ""
     public var fallbackReason: String? {
@@ -151,15 +153,27 @@ public struct BridgeStatus: Equatable, Sendable {
         status.lastSync = shadow.lastSuccess
     }
 
+    public func refreshPermissions() {
+        guard let eventKit = gateway as? EventKitGateway else { return }
+        let authorized = eventKit.authorized
+        let denied = watcher.diskAccessDenied
+        guard status.remindersAuthorized != authorized || status.needsDiskAccess != denied else { return }
+        start()
+    }
+
     public func start(refresh: Bool = false) {
         if refresh {
             refreshRetries = Set(unlinkRetries.keys).union(approvedLists.keys)
         }
-        if let eventKit = gateway as? EventKitGateway, !eventKit.authorized {
+        status.remindersAuthorized = (gateway as? EventKitGateway)?.authorized ?? true
+        status.needsDiskAccess = watcher.diskAccessDenied
+        if !status.remindersAuthorized {
             failure(BridgeError.access)
             return
         }
         watcher.start(gateway: gateway) { [weak self] in self?.schedule(historyOnly: true) }
+        status.mode = watcher.mode
+        changed(status)
         if jobs.isEmpty {
             jobs.append(
                 Task { [weak self] in
@@ -243,6 +257,7 @@ public struct BridgeStatus: Equatable, Sendable {
         status.healthy = false
         status.pendingWrites = nil
         if case BridgeError.access = error {
+            status.remindersAuthorized = (gateway as? EventKitGateway)?.authorized ?? false
             status.error = "Allow full Reminders access in Privacy & Security, then refresh."
         } else if case BridgeError.incompleteSnapshot = error {
             status.error = "Reminders unavailable. Restore access or disable unavailable lists to resume sync."

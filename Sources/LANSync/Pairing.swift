@@ -15,6 +15,27 @@ struct TLSIdentityStore {
     let fingerprint: String
     let generatedIdentity: Bool
 
+    // Resolve the persistent key off the repo actor. Keychain UI may wait
+    // for user input, so do this before starting the PIN window.
+    struct SigningCheck: Sendable {
+        let certificate: Data
+        let tag: Data
+
+        @concurrent func run() async throws {
+            let message = Data("Todos Sync TLS signing check".utf8)
+            guard let stored = SecCertificateCreateWithData(nil, certificate as CFData),
+                let key = try matchingKey(for: stored, tag: tag),
+                SecKeyCreateSignature(key, .ecdsaSignatureMessageX962SHA256, message as CFData, nil) != nil
+            else {
+                throw NSError(domain: "TodosSync.LAN", code: 3, userInfo: [
+                    NSLocalizedDescriptionKey: "Couldn’t sign with the Todos Sync key. Check Keychain access and try pairing again."
+                ])
+            }
+        }
+    }
+
+    let signingCheck: SigningCheck?
+
     private static func matchingKey(for certificate: SecCertificate, tag: Data) throws -> SecKey? {
         guard let publicKey = SecCertificateCopyKey(certificate),
             let expected = SecKeyCopyExternalRepresentation(publicKey, nil) as Data?
@@ -58,7 +79,7 @@ struct TLSIdentityStore {
             generatedIdentity = true
             let attributes: [CFString: Any] = [
                 kSecAttrKeyType: kSecAttrKeyTypeECSECPrimeRandom, kSecAttrKeySizeInBits: 256,
-                kSecPrivateKeyAttrs: [kSecAttrIsPermanent: !ephemeral, kSecAttrApplicationTag: tag]
+                kSecPrivateKeyAttrs: [kSecAttrIsPermanent: !ephemeral, kSecAttrApplicationTag: tag, kSecAttrLabel: "Todos Sync TLS"]
                     as [CFString: Any],
             ]
             guard let generated = SecKeyCreateRandomKey(attributes as CFDictionary, nil) else {
@@ -83,6 +104,7 @@ struct TLSIdentityStore {
         }
         guard let identity = SecIdentityCreate(nil, certificate, key) else { throw LANError.identity }
         self.identity = identity
+        signingCheck = ephemeral ? nil : SigningCheck(certificate: SecCertificateCopyData(certificate) as Data, tag: tag)
         fingerprint = hex(SHA256.hash(data: SecCertificateCopyData(certificate) as Data))
     }
 }

@@ -395,13 +395,21 @@ public struct AppView: View {
         VStack(alignment: .leading, spacing: 10) {
             pairingControls
             Divider()
-            HStack {
-                Button("Allow Reminders") { store.send(.bridge(.access)) }
-                Button("Full Disk Access") { store.send(.bridge(.disk)) }
+            if !store.bridge.remindersAuthorized || store.bridge.needsDiskAccess {
+                HStack {
+                    if !store.bridge.remindersAuthorized {
+                        Button("Allow Reminders") { store.send(.bridge(.access)) }
+                    }
+                    if store.bridge.needsDiskAccess {
+                        Button("Full Disk Access") { store.send(.bridge(.disk)) }
+                    }
+                }
             }
             Text(store.bridge.mode).font(.caption).fixedSize(horizontal: false, vertical: true)
-            Text("Optional disk access enables transaction watching. Relaunch after granting it. EventKit works without it.")
-                .font(.caption)
+            if store.bridge.needsDiskAccess {
+                Text("Optional disk access enables transaction watching. Relaunch after granting it. EventKit works without it.")
+                    .font(.caption)
+            }
             Text("Sync lists").font(.headline)
             Text("Turning off sharing leaves Apple reminders intact. Paired devices may keep shared history.")
                 .font(.caption)

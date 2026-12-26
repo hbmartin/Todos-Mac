@@ -3,8 +3,11 @@ import AutomergeRepo
 import CryptoKit
 import Foundation
 import Network
+import OSLog
 import Security
 import TodoDocument
+
+private let pairingLog = Logger(subsystem: "com.hbmartin.TodosSync", category: "Pairing")
 
 struct PendingHandshakes {
     private struct Entry {
@@ -266,6 +269,7 @@ final class WebSocketListenerProvider {
     private func upgrade(_ request: Upgrade, socket: WebSocket, id: UUID) -> Bool {
         guard sockets[id] === socket else { return false }
         if request.pairing, let current = window.current {
+            pairingLog.notice("Pairing WebSocket accepted")
             socket.windowID = current.id
             socket.write(request.response())
             return true
@@ -288,6 +292,7 @@ final class WebSocketListenerProvider {
             let key: SymmetricKey
             do { key = try attempt.verify(data, fingerprint: identity.fingerprint) }
             catch {
+                pairingLog.error("Pairing proof rejected")
                 window.reject(current.id)
                 if window.current == nil { closePairing() }
                 throw error
@@ -295,12 +300,14 @@ final class WebSocketListenerProvider {
             guard window.current?.id == attempt.windowID, let issue else { throw LANError.pairing }
             closePairing(except: id)
             let link = try issue(attempt.name)
+            pairingLog.notice("Pairing credential saved")
             guard let sealed = try AES.GCM.seal(Data(link.utf8), using: key).combined else {
                 throw LANError.pairing
             }
             close(id, sending: WebSocket.frame(sealed))
         } else {
             let attempt = try PinPairing(window: current, hello: data)
+            pairingLog.notice("Pairing challenge prepared")
             challenges[id] = attempt
             send(attempt.challenge, id: id)
         }

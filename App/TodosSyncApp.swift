@@ -23,7 +23,10 @@ private struct MenuContent: View {
     var body: some View {
         if let controller = delegate.controller {
             AppView(controller)
-                .onAppear { startupLog.notice("Main menu appeared") }
+                .onAppear {
+                    startupLog.notice("Main menu appeared")
+                    delegate.bridge?.refreshPermissions()
+                }
         } else {
             VStack {
                 Text(delegate.message).textSelection(.enabled)
@@ -35,6 +38,7 @@ private struct MenuContent: View {
 
 @MainActor final class Delegate: NSObject, NSApplicationDelegate, ObservableObject {
     private var host: RepoHost?
+    fileprivate weak var bridge: BridgeCoordinator?
     private let directory = URL.applicationSupportDirectory.appending(path: "com.hbmartin.TodosSync")
     private var draftsURL: URL { directory.appending(path: "menu-drafts.json") }
     @Published var controller: MenuController?
@@ -134,6 +138,7 @@ private struct MenuContent: View {
                 }
                 return SMAppService.mainApp.status == .enabled
             }, enabled: SMAppService.mainApp.status == .enabled)
+        self.bridge = bridge
         controller = menu
         startupLog.notice("Menu controller ready")
         // One consumer preserves rapid transitions across the actor boundary.
