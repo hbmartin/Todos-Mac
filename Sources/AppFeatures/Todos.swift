@@ -302,7 +302,15 @@ struct Todos {
                 state.login = value
                 state.error = nil
             case .failure(let message): state.error = message
-            case .binding(\.quickAdd): state.failedAdd = nil
+            case .binding(\.quickAdd):
+                let title = state.quickAdd.trimmingCharacters(in: .whitespacesAndNewlines)
+                if title.isEmpty {
+                    state.failedAdd = nil
+                } else if var item = state.failedAdd {
+                    item.title = title
+                    if !state.selection.isEmpty { item.listId = state.selection }
+                    state.failedAdd = item
+                }
             case .binding: break
             }
             return .none

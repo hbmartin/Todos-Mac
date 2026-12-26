@@ -325,6 +325,25 @@ import TodoModel
         #expect(!FileManager.default.fileExists(atPath: url.path))
     }
 
+    @Test func revisedQuickAddSurvivesAnotherQuit() async throws {
+        let url = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let failed = TodoItem(title: "Original", listId: "unavailable")
+        let menu = MenuController(mutate: { _ in Data() }, bridge: { _ in },
+            lan: { _ in }, login: { $0 }, enabled: false)
+        var snapshot = DocumentSnapshot()
+        snapshot.lists[list.id] = list
+        menu.update(snapshot, heads: Data())
+        menu.store.send(.restore(MenuDrafts(input: failed.title, add: failed, text: [:])))
+        menu.store.send(.binding(.set(\.quickAdd, " Revised ")))
+        #expect(await menu.finishPendingEdits(savingDraftsTo: url))
+        let saved = try JSONDecoder().decode(MenuDrafts.self, from: Data(contentsOf: url))
+        #expect(saved.input == " Revised ")
+        #expect(saved.add?.title == "Revised")
+        #expect(saved.add?.id == failed.id)
+        #expect(saved.add?.listId == list.id)
+    }
+
     @Test func recoverFailedDraftsOnLaunch() async throws {
         let url = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: url) }
