@@ -8,7 +8,7 @@ public struct AppleList: Equatable, Sendable {
     public var writable = true
 }
 
-struct AppleItem {
+struct AppleItem: Sendable {
     var identifier: String
     var item: TodoItem
 }
@@ -50,14 +50,16 @@ enum BridgeError: Error {
         let selected = calendars.compactMap { store.calendar(withIdentifier: $0) }
         guard authorized, selected.count == calendars.count else { throw BridgeError.incompleteSnapshot }
         let predicate = store.predicateForReminders(in: selected)
-        let reminders: [EKReminder]? = await withCheckedContinuation { continuation in
-            store.fetchReminders(matching: predicate) { continuation.resume(returning: $0) }
+        let reminders: [AppleItem]? = await withCheckedContinuation { continuation in
+            store.fetchReminders(matching: predicate) { @Sendable result in
+                continuation.resume(returning: result?.map(Self.read))
+            }
         }
         guard authorized, let reminders else { throw BridgeError.incompleteSnapshot }
-        return reminders.map(read)
+        return reminders
     }
 
-    private func read(_ reminder: EKReminder) -> AppleItem {
+    private nonisolated static func read(_ reminder: EKReminder) -> AppleItem {
         var item = TodoItem(
             title: reminder.title ?? "", listId: reminder.calendar.calendarIdentifier,
             now: reminder.creationDate ?? .distantPast)
@@ -118,7 +120,7 @@ enum BridgeError: Error {
             reminder.calendar = list
         }
         // An unsaved EKReminder may have no calendarItemIdentifier yet.
-        let previous = identifier == nil ? TodoItem(title: "", listId: calendar) : read(reminder).item
+        let previous = identifier == nil ? TodoItem(title: "", listId: calendar) : Self.read(reminder).item
         if previous.listId != calendar { reminder.calendar = list }
         if previous.title != item.title || identifier == nil { reminder.title = item.title }
         if previous.notes != item.notes { reminder.notes = item.notes }
@@ -145,7 +147,7 @@ enum BridgeError: Error {
             reminder.completionDate = completed
         }
         try commit { try store.save(reminder, commit: true) }
-        return read(store.calendarItem(withIdentifier: reminder.calendarItemIdentifier) as? EKReminder ?? reminder)
+        return Self.read(store.calendarItem(withIdentifier: reminder.calendarItemIdentifier) as? EKReminder ?? reminder)
     }
 
     func delete(_ identifier: String, list: Bool) throws {

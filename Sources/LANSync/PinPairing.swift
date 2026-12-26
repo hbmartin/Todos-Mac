@@ -1,10 +1,11 @@
 import CryptoKit
 import Foundation
 import OpenSSL
+import Synchronization
 
 // A replacement window invalidates every earlier challenge.
-final class PairingWindow: @unchecked Sendable {
-    struct Window {
+final class PairingWindow: Sendable {
+    struct Window: Sendable {
         let id = UUID()
         let pin: String
         let deadline: ContinuousClock.Instant
@@ -15,20 +16,19 @@ final class PairingWindow: @unchecked Sendable {
         }
         var failures = 0
     }
-    private let lock = NSLock()
-    private var window: Window?
+    private let window = Mutex<Window?>(nil)
 
     var current: Window? {
-        lock.withLock {
-            if let window, window.deadline <= .now { self.window = nil }
+        window.withLock { window in
+            if let current = window, current.deadline <= .now { window = nil }
             return window
         }
     }
 
-    func open(now: ContinuousClock.Instant = .now) { lock.withLock { window = Window(now: now) } }
-    func close() { lock.withLock { window = nil } }
+    func open(now: ContinuousClock.Instant = .now) { window.withLock { $0 = Window(now: now) } }
+    func close() { window.withLock { $0 = nil } }
     func reject(_ id: UUID) {
-        lock.withLock {
+        window.withLock { window in
             guard window?.id == id else { return }
             window?.failures += 1
             if window?.failures == 3 { window = nil }

@@ -7,7 +7,8 @@ struct DocumentTests {
     @Test func dueZoneRoundTrip() throws {
         var date = DateComponents(year: 2026, month: 3, day: 8, hour: 2, minute: 30)
         for id in ["UTC", "GMT", "Etc/UTC", "US/Pacific", "America/Phoenix"] {
-            date.timeZone = try #require(TimeZone(identifier: id))
+            let zone = try #require(TimeZone(identifier: id))
+            date.timeZone = zone
             let region = ["UTC", "GMT"].contains(id) ? "Etc/UTC" : id
             let due = try #require(DueDate(date))
             #expect(due.rawValue == "2026-03-08T02:30[\(region)]")

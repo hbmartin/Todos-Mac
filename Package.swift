@@ -1,7 +1,8 @@
-// swift-tools-version: 6.0
+// swift-tools-version: 6.2
 import PackageDescription
 
 let modules = ["TodoModel", "SyncEngine", "TodoDocument", "RemindersBridge", "LANSync", "AppFeatures"]
+let strictSettings: [SwiftSetting] = [.swiftLanguageMode(.v6), .treatAllWarnings(as: .error)]
 let package = Package(
     name: "TodosSync",
     platforms: [.macOS(.v15)],
@@ -15,19 +16,24 @@ let package = Package(
         .package(url: "https://github.com/apple/swift-certificates", from: "1.6.0")
     ],
     targets: [
-        .target(name: "TodoModel"),
-        .target(name: "SyncEngine", dependencies: ["TodoModel"]),
-        .target(name: "TodoDocument", dependencies: ["TodoModel", .product(name: "Automerge", package: "automerge-swift")]),
-        .target(name: "RemindersBridge", dependencies: ["SyncEngine", "TodoDocument"]),
+        .target(name: "TodoModel", swiftSettings: strictSettings),
+        .target(name: "SyncEngine", dependencies: ["TodoModel"], swiftSettings: strictSettings),
+        .target(name: "TodoDocument", dependencies: ["TodoModel", .product(name: "Automerge", package: "automerge-swift")], swiftSettings: strictSettings),
+        .target(name: "RemindersBridge", dependencies: ["SyncEngine", "TodoDocument"], swiftSettings: strictSettings),
         .target(name: "LANSync", dependencies: [
             "OpenSSL", "TodoDocument", .product(name: "AutomergeRepo", package: "automerge-repo-swift"),
             .product(name: "PotentCodables", package: "PotentCodables"),
             .product(name: "X509", package: "swift-certificates")
-        ]),
+        ], swiftSettings: strictSettings),
         .target(name: "AppFeatures", dependencies: [
             "TodoModel", "RemindersBridge", "LANSync", .product(name: "ComposableArchitecture", package: "swift-composable-architecture")
-        ]),
-        .executableTarget(name: "todos-sync-host", dependencies: ["LANSync", "TodoDocument"])
-    ] + modules.dropFirst().map { .testTarget(name: $0 + "Tests", dependencies: [.byName(name: $0)], resources: $0 == "LANSync" ? [.copy("Fixtures")] : []) },
-    swiftLanguageModes: [.v5]
+        ], swiftSettings: strictSettings),
+        .executableTarget(name: "todos-sync-host", dependencies: ["LANSync", "TodoDocument"], swiftSettings: strictSettings)
+    ] + modules.dropFirst().map {
+        .testTarget(
+            name: $0 + "Tests", dependencies: [.byName(name: $0)],
+            resources: $0 == "LANSync" ? [.copy("Fixtures")] : [],
+            swiftSettings: strictSettings
+        )
+    }
 )

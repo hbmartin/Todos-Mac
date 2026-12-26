@@ -4,7 +4,7 @@ A macOS 15+ menu bar app that bridges selected Apple Reminders lists to a single
 
 ## Run the app
 
-1. Install Xcode, XcodeGen, Gradle and JDK 17. Select the full Xcode developer directory.
+1. Install Xcode 26 or later (Swift 6.2+), XcodeGen, Gradle and JDK 17. Select the full Xcode developer directory.
 2. Copy `Config/Local.xcconfig.example` to `Config/Local.xcconfig` and set your Apple Development team ID. This file stays local.
 3. Run `xcodegen generate` at the repository root, open `TodosSync.xcodeproj` and run the TodosSync scheme with Apple Development signing. Use a consistent signing identity so macOS retains permission grants.
 4. Open the checklist menu and choose **Allow Reminders**. Enable the lists to sync. The first import includes incomplete reminders. A completed reminder joins if modified after linking.
