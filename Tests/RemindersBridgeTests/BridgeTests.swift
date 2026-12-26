@@ -23,7 +23,7 @@ import TodoModel
         rows.filter { calendars.contains($0.item.listId) }
     }
     func saveList(_ name: String, identifier: String?) throws -> String {
-        if let identifier, rejected.contains(identifier) { throw CocoaError(.fileWriteUnknown) }
+        if rejected.contains(identifier ?? name) { throw CocoaError(.fileWriteUnknown) }
         let id = identifier ?? newID()
         lists.removeAll { $0.id == id }
         lists.append(AppleList(id: id, name: name))
@@ -201,6 +201,42 @@ import TodoModel
         #expect(fake.rows.count == 3)
         #expect(fake.rows.contains { $0.item.title == "Other" })
         #expect(try document.snapshot().todos.count == 2)
+        bridge.toggle("inbox", enabled: false)
+        try await bridge.pass()
+        try await bridge.pass()
+        let review = try #require(bridge.status.unlinkReview)
+        #expect(review.edits == ["Add · Match"])
+        bridge.discardAndUnlink(review)
+        try await bridge.pass()
+        #expect(bridge.status.disconnecting.isEmpty)
+        #expect(fake.rows.count == 3)
+    }
+
+    @Test func failedDestinationCreateReachesMoveReview() async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        let item = TodoItem(title: "Move", listId: "inbox")
+        fake.rows = [AppleItem(identifier: "move", item: item)]
+        let document = try TodoDocument()
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: .init(url: file))
+        bridge.toggles["inbox"] = true
+        try await bridge.pass()
+        let destination = TodoList(name: "New")
+        try document.edit {
+            $0.lists[destination.id] = destination
+            $0.todos[item.id]?.listId = destination.id
+        }
+        fake.rejected = ["New"]
+        bridge.toggle("inbox", enabled: false)
+        let start = ContinuousClock.now
+        for seconds in [0, 1, 2, 5, 34, 35] {
+            bridge.now = { start.advanced(by: .seconds(seconds)) }
+            try await bridge.pass()
+            #expect(bridge.status.unlinkReview == nil)
+        }
+        try await bridge.pass()
+        #expect(bridge.status.unlinkReview?.edits == ["Move · Move"])
+        #expect(fake.rows.first?.item.listId == "inbox")
     }
 
     @Test func crashRecovery() async throws {
@@ -523,7 +559,7 @@ import TodoModel
         #expect(try document.snapshot().lists.isEmpty)
     }
 
-    @Test func rejectedRenameReachesReview() async throws {
+    @Test(arguments: [true, false]) func rejectedRenameReachesReview(retry: Bool) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
         let document = try TodoDocument()
@@ -541,10 +577,18 @@ import TodoModel
         }
         let review = try #require(bridge.status.unlinkReview)
         #expect(review.edits == ["Rename list · Renamed"])
-        bridge.approvedUnlink = review
+        bridge.discardAndUnlink(review)
+        if retry {
+            fake.access = false
+            await #expect(throws: BridgeError.self) { try await bridge.pass() }
+            fake.access = true
+            fake.rejected = []
+            bridge.toggle("inbox", enabled: false)
+            try await bridge.pass()
+        }
         try await bridge.pass()
         #expect(try document.snapshot().lists.isEmpty)
-        #expect(fake.lists.first?.name == "Inbox")
+        #expect(fake.lists.first?.name == (retry ? "Renamed" : "Inbox"))
     }
 
     @Test func cancelReadOnlyUnlink() async throws {
@@ -697,6 +741,40 @@ import TodoModel
         let resumed = try BridgeCoordinator(gateway: fake, document: document, store: store)
         try await resumed.pass()
         #expect(try document.snapshot().lists.count == 1)
+    }
+
+    @Test(arguments: [2, 6], [true, false])
+    func bulkDeleteDuringBackoff(homeCount: Int, approve: Bool) async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        fake.lists.append(AppleList(id: "home", name: "Home"))
+        let document = try TodoDocument()
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: .init(url: file))
+        for n in 0..<(4 + homeCount) {
+            let item = TodoItem(title: "Task", listId: n < 4 ? "inbox" : "home")
+            fake.rows.append(AppleItem(identifier: String(n), item: item))
+        }
+        bridge.toggles = ["inbox": true, "home": true]
+        try await bridge.pass()
+        let inbox = try #require(bridge.documentList(for: "inbox"))
+        fake.rejected = ["inbox"]
+        try document.edit { $0.lists[inbox]?.name = "Pending" }
+        bridge.toggle("inbox", enabled: false)
+        try await bridge.pass()
+        try document.edit { $0.todos.removeAll() }
+        try await bridge.pass()
+        #expect(bridge.status.held == 4 + homeCount)
+        #expect(bridge.status.deletionPreview.count == 4 + homeCount)
+        #expect(fake.rows.count == 4 + homeCount)
+        bridge.resolve(apply: approve)
+        try await bridge.pass()
+        let remaining = approve ? 0 : 4 + homeCount
+        #expect(try document.snapshot().todos.count == remaining)
+        #expect(fake.rows.count == remaining)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        bridge.now = { deadline }
+        try await bridge.pass()
+        #expect(fake.rows.count == remaining)
     }
 
     @Test func waitingDeletesDoNotCountTowardApproval() async throws {
