@@ -79,7 +79,7 @@ import SwiftUI
                 case .access:
                     if try await gateway.authorize() { bridge.start() } else { openPrivacy("Reminders") }
                 case .disk: openPrivacy("AllFiles")
-                case .refresh: bridge.start()
+                case .refresh: bridge.start(refresh: true)
                 case .toggle(let id, let enabled):
                     if !enabled, let list = bridge.documentList(for: id),
                         await self?.controller?.finishPendingEdits(in: list) == false { return }

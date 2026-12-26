@@ -102,6 +102,10 @@ extension MenuDrafts {
                 try files.moveItem(at: url, to: url.appendingPathExtension(UUID().uuidString))
             } else if drafts.isEmpty {
                 try files.removeItem(at: url)
+            } else if let backup, try JSONDecoder().decode(MenuDrafts.self, from: backup) == drafts {
+                // Undoing a clear can reactivate a file whose removal failed.
+                UserDefaults.standard.removeObject(forKey: retiredBackupKey(url))
+                return
             }
         }
         if drafts.isEmpty {
@@ -120,7 +124,6 @@ extension MenuDrafts {
         discardIfBackupFails: () -> Bool = { false }
     ) async -> Bool {
         let deletes = Set(store.removing.keys.filter { list == nil || store.todos[id: $0]?.item.listId == list })
-        let previousFailedAdd = store.adding ? nil : store.failedAdd?.id
         let writes = store.writing
         let previousFailures = store.failedWrites
         for id in deletes { store.send(.expire(id)) }
@@ -129,7 +132,12 @@ extension MenuDrafts {
                 store.send(.todos(.element(id: todo.id, action: .commit(field))))
             }
         }
-        for await _ in store.publisher.first(where: { !$0.savingEdits(in: list) }).values {}
+        // A retry uses the original ID and can begin while other edits are saving.
+        var observedAdd = false
+        for await _ in store.publisher.first(where: { state in
+            if state.adding, state.failedAdd?.listId == list { observedAdd = true }
+            return !state.savingEdits(in: list)
+        }).values {}
         let failed = store.failedWrites.contains { mutation in
             if case .text = mutation { return false }
             if case .delete(let id) = mutation { return deletes.contains(id) }
@@ -137,7 +145,7 @@ extension MenuDrafts {
         }
         if failed { return false }
         if let list {
-            if let add = store.failedAdd, add.listId == list, add.id != previousFailedAdd { return false }
+            if observedAdd, store.failedAdd?.listId == list { return false }
             return !store.todos.contains { $0.item.listId == list && !$0.drafts.isEmpty }
         }
         let drafts = MenuDrafts(store.state)

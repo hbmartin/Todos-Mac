@@ -8,7 +8,8 @@ public struct Plan {
     public var deleteLists: Set<String> = []
     public var deleteTodos: Set<String> = []
     public var deletionCount = 0
-    public var needsApproval: Bool { deletionCount > 5 }
+    public static func needsApproval(for count: Int) -> Bool { count > 5 }
+    public var needsApproval: Bool { Self.needsApproval(for: deletionCount) }
 }
 
 public enum Reconciler {
