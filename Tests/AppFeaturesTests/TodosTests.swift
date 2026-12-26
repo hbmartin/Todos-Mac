@@ -134,13 +134,38 @@ import TodoModel
         let store = TestStore(initialState: Todos.State(todos: [.init(item: first), .init(item: second)])) {
             reducer { changes.append($0) }
         } withDependencies: { $0.continuousClock = clock }
-        await store.send(.todos(.element(id: first.id, action: .delete))) { $0.removing = [first.id] }
-        await store.send(.todos(.element(id: second.id, action: .delete))) { $0.removing.append(second.id) }
-        await store.send(.undo(first.id)) { $0.removing = [second.id] }
+        await store.send(.todos(.element(id: first.id, action: .delete))) { $0.removing[first.id] = .undoable }
+        await store.send(.todos(.element(id: second.id, action: .delete))) { $0.removing[second.id] = .undoable }
+        await store.send(.undo(first.id)) { $0.removing[first.id] = nil }
         await clock.advance(by: .seconds(6))
-        await store.receive(\.expire) { $0.removing = [] }
-        await store.receive(\.wrote)
+        await store.receive(\.expire) { $0.removing[second.id] = .saving }
+        await store.receive(\.wrote) { $0.removing[second.id] = nil }
         #expect(changes == [.delete(second.id)])
+    }
+
+    @Test(arguments: [true, false]) func quitDuringUndo(succeeds: Bool) async {
+        let item = TodoItem(title: "Task", listId: list.id)
+        var changes: [Mutation] = []
+        let menu = withDependencies {
+            $0.continuousClock = clock
+        } operation: {
+            MenuController(
+                mutate: {
+                    changes.append($0)
+                    if !succeeds { throw CocoaError(.fileWriteOutOfSpace) }
+                    return Data()
+                },
+                bridge: { _ in }, lan: { _ in }, login: { $0 }, enabled: false)
+        }
+        var snapshot = DocumentSnapshot()
+        snapshot.lists[list.id] = list
+        snapshot.todos[item.id] = item
+        menu.update(snapshot, heads: Data())
+        menu.store.send(.todos(.element(id: item.id, action: .delete)))
+        #expect(menu.hasPendingDeletes)
+        #expect(await menu.finishDeletes() == succeeds)
+        #expect(!menu.hasPendingDeletes)
+        #expect(changes == [.delete(item.id)])
     }
 
     @Test func diagnosticsExcludeContent() {

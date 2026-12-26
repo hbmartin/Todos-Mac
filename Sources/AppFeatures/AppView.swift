@@ -19,6 +19,19 @@ import TodoModel
     public func update(_ snapshot: DocumentSnapshot, heads: Data) { store.send(.snapshot(snapshot, heads)) }
     public func update(_ status: BridgeStatus) { store.send(.status(status)) }
     public func update(_ status: NetworkStatus) { store.send(.network(status)) }
+    public var hasPendingDeletes: Bool { !store.removing.isEmpty }
+
+    public func finishDeletes() async -> Bool {
+        for id in store.removing.keys { store.send(.expire(id)) }
+        for await pending in store.publisher.removing.values {
+            if pending.isEmpty { break }
+        }
+        return !store.failedWrites.contains {
+            if case .delete = $0 { return true }
+            return false
+        }
+    }
+
     public func report(_ error: Error) { store.send(.failure(error.localizedDescription)) }
 }
 
@@ -97,12 +110,14 @@ public struct AppView: View {
                     }
                 }
             }
-            ForEach(store.removing, id: \.self) { id in
+            ForEach(store.removing.keys.sorted(), id: \.self) { id in
                 if let todo = store.todos[id: id] {
                     HStack {
                         Text("Deleting “\(todo.item.title)”").lineLimit(1)
                         Spacer()
-                        Button("Undo") { store.send(.undo(id)) }
+                        if store.removing[id] == .undoable {
+                            Button("Undo") { store.send(.undo(id)) }
+                        }
                     }
                 }
             }

@@ -34,6 +34,8 @@ public typealias LoginItemClient = @MainActor @Sendable (Bool) async throws -> B
 
 @Reducer
 struct Todos {
+    enum Deletion: Sendable { case undoable, saving }
+
     @ObservableState
     struct State: Equatable {
         var filter: Filter = .all
@@ -42,7 +44,7 @@ struct Todos {
         var adding = false
         var failedAdd: TodoItem?
         var failedWrites: [Mutation] = []
-        var removing: [String] = []
+        var removing: [String: Deletion] = [:]
         var lists: [TodoList] = []
         var todos: IdentifiedArrayOf<Todo.State> = []
         var bridge = BridgeStatus()
@@ -72,7 +74,7 @@ struct Todos {
         }
 
         var filteredTodos: IdentifiedArrayOf<Todo.State> {
-            todos.filter { !removing.contains($0.id) && $0.item.listId == selection && filter.includes(isComplete: $0.item.completed) }
+            todos.filter { removing[$0.id] == nil && $0.item.listId == selection && filter.includes(isComplete: $0.item.completed) }
         }
     }
 
@@ -150,8 +152,10 @@ struct Todos {
             case .retry(let mutation):
                 guard state.failedWrites.contains(mutation) else { return .none }
                 state.failedWrites.removeAll { $0 == mutation }
+                if case .delete(let id) = mutation { state.removing[id] = .saving }
                 return write(mutation)
             case .wrote(let mutation, let success):
+                if case .delete(let id) = mutation { state.removing[id] = nil }
                 state.failedWrites.removeAll { $0.target == mutation.target && $0.operation == mutation.operation }
                 if !success, state.todos[id: mutation.target] != nil {
                     state.failedWrites.append(mutation)
@@ -177,12 +181,13 @@ struct Todos {
                     return .send(.todos(.element(id: id, action: .commit(field))))
                 }
             case .undo(let id):
-                state.removing.removeAll { $0 == id }
+                guard state.removing[id] == .undoable else { return .none }
+                state.removing[id] = nil
                 return .cancel(id: id)
             case .expire(let id):
-                guard state.removing.contains(id) else { return .none }
-                state.removing.removeAll { $0 == id }
-                return write(.delete(id))
+                guard state.removing[id] == .undoable else { return .none }
+                state.removing[id] = .saving
+                return .merge(.cancel(id: id), write(.delete(id)))
             case .sortCompletedTodos:
                 state.todos.sort { $1.item.completed && !$0.item.completed }
             case .todos(.element(let id, let action)):
@@ -203,8 +208,8 @@ struct Todos {
                 case .priority(let value): return write(.priority(id, value))
                 case .due(let value): return write(.due(id, value))
                 case .delete:
-                    guard !state.removing.contains(id) else { return .none }
-                    state.removing.append(id)
+                    guard state.removing[id] == nil else { return .none }
+                    state.removing[id] = .undoable
                     return .run { send in
                         try await clock.sleep(for: .seconds(6))
                         await send(.expire(id))

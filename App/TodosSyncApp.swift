@@ -31,6 +31,15 @@ import SwiftUI
         }
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let controller, controller.hasPendingDeletes else { return .terminateNow }
+        Task {
+            let saved = await controller.finishDeletes()
+            sender.reply(toApplicationShouldTerminate: saved)
+        }
+        return .terminateLater
+    }
+
     private func start() async throws {
         let directory = URL.applicationSupportDirectory.appending(path: "com.hbmartin.TodosSync")
         let port = ProcessInfo.processInfo.environment["TODOS_PORT"].flatMap(UInt16.init)
