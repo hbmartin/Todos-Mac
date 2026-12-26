@@ -296,6 +296,11 @@ import TodoModel
         #expect(menu.store.error != nil)
         #expect(await menu.finishPendingEdits(savingDraftsTo: url))
         #expect(try Data(contentsOf: url) == invalid)
+        let repaired = MenuDrafts(input: "Repaired", add: nil, text: [:])
+        let bytes = try JSONEncoder().encode(repaired)
+        try bytes.write(to: url)
+        #expect(await menu.finishPendingEdits(savingDraftsTo: url))
+        #expect(try Data(contentsOf: url) == bytes)
     }
 
     @Test func recoveredTextSurvivesRowDeletion() async throws {
@@ -321,8 +326,56 @@ import TodoModel
         let recovered = Mutation.text(item.id, .notes, draft.value, draft.base)
         #expect(resumed.store.failedWrites == [recovered])
         resumed.store.send(.discardRecovered(recovered))
+        #expect(!FileManager.default.fileExists(atPath: url.path))
         #expect(await resumed.finishPendingEdits(savingDraftsTo: url))
         #expect(!FileManager.default.fileExists(atPath: url.path))
+    }
+
+    @Test func unsentQuickAddSurvivesQuit() async throws {
+        let url = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let menu = MenuController(mutate: { _ in Data() }, bridge: { _ in },
+            lan: { _ in }, login: { $0 }, enabled: false)
+        menu.store.send(.binding(.set(\.quickAdd, "Call plumber")))
+        #expect(await menu.finishPendingEdits(savingDraftsTo: url))
+        let resumed = MenuController(mutate: { _ in Data() }, bridge: { _ in },
+            lan: { _ in }, login: { $0 }, enabled: false)
+        resumed.restoreDrafts(from: url)
+        #expect(resumed.store.quickAdd == "Call plumber")
+        #expect(resumed.store.failedAdd == nil)
+        resumed.store.send(.binding(.set(\.quickAdd, "")))
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+    }
+
+    @Test func retryUpdatesBackupBeforeNextQuit() async throws {
+        let url = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let item = TodoItem(title: "Milk", listId: list.id)
+        let draft = TextDraft(value: "Buy milk", base: Data([1]), failed: true)
+        let add = TodoItem(title: "Call", listId: list.id)
+        let saved = MenuDrafts(input: add.title, add: add, text: [item.id: [.title: draft]])
+        try JSONEncoder().encode(saved).write(to: url)
+        let menu = MenuController(mutate: { _ in Data([2]) }, bridge: { _ in },
+            lan: { _ in }, login: { $0 }, enabled: false)
+        var snapshot = DocumentSnapshot()
+        snapshot.lists[list.id] = list
+        snapshot.todos[item.id] = item
+        menu.update(snapshot, heads: Data([1]))
+        menu.restoreDrafts(from: url)
+        await menu.store.send(.todos(.element(id: item.id, action: .commit(.title)))).finish()
+        let partial = try JSONDecoder().decode(MenuDrafts.self, from: Data(contentsOf: url))
+        #expect(partial.text.isEmpty)
+        #expect(partial.add == add)
+        #expect(await menu.finishPendingEdits(in: list.id))
+        await menu.store.send(.addTodoButtonTapped).finish()
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+        snapshot.todos[item.id]?.title = "Buy oat milk"
+        let resumed = MenuController(mutate: { _ in Data() }, bridge: { _ in },
+            lan: { _ in }, login: { $0 }, enabled: false)
+        resumed.update(snapshot, heads: Data([3]))
+        resumed.restoreDrafts(from: url)
+        #expect(resumed.store.todos[id: item.id]?.drafts.isEmpty == true)
+        #expect(resumed.store.failedAdd == nil)
     }
 
     @Test func revisedQuickAddSurvivesAnotherQuit() async throws {

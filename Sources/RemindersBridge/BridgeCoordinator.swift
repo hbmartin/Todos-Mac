@@ -74,6 +74,8 @@ public struct BridgeStatus: Equatable, Sendable {
     var heldItems = Set<String>()
     var decision: Bool?
     var approvedUnlink: UnlinkReview?
+    private var unlinkFailures: [String: Int] = [:]
+    private var publishingUnlink: String?
     var jobs = [Task<Void, Never>]()
     public private(set) var status = BridgeStatus()
     public var changed: (BridgeStatus) -> Void = { _ in }
@@ -146,9 +148,24 @@ public struct BridgeStatus: Equatable, Sendable {
 
     public func toggle(_ id: String, enabled: Bool) {
         toggles[id] = enabled
-        // Persist the stop request before the debounced pass or a possible Quit.
-        if !enabled, let list = documentList(for: id) {
-            shadow.unlinking.insert(list)
+        // Persist both directions before the debounced pass, even without EventKit access.
+        if let list = documentList(for: id) {
+            if enabled {
+                // Keep the deletion guard if publication already started or the list disappeared.
+                guard shadow.unlinking.contains(list), publishingUnlink != list,
+                    (try? document.fork().snapshot(dueFallback: shadow.snapshot.todos).lists[list]) != nil
+                else {
+                    schedule()
+                    return
+                }
+                shadow.unlinking.remove(list)
+                if status.unlinkReview?.calendar.id == id { status.unlinkReview = nil }
+                if approvedUnlink?.calendar.id == id { approvedUnlink = nil }
+            } else {
+                shadow.unlinking.insert(list)
+            }
+            unlinkFailures[list] = nil
+            shadow.rejectedUnlinks?.remove(list)
             updateSharing()
             status.healthy = false
             do {
@@ -263,7 +280,11 @@ public struct BridgeStatus: Equatable, Sendable {
                 }
                 snapshot.unlink(id)
             }
+            guard shadow.unlinking.contains(id) else { continue }
+            publishingUnlink = id
+            defer { publishingUnlink = nil }
             try await publish(branch, heads)
+            unlinkFailures[id] = nil
             for item in shadow.snapshot.todos.values where item.listId == id {
                 shadow.identifiers[item.id] = nil
             }
@@ -312,6 +333,7 @@ public struct BridgeStatus: Equatable, Sendable {
         for (identifier, enabled) in requests {
             if let id = shadow.calendars.first(where: { $0.value == identifier })?.key {
                 shadow.rejectedUnlinks?.remove(id)
+                unlinkFailures[id] = nil
                 if enabled {
                     // If publication won the race with cancellation, finish clearing
                     // the old link before importing this calendar under a fresh ID.
@@ -604,8 +626,14 @@ public struct BridgeStatus: Equatable, Sendable {
             let failures = pendingItems.contains {
                 remote.todos[$0]?.listId == id || apple.todos[$0]?.listId == id
             }
+            // Give writable calendars two automatic retries before pausing for review.
             if failures || pendingLists.contains(id) {
-                shadow.rejectedUnlinks = (shadow.rejectedUnlinks ?? []).union([id])
+                unlinkFailures[id, default: 0] += 1
+                if unlinkFailures[id] == 3 {
+                    shadow.rejectedUnlinks = (shadow.rejectedUnlinks ?? []).union([id])
+                }
+            } else {
+                unlinkFailures[id] = nil
             }
         }
         let healthy = retry.errors.isEmpty && pending == 0 && shadow.unlinking.isEmpty

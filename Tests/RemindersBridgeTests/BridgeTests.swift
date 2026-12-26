@@ -316,6 +316,8 @@ import TodoModel
         fake.rows.append(AppleItem(identifier: "c", item: TodoItem(title: "Later", listId: "inbox")))
         try await resumed.pass()
         #expect(try document.snapshot().todos.values.map(\.title) == ["Draft"])
+        #expect(resumed.status.unlinkReview == nil)
+        for _ in 0..<3 { try await resumed.pass() }
         let review = try #require(resumed.status.unlinkReview)
         if peerDeletes {
             try document.edit { $0.unlink(id) }
@@ -487,8 +489,8 @@ import TodoModel
         #expect(bridge.status.disconnecting["inbox"] != nil)
         #expect(fake.rows.count == 1)
         fake.rejected = []
-        bridge.toggles["inbox"] = false
         try await bridge.pass()
+        #expect(bridge.status.unlinkReview == nil)
         if delete {
             #expect(fake.rows.isEmpty)
         } else {
@@ -498,6 +500,51 @@ import TodoModel
         try await bridge.pass()
         #expect(bridge.status.enabled.isEmpty)
         #expect(fake.lists.count == 1)
+    }
+
+    @Test func cancelDisconnectWithoutAccess() async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        let document = try TodoDocument()
+        let store = ShadowStore(url: file)
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        bridge.toggles["inbox"] = true
+        try await bridge.pass()
+        bridge.toggle("inbox", enabled: false)
+        #expect(try !store.load().unlinking.isEmpty)
+        fake.access = false
+        bridge.toggle("inbox", enabled: true)
+        #expect(try store.load().unlinking.isEmpty)
+        #expect(bridge.status.disconnecting.isEmpty)
+        #expect(bridge.status.enabled.contains("inbox"))
+        fake.access = true
+        let resumed = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        try await resumed.pass()
+        #expect(try document.snapshot().lists.count == 1)
+    }
+
+    @Test func retryKeepsOtherListsSyncing() async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        fake.lists.append(AppleList(id: "home", name: "Home"))
+        let document = try TodoDocument()
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: .init(url: file))
+        let work = TodoItem(title: "Work", listId: "inbox")
+        fake.rows = [AppleItem(identifier: "work", item: work)]
+        bridge.toggles = ["inbox": true, "home": true]
+        try await bridge.pass()
+        try document.edit { $0.todos[work.id]?.title = "Updated" }
+        bridge.toggles["inbox"] = false
+        fake.rejected = [work.id]
+        try await bridge.pass()
+        fake.rows.append(AppleItem(identifier: "home", item: TodoItem(title: "New", listId: "home")))
+        try await bridge.pass()
+        #expect(try document.snapshot().todos.values.contains { $0.title == "New" })
+        fake.rejected = []
+        try await bridge.pass()
+        try await bridge.pass()
+        #expect(bridge.status.healthy)
+        #expect(bridge.status.enabled == ["home"])
     }
 
     @Test func concurrentTextThenUnlink() async throws {

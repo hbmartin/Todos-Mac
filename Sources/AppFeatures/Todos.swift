@@ -169,6 +169,7 @@ struct Todos {
                     return delayedSort()
                 }
             case .restore(let saved):
+                if saved.add == nil { state.quickAdd = saved.input }
                 if let item = saved.add, state.todos[id: item.id] == nil {
                     state.failedAdd = item
                     state.quickAdd = saved.input

@@ -110,9 +110,6 @@ import SwiftUI
                 }
                 return SMAppService.mainApp.status == .enabled
             }, enabled: SMAppService.mainApp.status == .enabled)
-        let initial = try host.document.fork()
-        menu.update(try initial.snapshot(), heads: initial.heads)
-        menu.restoreDrafts(from: draftsURL)
         controller = menu
         // One consumer preserves rapid transitions across the actor boundary.
         let health = AsyncStream<Bool>.makeStream()
@@ -131,9 +128,14 @@ import SwiftUI
         bridge.start()
         Task {
             do {
+                var restored = false
                 for try await (snapshot, heads) in host.document.revisions() {
                     guard host.document.isCurrent(heads) else { continue }
                     menu.update(snapshot, heads: heads)
+                    if !restored {
+                        menu.restoreDrafts(from: draftsURL)
+                        restored = true
+                    }
                 }
             } catch { menu.report(error) }
         }

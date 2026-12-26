@@ -1,17 +1,36 @@
+import Combine
 import ComposableArchitecture
 import LANSync
 import RemindersBridge
 import SwiftUI
 import TodoModel
 
-struct MenuDrafts: Codable, Sendable {
+struct MenuDrafts: Codable, Equatable, Sendable {
     let input: String
     let add: TodoItem?
     let text: [String: [TextFieldKind: TextDraft]]
+
+    var isEmpty: Bool { input.isEmpty && add == nil && text.isEmpty }
+}
+
+extension MenuDrafts {
+    init(_ state: Todos.State) {
+        var fields: [String: [TextFieldKind: TextDraft]] = [:]
+        for row in state.todos where !row.drafts.isEmpty {
+            // An interrupted save must reopen as a draft that can be retried.
+            fields[row.id] = row.drafts.mapValues { TextDraft(value: $0.value, base: $0.base, failed: true) }
+        }
+        for case let .text(id, field, value, base) in state.failedWrites where fields[id]?[field] == nil {
+            fields[id, default: [:]][field] = TextDraft(value: value, base: base, failed: true)
+        }
+        self.init(input: state.quickAdd, add: state.failedAdd, text: fields)
+    }
 }
 
 @MainActor public final class MenuController {
     let store: StoreOf<Todos>
+    private var backup: Data?
+    private var draftChanges: AnyCancellable?
 
     public init(
         currentRow: @escaping @Sendable (String) -> (TodoItem, Data)? = { _ in nil },
@@ -30,10 +49,44 @@ struct MenuDrafts: Codable, Sendable {
     public func restoreDrafts(from url: URL) {
         guard FileManager.default.fileExists(atPath: url.path) else { return }
         do {
-            let drafts = try JSONDecoder().decode(MenuDrafts.self, from: Data(contentsOf: url))
+            let data = try Data(contentsOf: url)
+            let drafts = try JSONDecoder().decode(MenuDrafts.self, from: data)
+            backup = data
             store.send(.restore(drafts))
+            // Keep a restored backup current even if the process never gets a
+            // termination callback. Stop observing once recovery is complete.
+            draftChanges = store.publisher.map(MenuDrafts.init).removeDuplicates().sink { [weak self] current in
+                guard let self, backup != nil else { return }
+                do {
+                    try saveDrafts(current, to: url)
+                } catch {
+                    Task { @MainActor in self.report(error) }
+                }
+            }
         } catch {
             store.send(.failure("Couldn’t read the draft backup. Recover it from " + url.path))
+        }
+    }
+
+    private func saveDrafts(_ drafts: MenuDrafts, to url: URL) throws {
+        let files = FileManager.default
+        if files.fileExists(atPath: url.path) {
+            // A backup repaired or replaced after launch has never been restored.
+            let ownsFile = backup != nil && (try? Data(contentsOf: url)) == backup
+            if !ownsFile {
+                guard !drafts.isEmpty else { return }
+                try files.moveItem(at: url, to: url.appendingPathExtension(UUID().uuidString))
+            } else if drafts.isEmpty {
+                try files.removeItem(at: url)
+            }
+        }
+        if drafts.isEmpty {
+            backup = nil
+            draftChanges = nil
+        } else {
+            let data = try JSONEncoder().encode(drafts)
+            try data.write(to: url, options: .atomic)
+            backup = data
         }
     }
 
@@ -57,38 +110,17 @@ struct MenuDrafts: Codable, Sendable {
             return writes.contains(mutation) || !previousFailures.contains(mutation)
         }
         if failed { return false }
-        var text: [String: [TextFieldKind: TextDraft]] = [:]
-        for row in store.todos where !row.drafts.isEmpty && (list == nil || row.item.listId == list) {
-            text[row.id] = row.drafts
+        if let list {
+            return !store.todos.contains { $0.item.listId == list && !$0.drafts.isEmpty }
         }
-        if list == nil {
-            for case let .text(id, field, value, base) in store.failedWrites where text[id]?[field] == nil {
-                text[id, default: [:]][field] = TextDraft(value: value, base: base, failed: true)
-            }
-        }
-        let add = store.failedAdd
-        let hasDrafts = !text.isEmpty || (add != nil && (list == nil || add?.listId == list))
-        guard let url, list == nil else { return !hasDrafts }
+        let drafts = MenuDrafts(store.state)
+        guard let url else { return drafts.isEmpty }
         do {
-            if FileManager.default.fileExists(atPath: url.path) {
-                // Never overwrite a backup that could not be restored.
-                do {
-                    _ = try JSONDecoder().decode(MenuDrafts.self, from: Data(contentsOf: url))
-                } catch {
-                    if !hasDrafts { return true }
-                    try FileManager.default.moveItem(at: url, to: url.appendingPathExtension(UUID().uuidString))
-                }
-            }
-            if hasDrafts {
-                let saved = MenuDrafts(input: store.quickAdd, add: add, text: text)
-                try JSONEncoder().encode(saved).write(to: url, options: .atomic)
-            } else if FileManager.default.fileExists(atPath: url.path) {
-                try FileManager.default.removeItem(at: url)
-            }
+            try saveDrafts(drafts, to: url)
             return true
         } catch {
             report(error)
-            return hasDrafts && discardIfBackupFails()
+            return drafts.isEmpty || discardIfBackupFails()
         }
     }
 
