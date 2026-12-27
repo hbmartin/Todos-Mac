@@ -20,6 +20,7 @@ struct Shadow: Codable {
     var existingItems: [String: Set<String>] = [:]
     var pending: [String: TodoItem] = [:]
     var pendingLists: [String: String] = [:]
+    var confirmedClears: [String: TodoItem]?
 }
 
 struct ShadowStore {
@@ -68,7 +69,7 @@ public struct BridgeStatus: Equatable, Sendable {
     public var deletionPreview: [String] = []
     public var pendingWrites: Int?
     public var lastSync: Date?
-    fileprivate static let accessMessage = "Allow full Reminders access in Privacy & Security. If prompted, quit and reopen Todos."
+    fileprivate static let accessMessage = "Allow full Reminders access in Privacy & Security. If prompted, quit and reopen Riso Todos."
     public var error: String?
     public init() {}
 }
@@ -248,6 +249,24 @@ public struct BridgeStatus: Equatable, Sendable {
         guard status.unlinkReview == review else { return }
         approvedUnlink = review
         schedule()
+    }
+
+    private var clearing = 0
+
+    // A document revision may wake reconciliation before its edit returns.
+    // Register consent only after the edit commits, including during Quit.
+    public func clear(_ item: TodoItem, edit: () async throws -> Data) async throws -> Data {
+        clearing += 1
+        defer { clearing -= 1 }
+        let heads = try await edit()
+        guard item.completed, try document.fork().snapshot().todos[item.id] == nil else { return heads }
+        if shadow.confirmedClears == nil { shadow.confirmedClears = [:] }
+        shadow.confirmedClears?[item.id] = item
+        // Don't checkpoint unrelated in-flight reconciliation changes.
+        var saved = try store.load()
+        saved.confirmedClears = shadow.confirmedClears
+        try store.save(saved)
+        return heads
     }
 
     public func resolve(apply: Bool) {
@@ -521,7 +540,7 @@ public struct BridgeStatus: Equatable, Sendable {
         }
         let selected = apple.lists.keys.compactMap { shadow.calendars[$0] }
         let reminders = try await gateway.fetch(selected)
-        guard toggles.isEmpty, calendars == (try gateway.calendars()) else {
+        guard clearing == 0, toggles.isEmpty, calendars == (try gateway.calendars()) else {
             schedule()
             return
         }
@@ -650,6 +669,9 @@ public struct BridgeStatus: Equatable, Sendable {
         var waiting = Set(unlinkRetries.compactMap { $0.value.deadline > start ? $0.key : nil })
         var retry = Retry()
         let requestedDeletes = plan.deleteTodos
+        shadow.confirmedClears = shadow.confirmedClears?.filter { id, item in
+            requestedDeletes.contains(id) && item.completed && apple.todos[id]?.sameFields(as: item) == true
+        }
         // An observed undo ends the previous rejection even during review.
         rejectedDeletes.formIntersection(requestedDeletes)
         deferredRefreshDeletes.formIntersection(rejectedDeletes)
@@ -705,6 +727,8 @@ public struct BridgeStatus: Equatable, Sendable {
             if !paused { retryDue = true }
         }
         defer { decision = nil }
+        // Count only the confirmed rows still included after retry exclusions.
+        unapprovedCount -= plan.deleteTodos.filter { shadow.confirmedClears?[$0] != nil }.count
         // A previewed deletion still needs consent if another row disappeared.
         let stillUnderReview = heldPlan.map {
             !$0.deleteTodos.isDisjoint(with: plan.deleteTodos)
@@ -962,6 +986,9 @@ public struct BridgeStatus: Equatable, Sendable {
         }
         let healthy = retry.errors.isEmpty && pending == 0 && shadow.unlinking.isEmpty
         var committed = shadow
+        committed.confirmedClears = shadow.confirmedClears?.filter { id, _ in
+            !requestedDeletes.contains(id) || retry.items.contains(id)
+        }
         committed.ambiguousCreates = retry.ambiguous.isEmpty ? nil : retry.ambiguous
         if healthy { committed.lastSuccess = Date() }
         try store.save(committed)

@@ -72,6 +72,13 @@ struct ReminderList: View {
             }
             quickAdd
         }.padding(.horizontal, 18)
+            .defaultFocus($adding, true)
+            .onAppear { adding = true }
+            .onReceive(NotificationCenter.default.publisher(for: NSPopover.didShowNotification)) { notification in
+                if let popover = notification.object as? NSPopover, popover.delegate is NSApplicationDelegate {
+                    adding = true
+                }
+            }
         Divider()
         ListSwitcher(store: store)
     }

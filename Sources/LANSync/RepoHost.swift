@@ -144,7 +144,7 @@ enum KeychainEvent: Sendable {
 
     private var identityWarning: String?
     public var warning: String? {
-        let lockWarning = keychainLocked ? "Unlock the Todos Sync signing keychain to resume LAN connections." : nil
+        let lockWarning = keychainLocked ? "Unlock the Riso Todos signing keychain to resume LAN connections." : nil
         let warnings = [lockWarning, keychainIssue?.localizedDescription, observerWarning,
             identityWarning, listener?.warning].compactMap { $0 }
         return warnings.isEmpty ? nil : warnings.joined(separator: " ")
@@ -320,7 +320,7 @@ enum KeychainEvent: Sendable {
         } catch {
             pairing = PairingStore()
             startupError = NSError(domain: "TodosSync.LAN", code: 2, userInfo: [
-                NSLocalizedDescriptionKey: "LAN unavailable. Repair the pairing store and restart Todos Sync.",
+                NSLocalizedDescriptionKey: "LAN unavailable. Repair the pairing store and restart Riso Todos.",
                 NSUnderlyingErrorKey: error,
             ])
         }
@@ -364,7 +364,7 @@ enum KeychainEvent: Sendable {
                     .compactMap { $0.object as? KeychainEvent }
                 let registered = await MainActor.run { registerObserver?() ?? KeychainEvent.registered }
                 if !registered {
-                    observerWarning = "Couldn’t monitor Keychain changes. Restart Todos Sync to retry."
+                    observerWarning = "Couldn’t monitor Keychain changes. Restart Riso Todos to retry."
                 }
                 keychainMonitor = Task { [weak self] in
                     for await event in events {

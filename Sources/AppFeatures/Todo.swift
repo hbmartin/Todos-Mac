@@ -11,13 +11,13 @@ public enum Mutation: Equatable, Sendable {
     case complete(String, Bool)
     case priority(String, Priority)
     case due(String, DueDate?)
-    case delete(String)
+    case delete(String, cleared: TodoItem? = nil)
 
     var target: String {
         switch self {
         case .add(let item): item.id
         case .text(let id, _, _, _), .move(let id, _), .complete(let id, _),
-            .priority(let id, _), .due(let id, _), .delete(let id): id
+            .priority(let id, _), .due(let id, _), .delete(let id, _): id
         }
     }
 
@@ -75,7 +75,11 @@ public enum Mutation: Equatable, Sendable {
         case .due(let key, let due):
             id = key
             snapshot.todos[id]?.due = due
-        case .delete(let key):
+        case .delete(let key, let cleared):
+            if let cleared {
+                guard cleared.completed, cleared.id == key,
+                    snapshot.todos[key]?.sameFields(as: cleared) == true else { return }
+            }
             snapshot.todos[key] = nil
             return
         }
@@ -139,6 +143,7 @@ struct TodoView: View {
     @State private var details = false
     @State private var date = Date()
     @State private var timed = false
+    @State private var dateEdited = false
     @FocusState private var editing: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -193,6 +198,7 @@ struct TodoView: View {
             Button {
                 date = store.item.due?.components.date ?? Date()
                 timed = store.item.due?.components.hour != nil
+                dateEdited = false
                 details = true
             } label: {
                 Image(systemName: "info.circle").font(.system(size: 16))
@@ -206,12 +212,22 @@ struct TodoView: View {
         .overlay(alignment: .bottom) { Divider().padding(.leading, 34) }
     }
 
+    private func saveDate() {
+        let fields: Set<Calendar.Component> =
+            timed ? [.year, .month, .day, .hour, .minute, .timeZone] : [.year, .month, .day]
+        store.send(.due(DueDate(Calendar(identifier: .gregorian).dateComponents(fields, from: date))))
+        dateEdited = false
+    }
+
     private var inspector: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("Details").font(.headline)
                 Spacer()
-                Button("Done") { details = false }
+                Button("Done") {
+                    if dateEdited { saveDate() }
+                    details = false
+                }
             }
             TextEditor(text: binding(.notes)).frame(height: 78)
                 .overlay(RoundedRectangle(cornerRadius: 5).stroke(.quaternary))
@@ -233,15 +249,16 @@ struct TodoView: View {
             }
             Divider()
             DatePicker("Due", selection: $date, displayedComponents: timed ? [.date, .hourAndMinute] : .date)
+                .onChange(of: date) { dateEdited = true }
             HStack {
                 Toggle("Include time", isOn: $timed)
+                    .onChange(of: timed) { dateEdited = true }
                 Spacer()
-                Button("Clear") { store.send(.due(nil)) }.disabled(store.item.due == nil)
-                Button("Set date") {
-                    let fields: Set<Calendar.Component> =
-                        timed ? [.year, .month, .day, .hour, .minute, .timeZone] : [.year, .month, .day]
-                    store.send(.due(DueDate(Calendar(identifier: .gregorian).dateComponents(fields, from: date))))
-                }
+                Button("Clear") {
+                    dateEdited = false
+                    store.send(.due(nil))
+                }.disabled(store.item.due == nil && !dateEdited)
+                Button("Set date", action: saveDate)
             }
             Divider()
             Button("Delete reminder", role: .destructive) { store.send(.delete) }

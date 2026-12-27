@@ -65,7 +65,7 @@ struct Todos {
                 (bridge.mode == "Waiting for access" ? "Waiting for access" : "Transaction watching")
             let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
             return [
-                "Todos " + version,
+                "Riso Todos " + version,
                 "Automerge Repo v1 · " + NetworkStatus.capabilities.joined(separator: ", "),
                 "Listening port " + (network?.port.map(String.init) ?? "unavailable"),
                 network?.message == nil ? nil : "LAN warning",
@@ -218,7 +218,7 @@ struct Todos {
                 return write(mutation, state: &state)
             case .wrote(let mutation, let success):
                 if let index = state.writing.firstIndex(of: mutation) { state.writing.remove(at: index) }
-                if case .delete(let id) = mutation { state.removing[id] = nil }
+                if case .delete(let id, _) = mutation { state.removing[id] = nil }
                 state.failedWrites.removeAll { $0.target == mutation.target && $0.operation == mutation.operation }
                 if !success, state.todos[id: mutation.target] != nil {
                     state.failedWrites.append(mutation)
@@ -268,6 +268,7 @@ struct Todos {
                         state.removing[id] = nil
                         return .cancel(id: id)
                     }
+                    return .merge(.cancel(id: id), write(.delete(id, cleared: row.item), state: &state))
                 }
                 return .merge(.cancel(id: id), write(.delete(id), state: &state))
             case .sortCompletedTodos:

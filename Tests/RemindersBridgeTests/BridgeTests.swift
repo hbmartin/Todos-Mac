@@ -418,6 +418,33 @@ import TodoModel
         #expect(try document.snapshot().todos[item.id]?.externalID == fake.rows.first?.identifier)
     }
 
+    @Test(arguments: [0, 6]) func confirmedClearDoesNotApproveOtherDeletes(extra: Int) async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        let document = try TodoDocument()
+        let store = ShadowStore(url: file)
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        bridge.toggles["inbox"] = true
+        fake.rows = (0..<(6 + extra)).map { index in
+            AppleItem(identifier: String(index), item: TodoItem(title: "Task", listId: "inbox"))
+        }
+        try await bridge.pass()
+        for index in fake.rows.indices { fake.rows[index].item.completed = true }
+        try await bridge.pass()
+        #expect(try document.snapshot().todos.count == 6 + extra)
+        for item in try document.snapshot().todos.values.prefix(6) {
+            _ = try await bridge.clear(item) {
+                try document.edit { $0.todos[item.id] = nil }
+                return document.heads
+            }
+        }
+        try document.edit { $0.todos.removeAll() }
+        let resumed = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        try await resumed.pass()
+        #expect(resumed.status.hasDeletionReview == (extra > 0))
+        #expect(fake.rows.count == (extra > 0 ? 12 : 0))
+    }
+
     @Test(arguments: [true, false]) func cap(_ apply: Bool) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()

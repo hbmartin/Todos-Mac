@@ -183,9 +183,9 @@ enum SigningFailure: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .lookup: "Couldn’t check the Todos Sync signing key. Check Keychain access and retry."
+        case .lookup: "Couldn’t check the Riso Todos signing key. Check Keychain access and retry."
         case .listener: "Couldn’t verify the Mac’s TLS listener. Check Keychain access and retry."
-        case .missing: "The Todos Sync signing identity is missing. Restore it or choose Retry to create a new identity and pair devices again."
+        case .missing: "The Riso Todos signing identity is missing. Restore it or choose Retry to create a new identity and pair devices again."
         case .denied: "Keychain couldn’t sign. Unlock your login keychain and retry. Choose Always Allow for automatic reconnections."
         case .singleUse: "Automatic signing failed. Allow works only once. Retry and choose Always Allow so your phone can reconnect."
         }
