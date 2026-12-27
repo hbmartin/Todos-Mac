@@ -47,6 +47,41 @@ import TodoModel
 public enum CheckpointHistory {
     case unrelated, related, sourceAhead
 
+    public static func isEmpty(_ checkpoint: URL) -> Bool? {
+        guard let document = try? Document(Data(contentsOf: checkpoint)),
+            !document.keys(obj: .ROOT).isEmpty,
+            let snapshot = try? TodoDocument(document).snapshot() else { return nil }
+        return snapshot == DocumentSnapshot()
+    }
+
+    // Base58Check requires at least four decoded bytes even to read the
+    // checksum. A document UUID plus its checksum has at least 20 digits.
+    fileprivate static func parsedID(_ name: String) -> DocumentId? {
+        guard (20...32).contains(name.utf8.count), name.utf8.allSatisfy({ $0 < 128 }) else { return nil }
+        return DocumentId(name)
+    }
+
+    public static func seedRepositoryIfMissing(in directory: URL, id: String) throws {
+        guard parsedID(id) != nil else { return }
+        let base = directory.appending(path: id)
+        let range = directory.appending(path: id + ".incrChanges")
+        guard !FileManager.default.fileExists(atPath: base.path),
+            !FileManager.default.fileExists(atPath: range.path) else { return }
+        try Data(contentsOf: directory.appending(path: "checkpoint")).write(to: base, options: .atomic)
+    }
+
+    private static func repository(_ id: String, in directory: URL) throws -> Document {
+        let base = directory.appending(path: id)
+        let range = directory.appending(path: id + ".incrChanges")
+        var data = Data()
+        if FileManager.default.fileExists(atPath: base.path) { data = try Data(contentsOf: base) }
+        if FileManager.default.fileExists(atPath: range.path) {
+            let chunks = try PropertyListDecoder().decode([Data].self, from: Data(contentsOf: range))
+            for chunk in chunks { data.append(chunk) }
+        }
+        return try Document(data)
+    }
+
     // Reuse a local repository only when its document shares changes with
     // the checkpoint. Publish the ID last so an interrupted write can retry.
     public static func recoverLocalID(in directory: URL, beforeReplacement: () throws -> Void) throws {
@@ -56,9 +91,14 @@ public enum CheckpointHistory {
         let document = try Document(data)
         guard !document.keys(obj: .ROOT).isEmpty else { throw LANError.storage }
         _ = try TodoDocument(document).snapshot()
-        let candidates = try files.contentsOfDirectory(atPath: directory.path).filter { name in
-            name.count <= 32 && DocumentId(name) != nil &&
-                compare(checkpoint, directory.appending(path: name)) != .unrelated
+        let suffix = ".incrChanges"
+        let names = try files.contentsOfDirectory(atPath: directory.path).map { name in
+            name.hasSuffix(suffix) ? String(name.dropLast(suffix.count)) : name
+        }
+        let changes = Set(document.getHistory())
+        let candidates = Set(names).filter { name in
+            guard parsedID(name) != nil, let stored = try? repository(name, in: directory) else { return false }
+            return !changes.isDisjoint(with: stored.getHistory())
         }
         let id: String
         if candidates.count == 1, let existing = candidates.first {
@@ -352,7 +392,7 @@ enum KeychainEvent: Sendable {
         }) {
             throw LANError.storage
         }
-        guard let id = exists ? DocumentId(try String(contentsOf: file, encoding: .utf8)) : DocumentId() else {
+        guard let id = exists ? CheckpointHistory.parsedID(try String(contentsOf: file, encoding: .utf8)) : DocumentId() else {
             throw LANError.storage
         }
         do {

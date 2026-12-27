@@ -4,7 +4,7 @@ import SyncEngine
 import TodoDocument
 import TodoModel
 
-struct Shadow: Codable {
+public struct Shadow: Codable {
     var lastSuccess: Date?
     var snapshot = DocumentSnapshot()
     var heads = Data()
@@ -22,6 +22,31 @@ struct Shadow: Codable {
     var pendingLists: [String: String] = [:]
     var confirmedClears: [String: TodoItem]?
     var rejectedClears: Set<String>?
+    var recoveredItems: Set<String>?
+
+    // A missing list may have been disconnected in the older app. Its
+    // calendar and reminders must stay outside deletion reconciliation.
+    public static func recover(from file: URL, checkpoint: URL, into destination: URL) throws {
+        guard var shadow = try? ShadowStore(url: file).load(),
+            let document = try? TodoDocument(.init(Data(contentsOf: checkpoint))),
+            document.reader.containsRevision(shadow.heads),
+            let current = try? document.snapshot() else { return }
+        let lists = Set(current.lists.keys)
+        for id in Set(shadow.snapshot.lists.keys).union(shadow.calendars.keys).subtracting(lists) {
+            shadow.snapshot.unlink(id)
+            shadow.calendars[id] = nil
+            shadow.linked[id] = nil
+        }
+        shadow.unlinking.formIntersection(lists)
+        shadow.rejectedUnlinks?.formIntersection(lists)
+        shadow.pendingLists = shadow.pendingLists.filter { lists.contains($0.key) }
+        shadow.pending = shadow.pending.filter { lists.contains($0.value.listId) }
+        shadow.identifiers = shadow.identifiers.filter { shadow.snapshot.todos[$0.key] != nil }
+        shadow.confirmedClears = shadow.confirmedClears?.filter { lists.contains($0.value.listId) }
+        shadow.rejectedClears = shadow.rejectedClears?.filter { shadow.snapshot.todos[$0] != nil }
+        shadow.recoveredItems = Set(current.todos.keys).subtracting(shadow.snapshot.todos.keys)
+        try ShadowStore(url: destination).save(shadow)
+    }
 }
 
 struct ShadowStore {
@@ -610,8 +635,13 @@ public struct BridgeStatus: Equatable, Sendable {
             }
             if let match = candidates.first { recovered[match.identifier] = id }
         }
+        // Imported rows newer than the recovered merge base have no local
+        // identifier yet. Only match unique external IDs in the linked list.
+        var knownItems = shadow.snapshot.todos
+        for id in shadow.recoveredItems ?? [] { knownItems[id] = remote.todos[id] }
+        let occurrences = Dictionary(grouping: reminders, by: { $0.item.externalID })
         let externalIDs = Dictionary(
-            grouping: shadow.snapshot.todos.values.compactMap { item in
+            grouping: knownItems.values.compactMap { item in
                 item.externalID.map { ($0, item.id) }
             }, by: { $0.0 })
         let currentIDs = Set(reminders.map(\.identifier))
@@ -626,6 +656,8 @@ public struct BridgeStatus: Equatable, Sendable {
             var key = inverse[value.identifier]?.first ?? recovered[value.identifier]
             if key == nil, let external = item.externalID, let candidates = externalIDs[external],
                 candidates.count == 1, let previous = candidates.first?.1,
+                (shadow.recoveredItems?.contains(previous) != true ||
+                    (knownItems[previous]?.listId == list && occurrences[external]?.count == 1)),
                 !currentIDs.contains(ids[previous] ?? ""), apple.todos[previous] == nil
             {
                 key = previous
@@ -983,6 +1015,7 @@ public struct BridgeStatus: Equatable, Sendable {
         // The document retains the peer's intent, including absent (deleted) rows.
         for id in retry.items { shadow.snapshot.todos[id] = apple.todos[id] }
         for id in retry.lists { shadow.snapshot.lists[id] = apple.lists[id] }
+        shadow.recoveredItems = nil
         shadow.identifiers = imported
         shadow.calendars = shadow.calendars.filter { shadow.snapshot.lists[$0.key] != nil }
         shadow.linked = shadow.linked.filter { shadow.snapshot.lists[$0.key] != nil }
