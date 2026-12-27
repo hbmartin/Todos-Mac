@@ -6,6 +6,7 @@ public struct AppleList: Equatable, Sendable {
     public var id: String
     public var name: String
     public var writable = true
+    var color: CGColor?
 }
 
 struct AppleItem: Sendable {
@@ -36,7 +37,8 @@ enum BridgeError: Error {
     func calendars() throws -> [AppleList] {
         guard authorized else { throw BridgeError.access }
         return store.calendars(for: .reminder).map {
-            AppleList(id: $0.calendarIdentifier, name: $0.title, writable: $0.allowsContentModifications)
+            AppleList(id: $0.calendarIdentifier, name: $0.title, writable: $0.allowsContentModifications,
+                color: $0.cgColor)
         }
     }
 

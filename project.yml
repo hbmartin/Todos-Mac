@@ -13,7 +13,7 @@ targets:
       Release: Config/Base.xcconfig
     settings:
       base:
-        PRODUCT_NAME: Todos Sync
+        PRODUCT_NAME: Todos
         PRODUCT_BUNDLE_IDENTIFIER: com.hbmartin.TodosSync
         SWIFT_VERSION: "6.0"
         SWIFT_TREAT_WARNINGS_AS_ERRORS: YES

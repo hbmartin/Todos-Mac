@@ -107,6 +107,7 @@ struct Todo {
         case due(DueDate?)
         case move(String)
         case delete
+        case clearCompleted
     }
     @Dependency(\.continuousClock) var clock
 
@@ -131,83 +132,120 @@ struct Todo {
 struct TodoView: View {
     let store: StoreOf<Todo>
     let lists: [TodoList]
+    let color: Color
+    let filling: Bool
+    let toggle: () -> Void
+    @State private var hovering = false
     @State private var details = false
+    @State private var date = Date()
+    @State private var timed = false
+    @FocusState private var editing: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private func binding(_ field: TextFieldKind) -> Binding<String> {
         Binding(
             get: { store.drafts[field]?.value ?? (field == .title ? store.item.title : store.item.notes) },
             set: { store.send(.edit(field, $0)) })
     }
-    @State private var editingDate = false
-    @State private var date = Date()
-    @State private var timed = false
+
+    private var metadata: String {
+        var parts: [String] = []
+        if let due = store.item.due, let date = due.components.date {
+            let formatter = DateFormatter()
+            formatter.doesRelativeDateFormatting = true
+            formatter.dateStyle = .medium
+            formatter.timeStyle = due.components.hour == nil ? .none : .short
+            parts.append(formatter.string(from: date))
+        }
+        if store.item.priority != .none {
+            parts.append(String(describing: store.item.priority).capitalized + " priority")
+        }
+        return parts.joined(separator: "  ·  ")
+    }
 
     var body: some View {
-        HStack {
-            Button {
-                store.send(.complete(!store.item.completed))
-            } label: {
-                Image(systemName: store.item.completed ? "checkmark.circle.fill" : "circle")
-            }.accessibilityLabel("Toggle completion").help("Toggle completion")
-            TextField("Untitled", text: binding(.title))
-                .textFieldStyle(.plain)
-                .foregroundStyle(store.item.completed ? .secondary : .primary)
-            Button { details.toggle() } label: {
-                Image(systemName: "note.text")
-            }.help("Edit notes or move reminder").accessibilityLabel("Edit notes or move reminder")
-            .popover(isPresented: $details) {
-                VStack(alignment: .leading) {
-                    Text("Notes").font(.headline)
-                    TextEditor(text: binding(.notes)).frame(width: 280, height: 100)
-                    Picker("List", selection: Binding(
-                        get: { store.item.listId }, set: { store.send(.move($0)) }
-                    )) {
-                        ForEach(lists) { Text($0.name).tag($0.id) }
-                    }.disabled(!store.drafts.isEmpty)
-                }.padding()
+        let done = filling || store.item.completed
+        HStack(alignment: .top, spacing: 10) {
+            Button(action: toggle) {
+                ZStack {
+                    Circle().strokeBorder(color.opacity(0.7), lineWidth: 1.6)
+                    if done {
+                        Circle().fill(color).padding(3).transition(.scale.combined(with: .opacity))
+                    }
+                }.frame(width: 20, height: 20)
+                    .animation(reduceMotion ? nil : .spring(duration: 0.22, bounce: 0.35), value: done)
+                    .frame(width: 24, height: 24).contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel(done ? "Mark incomplete" : "Mark complete")
+            .disabled(filling)
+            VStack(alignment: .leading, spacing: 3) {
+                TextField("Untitled", text: binding(.title), axis: .vertical)
+                    .focused($editing).textFieldStyle(.plain)
+                    .font(.system(size: 15)).foregroundStyle(done ? .secondary : .primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(minHeight: 24)
+                let summary = metadata
+                if !summary.isEmpty {
+                    Text(summary).font(.caption).foregroundStyle(.secondary)
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
             Button {
                 date = store.item.due?.components.date ?? Date()
                 timed = store.item.due?.components.hour != nil
-                editingDate = true
+                details = true
             } label: {
-                if let due = store.item.due {
-                    Text(due.rawValue).font(.caption)
-                } else {
-                    Image(systemName: "calendar")
-                }
-            }.help("Edit due date").accessibilityLabel("Edit due date").popover(isPresented: $editingDate) {
-                VStack {
-                    DatePicker(
-                        "Due", selection: $date, displayedComponents: timed ? [.date, .hourAndMinute] : .date)
-                    Toggle("Include time", isOn: $timed)
-                    HStack {
-                        Button("Clear") {
-                            store.send(.due(nil))
-                            editingDate = false
-                        }
-                        Button("Set") {
-                            let fields: Set<Calendar.Component> =
-                                timed ? [.year, .month, .day, .hour, .minute, .timeZone] : [.year, .month, .day]
-                            store.send(
-                                .due(DueDate(Calendar(identifier: .gregorian).dateComponents(fields, from: date))))
-                            editingDate = false
-                        }
-                    }
-                }.padding()
+                Image(systemName: "info.circle").font(.system(size: 16))
+                    .frame(width: 24, height: 24).contentShape(Rectangle())
+            }.buttonStyle(.plain).foregroundStyle(color)
+                .opacity(hovering || details || editing ? 1 : 0)
+                .help("Reminder details").accessibilityLabel("Reminder details")
+                .popover(isPresented: $details) { inspector }
+        }
+        .padding(.vertical, 8).contentShape(Rectangle()).onHover { hovering = $0 }
+        .overlay(alignment: .bottom) { Divider().padding(.leading, 34) }
+    }
+
+    private var inspector: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Details").font(.headline)
+                Spacer()
+                Button("Done") { details = false }
             }
-            Menu {
-                ForEach(Priority.allCases, id: \.self) { value in
-                    Button(String(describing: value).capitalized) { store.send(.priority(value)) }
+            TextEditor(text: binding(.notes)).frame(height: 78)
+                .overlay(RoundedRectangle(cornerRadius: 5).stroke(.quaternary))
+                .accessibilityLabel("Notes")
+                .overlay(alignment: .topLeading) {
+                    if binding(.notes).wrappedValue.isEmpty {
+                        Text("Notes").foregroundStyle(.tertiary).padding(5).allowsHitTesting(false)
+                    }
                 }
-            } label: {
-                Text(["–", "!", "!!", "!!!"][store.item.priority.rawValue])
-            }.menuStyle(.borderlessButton).fixedSize().help("Priority").accessibilityLabel("Priority")
-            Button(role: .destructive) {
-                store.send(.delete)
-            } label: {
-                Image(systemName: "trash")
-            }.help("Delete reminder").accessibilityLabel("Delete reminder").disabled(!store.drafts.isEmpty)
-        }.buttonStyle(.plain)
+            Picker("List", selection: Binding(
+                get: { store.item.listId }, set: { store.send(.move($0)) }
+            )) {
+                ForEach(lists) { Text($0.name).tag($0.id) }
+            }.disabled(!store.drafts.isEmpty)
+            Picker("Priority", selection: Binding(
+                get: { store.item.priority }, set: { store.send(.priority($0)) }
+            )) {
+                ForEach(Priority.allCases, id: \.self) { Text(String(describing: $0).capitalized).tag($0) }
+            }
+            Divider()
+            DatePicker("Due", selection: $date, displayedComponents: timed ? [.date, .hourAndMinute] : .date)
+            HStack {
+                Toggle("Include time", isOn: $timed)
+                Spacer()
+                Button("Clear") { store.send(.due(nil)) }.disabled(store.item.due == nil)
+                Button("Set date") {
+                    let fields: Set<Calendar.Component> =
+                        timed ? [.year, .month, .day, .hour, .minute, .timeZone] : [.year, .month, .day]
+                    store.send(.due(DueDate(Calendar(identifier: .gregorian).dateComponents(fields, from: date))))
+                }
+            }
+            Divider()
+            Button("Delete reminder", role: .destructive) { store.send(.delete) }
+                .disabled(!store.drafts.isEmpty)
+        }.padding(16).frame(width: 324)
     }
 }

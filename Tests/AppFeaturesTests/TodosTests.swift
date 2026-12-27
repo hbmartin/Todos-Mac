@@ -9,6 +9,14 @@ import TodoModel
     let clock = TestClock()
     let list = TodoList(name: "Work")
 
+    @Test func listSlotsRespectPinsAndKeepEveryListReachable() {
+        let lists = (1...10).map { TodoList(id: String($0), name: "List \($0)") }
+        let slots = ListSlots(lists: lists, pins: ["9", "removed", "8"])
+        #expect(slots.visible.map(\.id) == ["9", "8", "1", "2", "3", "4", "5"])
+        #expect(slots.overflow.map(\.id) == ["6", "7", "10"])
+        #expect(ListSlots(lists: [list], pins: []).overflow.isEmpty)
+    }
+
     func reducer(_ write: @escaping @MainActor @Sendable (Mutation) throws -> Void) -> Todos {
         Todos(mutate: { try write($0); return Data() }, bridge: { _ in }, lan: { _ in }, login: { $0 })
     }
@@ -93,8 +101,10 @@ import TodoModel
         snapshot.todos[first.id]?.completed = true
         snapshot.todos[second.id] = second
         await store.send(.snapshot(snapshot)) { $0.todos[id: first.id]?.item.completed = true }
-        await store.send(.binding(.set(\.filter, .active))) { $0.filter = .active }
+        #expect(store.state.filter == .active)
         #expect(store.state.filteredTodos.map(\.id) == [second.id])
+        await store.send(.binding(.set(\.filter, .all))) { $0.filter = .all }
+        #expect(store.state.filteredTodos.count == 2)
         await clock.advance(by: .seconds(1))
         await store.receive(\.sortCompletedTodos) { $0.todos.swapAt(0, 1) }
         #expect(changes == [.complete(first.id, true)])
@@ -146,6 +156,25 @@ import TodoModel
         #expect(attempts.first?.id == attempts.last?.id)
         #expect(store.state.quickAdd.isEmpty && store.state.failedAdd == nil)
         #expect(store.state.todos[id: item.id]?.drafts.isEmpty == true)
+    }
+
+    @Test(arguments: [true, false]) func clearSkipsReopenedOrMovedReminder(reopened: Bool) async {
+        var item = TodoItem(title: "One", listId: list.id)
+        item.completed = true
+        var changes: [Mutation] = []
+        let store = TestStore(initialState: Todos.State(todos: [.init(item: item)])) {
+            reducer { changes.append($0) }
+        } withDependencies: { $0.continuousClock = clock }
+        store.exhaustivity = .off
+        await store.send(.todos(.element(id: item.id, action: .clearCompleted)))
+        #expect(store.state.removing[item.id] == .clearing(listID: list.id))
+        if reopened { item.completed = false } else { item.listId = "another" }
+        var snapshot = DocumentSnapshot()
+        snapshot.todos[item.id] = item
+        await store.send(.snapshot(snapshot))
+        await clock.advance(by: .seconds(6))
+        await store.receive(\.expire)
+        #expect(store.state.removing.isEmpty && changes.isEmpty)
     }
 
     @Test func independentUndo() async {
