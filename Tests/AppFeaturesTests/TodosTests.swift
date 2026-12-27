@@ -211,6 +211,9 @@ import TodoModel
         }
         try storage.prepare { false }
         let journal = local.appending(path: ".upgrade-pending")
+        if ["missingLocalID", "bothMissing"].contains(scenario) {
+            try JSONEncoder().encode(["phone": phone]).write(to: local.appending(path: "devices.json"))
+        }
         let checkpoint = local.appending(path: "checkpoint")
         try edited.write(to: oldCheckpoint)
         var expected = edited
@@ -264,6 +267,7 @@ import TodoModel
         #expect(try Data(contentsOf: checkpoint) == expected)
         if scenario == "missingLocalID" || scenario == "bothMissing" {
             #expect(try String(contentsOf: local.appending(path: "document-id"), encoding: .utf8) != "doc")
+            #expect(!files.fileExists(atPath: local.appending(path: "devices.json").path))
         }
         if ["linked", "newPhone", "otherV1", "missingStore", "lostStore"].contains(scenario) {
             let data = try Data(contentsOf: local.appending(path: "devices.json"))

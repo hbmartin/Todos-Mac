@@ -49,7 +49,7 @@ public enum CheckpointHistory {
 
     // Reuse a local repository only when its document shares changes with
     // the checkpoint. Publish the ID last so an interrupted write can retry.
-    public static func recoverLocalID(in directory: URL) throws {
+    public static func recoverLocalID(in directory: URL, beforeReplacement: () throws -> Void) throws {
         let files = FileManager.default
         let checkpoint = directory.appending(path: "checkpoint")
         let data = try Data(contentsOf: checkpoint)
@@ -64,6 +64,7 @@ public enum CheckpointHistory {
         if candidates.count == 1, let existing = candidates.first {
             id = existing
         } else {
+            try beforeReplacement()
             id = DocumentId().id
             try data.write(to: directory.appending(path: id), options: .atomic)
         }

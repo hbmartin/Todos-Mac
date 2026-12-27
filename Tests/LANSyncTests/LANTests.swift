@@ -572,7 +572,9 @@ extension LANTests {
         } else {
             try Data(contentsOf: directory.appending(path: "checkpoint")).write(to: repository)
         }
-        try CheckpointHistory.recoverLocalID(in: directory)
+        var replaced = false
+        try CheckpointHistory.recoverLocalID(in: directory) { replaced = true }
+        #expect(replaced == removeRepository)
         let restoredID = try String(contentsOf: file, encoding: .utf8)
         #expect((restoredID != id) == removeRepository)
         let recovered = try await RepoHost(directory: directory, ephemeral: true, preferredPort: 0)

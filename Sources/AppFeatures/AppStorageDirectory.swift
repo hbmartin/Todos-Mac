@@ -286,7 +286,8 @@ public struct AppStorageDirectory: Sendable {
 
     private func recoverLocalDocument() throws {
         try PairingStore.honorRevocations(in: directory, from: legacy, policy: .pause)
-        try CheckpointHistory.recoverLocalID(in: directory)
+        // Restoring an old token cannot change the document ID on a phone.
+        try CheckpointHistory.recoverLocalID(in: directory, beforeReplacement: retireDevices)
     }
 
     private func preservePairings(in staging: URL, entries: inout [URL], fresh: Bool, verify: Bool) throws {
