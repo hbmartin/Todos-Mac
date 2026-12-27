@@ -4,6 +4,6 @@
 bool disableKeychainPrompts(void);
 bool defaultKeychainUnlocked(void);
 OSStatus signingKeychainStatus(SecKeyRef _Nonnull key, bool * _Nonnull unlocked);
-typedef void (*KeychainObserver)(bool unlocked, bool deleted);
+typedef void (*KeychainObserver)(SecKeychainEvent event);
 bool observeKeychainEvents(KeychainObserver _Nonnull callback);
 bool promptToUnlockKeychain(void);

@@ -66,10 +66,17 @@ import TodoModel
 // Security delivers callbacks on the registering run loop. Register once on
 // the app's main thread, then handle the events on the repository actor.
 enum KeychainEvent: Sendable {
-    case lock, unlock, deletion
+    case lock, unlock, addition, deletion
     static let changed = Notification.Name("TodosSyncKeychainChanged")
-    @MainActor static let registered = observeKeychainEvents { unlocked, deleted in
-        let event: KeychainEvent = deleted ? .deletion : (unlocked ? .unlock : .lock)
+    @MainActor static let registered = observeKeychainEvents { change in
+        let event: KeychainEvent
+        switch change {
+        case .lockEvent: event = .lock
+        case .unlockEvent: event = .unlock
+        case .addEvent: event = .addition
+        case .deleteEvent: event = .deletion
+        default: return
+        }
         NotificationCenter.default.post(name: changed, object: event)
     }
 }
@@ -91,10 +98,20 @@ enum KeychainEvent: Sendable {
             !ephemeral && Bundle.main.bundleIdentifier == "com.hbmartin.TodosSync"
         }
 
+        var certificateURL: URL { directory.appendingPathComponent("certificate.der") }
+        var hasCertificate: Bool { FileManager.default.fileExists(atPath: certificateURL.path) }
+
         @concurrent func loadIdentity(allowCreation: Bool) async throws -> sending TLSIdentityStore {
             // Only the cancellable authorization child may wait for a prompt.
             if usesLoginKeychain && !SigningProbe.prepareListenerProcess() {
                 throw SigningFailure.denied
+            }
+            if !ephemeral, hasCertificate {
+                do {
+                    return try TLSIdentityStore(directory: directory, ephemeral: false, tag: tag, allowCreation: false)
+                } catch SigningFailure.missing {
+                    try await Task.sleep(for: .milliseconds(200))
+                }
             }
             return try TLSIdentityStore(directory: directory, ephemeral: ephemeral, tag: tag,
                 allowCreation: allowCreation)
@@ -105,6 +122,8 @@ enum KeychainEvent: Sendable {
     private var listenerRetry: SigningFailure?
     private var lastBoundPort: UInt16?
     private var listenerSetup: Task<Void, Never>?
+    private var firstIdentityPending = false
+    private var recoveryPending = false
     private var keychainMonitor: Task<Void, Never>?
     private var startupRetry: Task<Void, Never>?
     private var keychainIssue: SigningFailure?
@@ -162,7 +181,17 @@ enum KeychainEvent: Sendable {
         signingRequest = request
         pairingAccess = .checking
         defer {
-            if signingRequest === request { signingRequest = nil }
+            if signingRequest === request {
+                signingRequest = nil
+                resumeRecoveryIfNeeded()
+            }
+        }
+        // A background load cannot replace a missing identity. Let it finish
+        // before deciding what this explicit request needs to authorize.
+        if let listenerSetup {
+            await listenerSetup.value
+            guard signingRequest === request else { return }
+            try Task.checkCancellation()
         }
         if let pending = pendingAuthorization {
             do {
@@ -211,6 +240,7 @@ enum KeychainEvent: Sendable {
             guard signingRequest === request else { return }
             if let check = listener.identity.signingCheck {
                 try await check.verifyListener(port: port)
+                guard try listener.identity.isUnlocked() else { throw SigningFailure.denied }
             }
         } catch {
             guard signingRequest === request else { return }
@@ -236,6 +266,7 @@ enum KeychainEvent: Sendable {
         signingRequest = nil
         pairingAccess = .idle
         listener?.closePairing()
+        resumeRecoveryIfNeeded()
     }
 
     public convenience init(directory: URL, ephemeral: Bool = false, preferredPort: UInt16 = 47321) async throws {
@@ -304,22 +335,8 @@ enum KeychainEvent: Sendable {
             try id.id.write(to: file, atomically: true, encoding: .utf8)
         }
         if startupError == nil {
-            let firstIdentity = pairing.devices.isEmpty &&
-                !FileManager.default.fileExists(atPath: directory.appendingPathComponent("certificate.der").path)
-            await startListener(allowCreation: firstIdentity)
-            if pendingAuthorization == nil, let error = startupError as? SigningFailure {
-                pairingAccess = .failed(error.localizedDescription)
-            }
+            firstIdentityPending = pairing.devices.isEmpty && !configuration.hasCertificate
             if configuration.usesLoginKeychain {
-                // A single delayed retry covers a transient signing timeout.
-                // Further recovery is driven by unlock events, never a polling loop.
-                if pendingAuthorization != nil {
-                    startupRetry = Task { [weak self] in
-                        do { try await Task.sleep(for: .seconds(10)) } catch { return }
-                        guard let self, self.listener == nil else { return }
-                        await self.refreshKeychain(unlocked: true)
-                    }
-                }
                 let events = NotificationCenter.default.notifications(named: KeychainEvent.changed)
                     .compactMap { $0.object as? KeychainEvent }
                 if !(await KeychainEvent.registered) { keychainIssue = .lookup }
@@ -330,26 +347,55 @@ enum KeychainEvent: Sendable {
                     }
                 }
             }
+            await startListener(allowCreation: firstIdentityPending)
+            if pendingAuthorization == nil, let error = startupError as? SigningFailure {
+                pairingAccess = .failed(error.localizedDescription)
+            }
+            // One delayed attempt also covers transient item-not-found results.
+            if configuration.usesLoginKeychain, startupError is SigningFailure {
+                startupRetry = Task { [weak self] in
+                    do { try await Task.sleep(for: .seconds(10)) } catch { return }
+                    guard let self, !Task.isCancelled else { return }
+                    await self.requestRecovery()
+                }
+            }
+        }
+    }
+
+    // A Keychain change can arrive before a matching item is queryable.
+    private func confirmMissing(_ check: @AutomergeRepo () async throws -> Void) async throws {
+        do { try await check() }
+        catch SigningFailure.missing {
+            try await Task.sleep(for: .milliseconds(200))
+            try await check()
         }
     }
 
     func keychainChanged(_ event: KeychainEvent) async {
         guard let listener else {
-            if event == .unlock { await refreshKeychain(unlocked: true) }
+            if event == .unlock || (event == .addition && configuration.hasCertificate) {
+                await refreshKeychain(unlocked: true)
+            }
             return
         }
         do {
-            if event == .deletion || keychainIssue != nil {
-                try await listener.identity.signingCheck?.checkPresence()
+            var unlocked = try listener.identity.isUnlocked()
+            var issue: SigningFailure?
+            if unlocked && (event == .deletion || event == .unlock || keychainIssue != nil) {
+                do {
+                    try await confirmMissing { try await listener.identity.signingCheck?.checkPresence() }
+                } catch {
+                    issue = error as? SigningFailure ?? .lookup
+                }
                 guard self.listener === listener else { return }
+                // A lock during the lookup takes precedence over a missing item.
+                unlocked = try listener.identity.isUnlocked()
             }
-            let unlocked = try listener.identity.isUnlocked()
-            keychainIssue = nil
+            keychainIssue = unlocked ? issue : nil
             await refreshKeychain(unlocked: unlocked)
         } catch {
-            guard self.listener === listener else { return }
             keychainLocked = false
-            keychainIssue = error as? SigningFailure ?? .lookup
+            keychainIssue = .lookup
         }
     }
 
@@ -359,9 +405,26 @@ enum KeychainEvent: Sendable {
             listener?.closePairing()
             return
         }
-        if listener == nil, startupError is SigningFailure, signingRequest == nil, listenerSetup == nil {
-            await startListener(allowCreation: false)
-            if failure == nil, signingRequest == nil { pairingAccess = .idle }
+        await requestRecovery()
+    }
+
+    private func requestRecovery() async {
+        guard listener == nil else { return }
+        if signingRequest != nil || listenerSetup != nil {
+            recoveryPending = true
+            return
+        }
+        guard startupError is SigningFailure else { return }
+        recoveryPending = false
+        let canCreate = firstIdentityPending && pairing.devices.isEmpty && !configuration.hasCertificate
+        await startListener(allowCreation: canCreate)
+    }
+
+    private func resumeRecoveryIfNeeded() {
+        guard recoveryPending, signingRequest == nil, listenerSetup == nil else { return }
+        Task {
+            guard recoveryPending else { return }
+            await requestRecovery()
         }
     }
 
@@ -373,7 +436,10 @@ enum KeychainEvent: Sendable {
             return
         }
         let setup = Task {
-            defer { listenerSetup = nil }
+            defer {
+                listenerSetup = nil
+                resumeRecoveryIfNeeded()
+            }
             await installListener(allowCreation: allowCreation)
         }
         listenerSetup = setup
@@ -385,15 +451,15 @@ enum KeychainEvent: Sendable {
         // A denied ACL can be cached for the lifetime of the process that
         // loaded the key. Repeat the child probe on every startup retry.
         if listener == nil, let verifyStartup,
-            let certificate = try? Data(contentsOf: configuration.directory.appendingPathComponent("certificate.der"))
+            let certificate = try? Data(contentsOf: configuration.certificateURL)
         {
             do {
-                try await verifyStartup(certificate)
+                try await confirmMissing { try await verifyStartup(certificate) }
             } catch SigningFailure.missing {
                 guard allowCreation else {
                     pendingAuthorization = nil
                     startupError = SigningFailure.missing
-                    pairingAccess = .failed(SigningFailure.missing.localizedDescription)
+                    if signingRequest == nil { pairingAccess = .failed(SigningFailure.missing.localizedDescription) }
                     return
                 }
             } catch {
@@ -413,11 +479,11 @@ enum KeychainEvent: Sendable {
                 startupError = error as? SigningFailure ?? SigningFailure.denied
                 if case SigningFailure.missing = error {
                     pendingAuthorization = nil
-                    pairingAccess = .failed(error.localizedDescription)
+                    if signingRequest == nil { pairingAccess = .failed(error.localizedDescription) }
                     return
                 }
                 if configuration.usesLoginKeychain,
-                    let saved = try? Data(contentsOf: configuration.directory.appendingPathComponent("certificate.der"))
+                    let saved = try? Data(contentsOf: configuration.certificateURL)
                 {
                     pendingAuthorization = .init(certificate: saved, tag: configuration.tag)
                 }
@@ -432,6 +498,11 @@ enum KeychainEvent: Sendable {
         await listener?.disconnect()
         guard !Task.isCancelled else { return }
         listenerRetry = nil
+        firstIdentityPending = false
+        recoveryPending = false
+        keychainIssue = nil
+        keychainLocked = false
+        if signingRequest == nil { pairingAccess = .idle }
         pendingAuthorization = nil
         startupError = nil
         if !configuration.ephemeral && identity.generatedIdentity && !pairing.devices.isEmpty {
@@ -498,6 +569,7 @@ enum KeychainEvent: Sendable {
     }
 
     public func stop() async {
+        recoveryPending = false
         startupRetry?.cancel()
         keychainMonitor?.cancel()
         closePairing()

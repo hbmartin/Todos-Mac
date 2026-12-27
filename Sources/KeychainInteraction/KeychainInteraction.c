@@ -17,13 +17,13 @@ bool defaultKeychainUnlocked(void) {
 
 static OSStatus keychainChanged(SecKeychainEvent event, SecKeychainCallbackInfo *info, void *context) {
     KeychainObserver observer = context;
-    observer(event == kSecUnlockEvent, event == kSecDeleteEvent);
+    observer(event);
     return errSecSuccess;
 }
 
 bool observeKeychainEvents(KeychainObserver callback) {
     return SecKeychainAddCallback(keychainChanged,
-        kSecLockEventMask | kSecUnlockEventMask | kSecDeleteEventMask, callback) == errSecSuccess;
+        kSecLockEventMask | kSecUnlockEventMask | kSecAddEventMask | kSecDeleteEventMask, callback) == errSecSuccess;
 }
 
 OSStatus signingKeychainStatus(SecKeyRef key, bool *unlocked) {

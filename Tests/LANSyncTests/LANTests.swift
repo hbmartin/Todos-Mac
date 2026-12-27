@@ -228,6 +228,77 @@ extension LANTests {
 }
 
 extension KeychainTests {
+    @Test func firstIdentityCanFinishOnUnlock() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(newID())
+        let tag = Data(newID().utf8)
+        defer {
+            try? FileManager.default.removeItem(at: directory)
+            let query: [CFString: Any] = [kSecClass: kSecClassKey, kSecAttrApplicationTag: tag]
+            SecItemDelete(query as CFDictionary)
+        }
+        // Block the initial save without locking the test runner's login keychain.
+        let seed = try await RepoHost(directory: directory, ephemeral: true, preferredPort: 0)
+        await seed.stop()
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path) }
+        let host = try await RepoHost(directory: directory, ephemeral: false, preferredPort: 0, identityTag: tag)
+        #expect(await host.port == nil)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        await host.keychainChanged(.unlock)
+        #expect(await host.port != nil)
+        #expect(await host.networkStatus.message == nil)
+        #expect(await host.pairingStatus == nil)
+        await host.stop()
+    }
+
+    @Test func recoveryWaitsForPairingAndSetup() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(newID())
+        let tag = Data(newID().utf8)
+        defer {
+            try? FileManager.default.removeItem(at: directory)
+            let query: [CFString: Any] = [kSecClass: kSecClassKey, kSecAttrApplicationTag: tag]
+            SecItemDelete(query as CFDictionary)
+        }
+        let seed = try await RepoHost(directory: directory, ephemeral: false, preferredPort: 0, identityTag: tag)
+        await seed.stop()
+        let attempts = Mutex(0)
+        let resume = AsyncStream<Void>.makeStream()
+        defer { resume.continuation.finish() }
+        let host = try await RepoHost(directory: directory, ephemeral: false, preferredPort: 0,
+            identityTag: tag, verifyStartup: { _ in
+                let attempt = attempts.withLock { count in
+                    count += 1
+                    return count
+                }
+                if attempt == 1 { throw SigningFailure.denied }
+                if attempt == 2 {
+                    for await _ in resume.stream {}
+                    throw SigningFailure.denied
+                }
+                if attempt == 3 { throw SigningFailure.missing }
+            })
+        try await host.preparePairing { _, _ in
+            await host.keychainChanged(.unlock)
+            throw SigningFailure.denied
+        }
+        for _ in 0..<100 {
+            if attempts.withLock({ $0 }) == 2 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(attempts.withLock { $0 } == 2)
+        await host.keychainChanged(.addition)
+        resume.continuation.finish()
+        for _ in 0..<200 {
+            if await host.port != nil { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(attempts.withLock { $0 } == 4)
+        #expect(await host.port != nil)
+        #expect(await host.networkStatus.message == nil)
+        #expect(await host.networkStatus.pairingAccess == .idle)
+        await host.stop()
+    }
+
     @Test func failedSaveAndMissingKeyDoNotRotateIdentity() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(newID())
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -270,14 +341,27 @@ extension KeychainTests {
                 try check.sign()
             })
         await host.keychainChanged(.unlock)
-        #expect(attempts.withLock { $0 } == 2)
+        #expect(attempts.withLock { $0 } == 3)
         #expect(await host.networkStatus.message?.contains("missing") == true)
         #expect(await host.port == nil)
         #expect(SecItemCopyMatching(lookup as CFDictionary, &keys) == errSecItemNotFound)
         #expect(try Data(contentsOf: directory.appendingPathComponent("certificate.der")) == check.certificate)
+        let automatic = Task { await host.keychainChanged(.addition) }
+        for _ in 0..<100 {
+            if attempts.withLock({ $0 }) > 3 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
         try await host.preparePairing { _, check in try check?.sign() }
+        await automatic.value
         #expect(await host.warning?.contains("TLS identity changed") == true)
         #expect(await host.pairingStatus != nil)
+        #expect(SecItemDelete(query as CFDictionary) == errSecSuccess)
+        await host.keychainChanged(.deletion)
+        #expect(await host.warning?.contains("missing") == true)
+        try await host.preparePairing { _, _ in throw SigningFailure.missing }
+        try await host.preparePairing { _, _ in throw SigningFailure.denied }
+        #expect(await host.warning?.contains("missing") == false)
+        #expect(await host.warning?.contains("TLS identity changed") == true)
         await host.stop()
     }
 
@@ -330,7 +414,7 @@ extension KeychainTests {
             })
         #expect(await restarted.port == nil)
         restored.withLock { $0 = true }
-        await restarted.keychainChanged(.unlock)
+        await restarted.keychainChanged(.addition)
         let recoveredPort = try #require(await restarted.port)
         #expect(await restarted.networkStatus.message == nil)
         try await check.verifyListener(port: recoveredPort)
