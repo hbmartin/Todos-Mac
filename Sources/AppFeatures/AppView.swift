@@ -140,7 +140,7 @@ extension MenuDrafts {
         }).values {}
         let failed = store.failedWrites.contains { mutation in
             if case .text = mutation { return false }
-            if case .delete(let id) = mutation { return deletes.contains(id) }
+            if case .delete(let id, _) = mutation { return deletes.contains(id) }
             return writes.contains(mutation) || !previousFailures.contains(mutation)
         }
         if failed { return false }
@@ -248,7 +248,7 @@ public struct AppView: View {
                 if store.lists.isEmpty {
                     VStack(spacing: 12) {
                         Image(systemName: "checklist").font(.system(size: 40)).foregroundStyle(.orange)
-                        Text("Todos").font(.system(size: 30, weight: .bold, design: .rounded))
+                        Text("Riso Todos").font(.system(size: 30, weight: .bold, design: .rounded))
                         Text("Choose the Reminders lists you want here.").foregroundStyle(.secondary)
                         Button("Choose Lists…") { settings = true }.buttonStyle(.borderedProminent)
                     }.frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -295,7 +295,7 @@ public struct AppView: View {
     @ViewBuilder private var recovery: some View {
         if let review = store.bridge.unlinkReview {
             Text("Stop sharing “\(review.calendar.name)”?").font(.headline)
-            Text("Reminders sync is paused. Discarding removes this entire list and all its reminders from Todos and paired devices.")
+            Text("Reminders sync is paused. Discarding removes this entire list and all its reminders from Riso Todos and paired devices.")
                 .font(.caption).fixedSize(horizontal: false, vertical: true)
             if review.unavailable {
                 Text("This Mac can’t confirm that a copy still exists in Apple Reminders. You may lose the only copy.")
@@ -383,7 +383,7 @@ public struct AppView: View {
             GroupBox("Pair Android device") {
                 VStack(alignment: .leading) {
                     Text("Checking Keychain access…")
-                    Text("Choose Always Allow so Todos can sign new connections automatically.")
+                    Text("Choose Always Allow so Riso Todos can sign new connections automatically.")
                         .font(.caption).fixedSize(horizontal: false, vertical: true)
                     Button("Cancel") { store.send(.lan(.cancel)) }
                 }.frame(maxWidth: .infinity, alignment: .leading)

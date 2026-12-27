@@ -21,6 +21,11 @@ struct TodosSyncApp: App {
     @NSApplicationDelegateAdaptor(Delegate.self) var delegate
     var body: some Scene {
         Settings { EmptyView() }
+            .commands {
+                CommandGroup(replacing: .appSettings) {
+                    Button("Settings…") { delegate.showSettings() }.keyboardShortcut(",")
+                }
+            }
     }
 }
 
@@ -44,22 +49,23 @@ private struct MenuContent: View {
     }
 }
 
-@MainActor final class Delegate: NSObject, NSApplicationDelegate, ObservableObject {
+@MainActor final class Delegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, ObservableObject {
     private var host: RepoHost?
     private let directory = URL.applicationSupportDirectory.appending(path: "com.hbmartin.TodosSync")
     private var draftsURL: URL { directory.appending(path: "menu-drafts.json") }
     @Published var controller: MenuController?
-    @Published var message = "Starting Todos…"
+    @Published var message = "Starting Riso Todos…"
     @Published var settings = false
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let popover = NSPopover()
+    private var previousApp: NSRunningApplication?
     private var badge: AnyCancellable?
     private var refreshPermissions: () -> Void = {}
 
     private let warningDot = CALayer()
 
     private func updateIcon(attention: Bool) {
-        let label = attention ? "Todos needs attention" : "Todos"
+        let label = attention ? "Riso Todos needs attention" : "Riso Todos"
         item.button?.image = NSImage(systemSymbolName: "checklist", accessibilityDescription: label)
         warningDot.isHidden = !attention
         item.button?.toolTip = label + " · Right-click for settings"
@@ -100,15 +106,33 @@ private struct MenuContent: View {
     @objc private func syncNow() { controller?.syncNow() }
     @objc private func copyDiagnostics() { controller?.copyDiagnostics() }
     @objc private func quit() { NSApp.terminate(nil) }
-    @objc private func showSettings() {
+    @objc func showSettings() {
         DispatchQueue.main.async { self.show(settings: true) }
+    }
+
+    func popoverShouldClose(_ popover: NSPopover) -> Bool {
+        // A right-click needs the button's mouse-up to open the menu.
+        // For a left-click AppKit consumes the click while dismissing.
+        guard let button = item.button, let event = NSApp.currentEvent,
+            event.type == .rightMouseDown || (event.type == .leftMouseDown && event.modifierFlags.contains(.control)),
+            event.window === button.window else { return true }
+        return !button.bounds.contains(button.convert(event.locationInWindow, from: nil))
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        defer { previousApp = nil }
+        guard NSApp.isActive, let previousApp, !previousApp.isTerminated else { return }
+        previousApp.activate()
     }
 
     private func show(settings: Bool) {
         guard let button = item.button else { return }
         refreshPermissions()
         self.settings = settings
-        NSApp.activate(ignoringOtherApps: true)
+        if let front = NSWorkspace.shared.frontmostApplication, front != .current {
+            previousApp = front
+        }
+        NSApp.activate()
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         if let window = popover.contentViewController?.view.window {
             if let screen = button.window?.screen {
@@ -117,6 +141,31 @@ private struct MenuContent: View {
                 if x != window.frame.minX { window.setFrameOrigin(NSPoint(x: x, y: window.frame.minY)) }
             }
             window.makeKey()
+        }
+    }
+
+    private var instanceLock: FileHandle?
+    private var runningApps: NSKeyValueObservation?
+
+    private func claimStorage() throws -> Bool {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let path = directory.appending(path: "instance.lock").path
+        let descriptor = open(path, O_CREAT | O_RDWR | O_EXLOCK | O_NONBLOCK | O_CLOEXEC, 0o600)
+        guard descriptor >= 0 else {
+            if errno == EWOULDBLOCK { return false }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        instanceLock = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        // Older releases use the same bundle identifier but predate the lock.
+        return !legacyCopyRunning
+    }
+
+    private var legacyCopyRunning: Bool {
+        guard let identifier = Bundle.main.bundleIdentifier else { return false }
+        return NSRunningApplication.runningApplications(withBundleIdentifier: identifier).contains { app in
+            guard app.processIdentifier != ProcessInfo.processInfo.processIdentifier, !app.isTerminated,
+                let executable = app.executableURL?.lastPathComponent else { return false }
+            return executable == "Todos Sync" || executable == "Todos"
         }
     }
 
@@ -131,6 +180,7 @@ private struct MenuContent: View {
         item.button?.action = #selector(clicked(_:))
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         popover.behavior = .transient
+        popover.delegate = self
         // AppKit positions the popover using its initial size, before SwiftUI
         // swaps startup content for the list or Settings.
         let size = NSSize(width: 424, height: 500)
@@ -140,10 +190,14 @@ private struct MenuContent: View {
         popover.contentViewController = hosting
         popover.contentSize = size
         NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, self.popover.isShown,
+            guard let self,
                 event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command else { return event }
+            if event.charactersIgnoringModifiers == "," {
+                self.showSettings()
+                return nil
+            }
+            guard self.popover.isShown else { return event }
             switch event.charactersIgnoringModifiers?.lowercased() {
-            case ",": self.settings = true
             case "r": self.syncNow()
             case "q": self.quit()
             default: return event
@@ -152,11 +206,31 @@ private struct MenuContent: View {
         }
         Task {
             do {
+                guard try claimStorage() else {
+                    if instanceLock != nil {
+                        let alert = NSAlert()
+                        alert.messageText = "An older copy of Todos is running"
+                        alert.informativeText = "Quit Todos Sync or Todos before opening Riso Todos."
+                        alert.runModal()
+                    }
+                    NSApp.terminate(nil)
+                    return
+                }
+                // A legacy app cannot honor our lock. Quit on a run-loop turn
+                // outside the main-actor task so AppKit's modal termination
+                // loop can run the async pending-save and listener shutdown.
+                runningApps = NSWorkspace.shared.observe(\.runningApplications, options: [.initial]) { [weak self] _, _ in
+                    Task { @MainActor in
+                        guard let self, self.legacyCopyRunning else { return }
+                        self.runningApps = nil
+                        self.perform(#selector(self.quit), with: nil, afterDelay: 0)
+                    }
+                }
                 try await start()
             } catch {
                 let failure = error as NSError
                 startupLog.error("Startup failed: \(failure.domain, privacy: .public) code \(failure.code)")
-                message = "Todos couldn’t start. " + String(describing: error)
+                message = "Riso Todos couldn’t start. " + String(describing: error)
                 updateIcon(attention: true)
             }
         }
@@ -165,7 +239,9 @@ private struct MenuContent: View {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let host else { return .terminateNow }
         Task {
+            var promptedForDrafts = false
             let saved = await controller?.finishPendingEdits(savingDraftsTo: draftsURL) {
+                promptedForDrafts = true
                 let alert = NSAlert()
                 alert.messageText = "Quit without saving drafts?"
                 alert.informativeText = "The Mac couldn’t store a local copy. Quitting will lose unsaved text and Quick Add drafts."
@@ -173,8 +249,18 @@ private struct MenuContent: View {
                 alert.addButton(withTitle: "Discard Drafts and Quit").hasDestructiveAction = true
                 return alert.runModal() == .alertSecondButtonReturn
             } ?? true
-            if saved { await host.stop() }
+            if saved {
+                await host.stop()
+            } else if !promptedForDrafts {
+                NSApp.activate()
+                let alert = NSAlert()
+                alert.messageText = "Riso Todos couldn’t quit"
+                alert.informativeText = "A pending change couldn’t be saved. Review it in Settings and retry."
+                alert.addButton(withTitle: "Review Changes")
+                alert.runModal()
+            }
             sender.reply(toApplicationShouldTerminate: saved)
+            if !saved { showSettings() }
         }
         return .terminateLater
     }
@@ -203,10 +289,16 @@ private struct MenuContent: View {
             mutate: { mutation in
                 let dueID: String?
                 if case .due(let id, _) = mutation { dueID = id } else { dueID = nil }
-                return try await host.edit(at: mutation.base, editingDueFor: dueID) {
-                    try mutation.validate(in: $0)
-                    mutation.apply(to: &$0)
+                let edit = {
+                    try await host.edit(at: mutation.base, editingDueFor: dueID) {
+                        try mutation.validate(in: $0)
+                        mutation.apply(to: &$0)
+                    }
                 }
+                if case .delete(_, let cleared?) = mutation {
+                    return try await bridge.clear(cleared, edit: edit)
+                }
+                return try await edit()
             },
             bridge: { [weak self] command in
                 switch command {
