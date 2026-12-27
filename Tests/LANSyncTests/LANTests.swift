@@ -153,7 +153,8 @@ struct LANTests {
 }
 
 extension LANTests {
-    @Test func pairingRequiresUnattendedAccess() async throws {
+    @Test(arguments: [false, true])
+    func pairingRequiresUnattendedAccess(quit: Bool) async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(newID())
         defer { try? FileManager.default.removeItem(at: directory) }
         let host = try await RepoHost(directory: directory, ephemeral: true, preferredPort: 0)
@@ -179,10 +180,14 @@ extension LANTests {
         for await _ in started.stream {}
         #expect(await host.networkStatus.pairingAccess == .checking)
         #expect(await host.pairingStatus == nil)
-        await host.closePairing()
+        if quit { await host.stop() } else { await host.closePairing() }
         try await pending.value
         #expect(await host.pairingStatus == nil)
         #expect(await host.networkStatus.pairingAccess == .idle)
+        if quit {
+            #expect(await host.port == nil)
+            return
+        }
         try await host.openPairing()
         #expect(await host.pairingStatus != nil)
         await host.stop()
@@ -262,6 +267,22 @@ extension KeychainTests {
         try await cancelAndRetry()
         #expect(await host.warning?.contains("TLS identity changed") == true)
         #expect(await host.pairingStatus != nil)
+        let boundPort = try #require(await host.port)
+        let certificate = directory.appendingPathComponent("certificate.der")
+        let saved = try Data(contentsOf: certificate)
+        try await host.preparePairing { _, _ in throw SigningFailure.listener }
+        try FileManager.default.removeItem(at: certificate)
+        try FileManager.default.createDirectory(at: certificate, withIntermediateDirectories: false)
+        try await host.preparePairing { _, _ in Issue.record("Identity reload should fail") }
+        #expect(await host.pairingStatus == nil)
+        #expect(await host.port == boundPort)
+        _ = try await host.issue()
+        let check = TLSIdentityStore.SigningCheck(certificate: saved, tag: tag)
+        try await check.verifyListener(port: boundPort)
+        try FileManager.default.removeItem(at: certificate)
+        try saved.write(to: certificate)
+        try await host.preparePairing { _, check in try check?.sign() }
+        #expect(await host.pairingStatus != nil)
         #expect(await host.port != nil)
         #expect(try host.document.snapshot().lists[list.id]?.name == list.name)
         await host.stop()
@@ -336,7 +357,22 @@ struct PairingTests {
         #expect(await other.warning != nil)
         #expect(fallback != port)
         #expect(try await other.issue().hasSuffix("&port=\(fallback)"))
+        let original = try await other.issue()
         await first.stop()
+        // Simulate a failed live TLS probe while the port still looks ready.
+        try await other.preparePairing { _, _ in throw SigningFailure.listener }
+        #expect(await other.pairingStatus == nil)
+        try await other.openPairing()
+        #expect(await other.pairingStatus != nil)
+        #expect(await other.port == fallback)
+        #expect(await other.warning != nil)
+        // An ephemeral host always generates a new certificate on rebuild.
+        let replacement = try await other.issue()
+        func fingerprint(_ link: String) -> String? {
+            URLComponents(string: link)?.queryItems?.first { $0.name == "fingerprint" }?.value
+        }
+        let changed = fingerprint(original) != fingerprint(replacement)
+        #expect(changed)
         await other.stop()
     }
 }

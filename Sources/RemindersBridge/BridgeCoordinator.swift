@@ -661,7 +661,11 @@ public struct BridgeStatus: Equatable, Sendable {
             if Plan.needsApproval(for: unapprovedCount - deferredCount),
                 let first = requestedUnlinks.compactMap({ unlinkRetries[$0]?.deadline }).min()
             {
-                released = requestedUnlinks.filter { unlinkRetries[$0]?.deadline == first }
+                // Omitted deletes finish the previous attempt ahead of the
+                // next Refresh group. Combining them can reopen bulk review.
+                released = deferredRefreshDeletes.isEmpty
+                    ? requestedUnlinks.filter { unlinkRetries[$0]?.deadline == first }
+                    : []
             }
             waiting = deferred.union(requestedUnlinks.subtracting(released))
         }
