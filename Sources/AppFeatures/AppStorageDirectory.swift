@@ -232,6 +232,13 @@ public struct AppStorageDirectory: Sendable {
             try files.createDirectory(at: staging, withIntermediateDirectories: false)
             defer { try? files.removeItem(at: staging) }
             try preservePairings(in: staging, entries: &sourceEntries, fresh: fresh)
+            // A strict descendant shares the local document's history. A
+            // missing legacy shadow must not turn linked lists into new ones.
+            let shadow = directory.appending(path: "shadow.json")
+            if sourceAhead && files.fileExists(atPath: shadow.path) &&
+                !sourceEntries.contains(where: { $0.lastPathComponent == shadow.lastPathComponent }) {
+                sourceEntries.append(shadow)
+            }
             let drafts = directory.appending(path: "menu-drafts.json")
             if !fresh && files.fileExists(atPath: drafts.path) {
                 sourceEntries.removeAll { $0.lastPathComponent == drafts.lastPathComponent }
