@@ -419,6 +419,7 @@ private struct MenuContent: View {
                 case .replaceIdentity: try await host.openPairing(replaceIdentity: true)
                 case .cancel: await host.closePairing()
                 case .revoke(let device): try await host.revoke(device)
+                case .restoreDevice(let device): try host.pairing.restore(device)
                 case .copyLink:
                     let link = try await host.issue()
                     NSPasteboard.general.clearContents()

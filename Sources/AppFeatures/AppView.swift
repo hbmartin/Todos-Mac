@@ -202,6 +202,7 @@ public struct AppView: View {
     @Binding private var settings: Bool
     @State private var issuingLink = false
     @State private var revoking: PairedDevice?
+    @State private var restoring: PairedDevice?
     @State private var addresses: [ManualAddress] = []
     @Environment(\.colorScheme) private var scheme
 
@@ -471,13 +472,23 @@ public struct AppView: View {
                     HStack {
                         VStack(alignment: .leading) {
                             Text(device.name + " · " + device.id.suffix(8))
-                            Text(device.connected ? "Connected" : "Offline · Last seen " +
+                            Text(device.needsApproval ? "Access paused after upgrade" : device.connected ? "Connected" : "Offline · Last seen " +
                                 (device.lastSeen?.formatted() ?? "unknown"))
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
+                        if device.needsApproval {
+                            Button("Restore…") { restoring = device }
+                        }
                         Button("Revoke…") { revoking = device }
                     }
+                }
+                .confirmationDialog("Restore access for \(restoring?.id ?? "")?", isPresented: Binding(
+                    get: { restoring != nil }, set: { if !$0 { restoring = nil } }
+                ), presenting: restoring) { device in
+                    Button("Restore access") { store.send(.lan(.restoreDevice(device.id))) }
+                } message: { _ in
+                    Text("The old pairing record could not confirm access. Restore only a device you still trust. It will be able to read and edit all shared lists.")
                 }
                 .confirmationDialog("Revoke access for \(revoking?.id ?? "")?", isPresented: Binding(
                     get: { revoking != nil }, set: { if !$0 { revoking = nil } }

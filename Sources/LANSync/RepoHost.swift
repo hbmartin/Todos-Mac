@@ -44,6 +44,20 @@ import TodoModel
     }
 }
 
+public enum CheckpointHistory {
+    case unrelated, related, sourceAhead
+
+    public static func compare(_ first: URL, _ second: URL) -> Self {
+        if FileManager.default.contentsEqual(atPath: first.path, andPath: second.path) { return .related }
+        guard let local = try? Document(Data(contentsOf: first)),
+            let source = try? Document(Data(contentsOf: second)) else { return .unrelated }
+        let localChanges = Set(local.getHistory())
+        let sourceChanges = Set(source.getHistory())
+        guard !localChanges.isDisjoint(with: sourceChanges) else { return .unrelated }
+        return localChanges.isStrictSubset(of: sourceChanges) ? .sourceAhead : .related
+    }
+}
+
 @AutomergeRepo final class Checkpoint {
     let url: URL
     private(set) var failure: String?
@@ -145,8 +159,9 @@ enum KeychainEvent: Sendable {
     private var identityWarning: String?
     public var warning: String? {
         let lockWarning = keychainLocked ? "Unlock the Riso Todos signing keychain to resume LAN connections." : nil
+        let review = pairing.hasPending ? "Review paused devices in Settings to restore or revoke access." : nil
         let warnings = [lockWarning, keychainIssue?.localizedDescription, observerWarning,
-            identityWarning, listener?.warning].compactMap { $0 }
+            identityWarning, listener?.warning, review].compactMap { $0 }
         return warnings.isEmpty ? nil : warnings.joined(separator: " ")
     }
     public var storageFailure: String? { storage.failure }
@@ -358,7 +373,7 @@ enum KeychainEvent: Sendable {
             try id.id.write(to: file, atomically: true, encoding: .utf8)
         }
         if startupError == nil {
-            firstIdentityPending = pairing.devices.isEmpty && !configuration.hasCertificate
+            firstIdentityPending = !pairing.hasCredentials && !configuration.hasCertificate
             if configuration.usesLoginKeychain || registerObserver != nil {
                 let events = NotificationCenter.default.notifications(named: KeychainEvent.changed)
                     .compactMap { $0.object as? KeychainEvent }
@@ -439,7 +454,7 @@ enum KeychainEvent: Sendable {
     }
 
     private var canCreateFirstIdentity: Bool {
-        firstIdentityPending && pairing.devices.isEmpty && !configuration.hasCertificate
+        firstIdentityPending && !pairing.hasCredentials && !configuration.hasCertificate
     }
 
     private func requestRecovery() async {
@@ -543,7 +558,7 @@ enum KeychainEvent: Sendable {
         if signingRequest == nil { pairingAccess = .idle }
         pendingAuthorization = nil
         startupError = nil
-        if !configuration.ephemeral && identity.generatedIdentity && !pairing.devices.isEmpty {
+        if !configuration.ephemeral && identity.generatedIdentity && pairing.hasCredentials {
             identityWarning = "The Mac’s TLS identity changed. Revoke previous pairings and pair devices again."
         }
         let listener = WebSocketListenerProvider(

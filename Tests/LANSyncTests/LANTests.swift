@@ -624,6 +624,43 @@ struct PairingTests {
 }
 
 struct CredentialTests {
+    @Test(arguments: ["omitted", "malformed", "broken", "revoked"])
+    func credentialReview(reason: String) throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appending(path: newID())
+        defer { try? files.removeItem(at: root) }
+        let legacy = root.appending(path: "old")
+        try files.createDirectory(at: legacy, withIntermediateDirectories: true)
+        let store = try PairingStore(directory: root)
+        let header = "Bearer " + (try store.issue())
+        let id = try #require(store.deviceID(for: header))
+        let oldFile = legacy.appending(path: "devices.json")
+        switch reason {
+        case "revoked":
+            try files.copyItem(at: root.appending(path: "devices.json"), to: oldFile)
+            try PairingStore(directory: legacy).update(id, nil)
+        case "broken":
+            try files.createSymbolicLink(at: oldFile, withDestinationURL: root.appending(path: "missing"))
+        case "malformed": try Data([1]).write(to: oldFile)
+        default: try Data("{}".utf8).write(to: oldFile)
+        }
+        try PairingStore.honorRevocations(in: root, from: legacy)
+        let restarted = try PairingStore(directory: root)
+        #expect(restarted.deviceID(for: header) == nil)
+        if reason == "revoked" {
+            #expect(restarted.authorization(for: header) == .revoked)
+            #expect(throws: LANError.self) { try restarted.restore(id) }
+        } else {
+            #expect(restarted.devices(connected: []).first?.needsApproval == true)
+            try restarted.restore(id)
+            #expect(try PairingStore(directory: root).deviceID(for: header) == id)
+            try PairingStore.honorRevocations(in: root, from: legacy)
+            let paused = try PairingStore(directory: root)
+            try paused.update(id, nil)
+            #expect(try PairingStore(directory: root).authorization(for: header) == .revoked)
+        }
+    }
+
     @Test func migrationFailureAndRestart() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(newID())
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
