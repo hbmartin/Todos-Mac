@@ -390,7 +390,7 @@ import TodoModel
         #expect(fake.rows.first?.item.listId == "inbox")
     }
 
-    @Test(arguments: ["disconnect", "import", "mismatch"])
+    @Test(arguments: ["disconnect", "import", "mismatch", "journal"])
     func recoverOlderShadow(action: String) async throws {
         let checkpoint = file.appendingPathExtension("checkpoint")
         defer {
@@ -404,13 +404,18 @@ import TodoModel
         bridge.toggles["inbox"] = true
         _ = try fake.save(TodoItem(title: "Existing", listId: "inbox"), calendar: "inbox", identifier: nil)
         try await bridge.pass()
-        let original = try store.load()
-        if action == "disconnect" {
+        var original = try store.load()
+        if action == "journal" {
+            let list = try #require(original.calendars.first?.key)
+            let item = TodoItem(title: "Saved before publication", listId: list)
+            try document.edit { $0.todos[item.id] = item }
+            original.identifiers[item.id] = try fake.save(item, calendar: "inbox", identifier: nil).identifier
+        } else if action == "disconnect" {
             bridge.toggles["inbox"] = false
         } else {
             _ = try fake.save(TodoItem(title: "Later", listId: "inbox"), calendar: "inbox", identifier: nil)
         }
-        try await bridge.pass()
+        if action != "journal" { try await bridge.pass() }
         let before = try document.snapshot()
         try document.raw.save().write(to: checkpoint)
         try FileManager.default.removeItem(at: file)

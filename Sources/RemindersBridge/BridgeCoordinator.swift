@@ -41,7 +41,10 @@ public struct Shadow: Codable {
         shadow.rejectedUnlinks?.formIntersection(lists)
         shadow.pendingLists = shadow.pendingLists.filter { lists.contains($0.key) }
         shadow.pending = shadow.pending.filter { lists.contains($0.value.listId) }
-        shadow.identifiers = shadow.identifiers.filter { shadow.snapshot.todos[$0.key] != nil }
+        // EventKit saves are journaled before the snapshot is published.
+        shadow.identifiers = shadow.identifiers.filter { id, _ in
+            shadow.snapshot.todos[id] != nil || current.todos[id].map { lists.contains($0.listId) } == true
+        }
         shadow.confirmedClears = shadow.confirmedClears?.filter { lists.contains($0.value.listId) }
         shadow.rejectedClears = shadow.rejectedClears?.filter { shadow.snapshot.todos[$0] != nil }
         shadow.recoveredItems = Set(current.todos.keys).subtracting(shadow.snapshot.todos.keys)
