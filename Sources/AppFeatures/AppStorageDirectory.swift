@@ -159,8 +159,14 @@ public struct AppStorageDirectory: Sendable {
         let freshUpgrade = files.fileExists(atPath: pending.path)
         var isDirectory: ObjCBool = false
         guard files.fileExists(atPath: legacy.path, isDirectory: &isDirectory) else {
-            if freshUpgrade { throw CocoaError(.fileReadNoSuchFile) }
+            if freshUpgrade {
+                let name = try String(contentsOf: pending, encoding: .utf8)
+                guard name.hasPrefix("Legacy-"), UUID(uuidString: String(name.dropFirst(7))) != nil,
+                    files.fileExists(atPath: directory.appending(path: name).path, isDirectory: &isDirectory),
+                    isDirectory.boolValue else { throw CocoaError(.fileReadNoSuchFile) }
+            }
             try Self.marker.write(to: legacy, options: .withoutOverwriting)
+            if freshUpgrade { try files.removeItem(at: pending) }
             return
         }
         guard isDirectory.boolValue else {
@@ -192,6 +198,7 @@ public struct AppStorageDirectory: Sendable {
             guard [ENOTSUP, EOPNOTSUPP, ENOSYS, EINVAL].contains(failure) else {
                 throw POSIXError(POSIXErrorCode(rawValue: failure) ?? .EIO)
             }
+            if freshUpgrade { try Data(archive.lastPathComponent.utf8).write(to: pending, options: .atomic) }
             try files.moveItem(at: legacy, to: archive)
             try Self.marker.write(to: legacy, options: .withoutOverwriting)
         }

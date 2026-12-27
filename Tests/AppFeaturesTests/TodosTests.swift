@@ -150,6 +150,22 @@ import TodoModel
         #expect(saved["revoked"] as? [String] == [digest])
     }
 
+    @Test func resumeAfterArchiveMove() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let storage = AppStorageDirectory(root: root)
+        try storage.prepare { false }
+        let archive = storage.directory.appending(path: "Legacy-\(UUID().uuidString)")
+        let pending = storage.directory.appending(path: ".upgrade-pending")
+        try Data(archive.lastPathComponent.utf8).write(to: pending)
+        #expect(throws: CocoaError.self) { try storage.retireLegacy { false } }
+        try files.createDirectory(at: archive, withIntermediateDirectories: false)
+        try storage.retireLegacy { false }
+        try storage.retireLegacy { false }
+        #expect(!files.fileExists(atPath: pending.path))
+    }
+
     @Test func repairSkippedIDForCopiedCheckpoint() throws {
         let files = FileManager.default
         let root = files.temporaryDirectory.appending(path: UUID().uuidString)
