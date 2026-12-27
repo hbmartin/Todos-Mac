@@ -294,6 +294,14 @@ public final class PairingStore: Sendable {
         records.withLock { $0 = loaded }
     }
 
+    // An older, interrupted migration may have copied active credentials
+    // before the previous app recorded a revocation.
+    public func honorRevocations(from legacy: PairingStore) throws {
+        let revoked = legacy.records.withLock { $0.revoked }
+        let retired = records.withLock { $0.active.filter { revoked.contains($0.value) } }
+        for id in retired.keys { try update(id, nil) }
+    }
+
     func devices(connected: Set<String>) -> [PairedDevice] {
         records.withLock { records in
             records.active.keys.sorted().map {

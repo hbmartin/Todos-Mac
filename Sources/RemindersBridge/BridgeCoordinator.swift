@@ -88,6 +88,7 @@ public struct BridgeStatus: Equatable, Sendable {
     var scheduled = false
     private var historyOnly = true
     private var waitingForAccess = false
+    private let incompatibleShadow: Bool
     var toggles: [String: Bool] = [:]
     // EventKit generates fresh model UUIDs on fetch. Compare the actual Apple
     // identifiers and reminder fields when retrying an approved calendar delete.
@@ -167,8 +168,11 @@ public struct BridgeStatus: Equatable, Sendable {
         shadow = try store.load()
         // A shadow from a different document makes every missing list look
         // like a peer deletion. Refuse it before enabling any EventKit writes.
-        if !shadow.snapshot.lists.isEmpty || !shadow.snapshot.todos.isEmpty {
-            guard document.containsRevision(shadow.heads) else { throw BridgeError.incompleteSnapshot }
+        incompatibleShadow = (!shadow.snapshot.lists.isEmpty || !shadow.snapshot.todos.isEmpty)
+            && !document.containsRevision(shadow.heads)
+        if incompatibleShadow {
+            status.error = "Reminders sync paused. The saved sync record belongs to another document. Quit Riso Todos, restore the matching shadow.json and document files from the same backup, then reopen."
+            return
         }
         status.lastSync = shadow.lastSuccess
     }
@@ -181,6 +185,11 @@ public struct BridgeStatus: Equatable, Sendable {
     }
 
     public func start(refresh: Bool = false) {
+        if incompatibleShadow {
+            status.remindersAuthorized = gateway.authorized
+            notify()
+            return
+        }
         if refresh {
             refreshRetries = Set(unlinkRetries.keys).union(approvedLists.keys)
         }
@@ -224,6 +233,7 @@ public struct BridgeStatus: Equatable, Sendable {
     }
 
     public func toggle(_ id: String, enabled: Bool) {
+        guard !incompatibleShadow else { return }
         toggles[id] = enabled
         // Persist both directions before the debounced pass, even without EventKit access.
         if let list = documentList(for: id) {
@@ -264,6 +274,7 @@ public struct BridgeStatus: Equatable, Sendable {
     // A document revision may wake reconciliation before its edit returns.
     // Register consent only after the edit commits, including during Quit.
     public func clear(_ item: TodoItem, edit: () async throws -> Data) async throws -> Data {
+        if incompatibleShadow { return try await edit() }
         clearing += 1
         defer { clearing -= 1 }
         let heads = try await edit()
@@ -471,6 +482,7 @@ public struct BridgeStatus: Equatable, Sendable {
     }
 
     func pass(historyOnly: Bool = false) async throws {
+        guard !incompatibleShadow else { return }
         do { try await reconcile(historyOnly: historyOnly) }
         catch {
             failure(error)
@@ -656,7 +668,13 @@ public struct BridgeStatus: Equatable, Sendable {
             linked: shadow.linked, listSizes: sizes)
         var contents = [String: ListContents]()
         var unapprovedCount = plan.deletionCount
-        var needsListReview = false
+        // A calendar delete subsumes its rows, so the planner no longer
+        // includes those Clear IDs in deleteTodos.
+        let reviewedRows = (shadow.rejectedClears ?? []).union(heldPlan?.deleteTodos ?? [])
+        var needsListReview = reviewedRows.contains { key in
+            guard let list = apple.todos[key]?.listId else { return false }
+            return plan.deleteLists.contains(list)
+        }
         approvedLists = approvedLists.filter { plan.deleteLists.contains($0.key) }
         for id in plan.deleteLists {
             guard let calendar = shadow.calendars[id], let list = apple.lists[id] else {
@@ -722,6 +740,9 @@ public struct BridgeStatus: Equatable, Sendable {
         var retryDue = false
         var excludedRefreshDeletes = Set<String>()
         for id in rejectedDeletes {
+            // The retry deadline applies to writes, never to displaying
+            // the Clear review or preserving it in the next shadow.
+            if shadow.rejectedClears?.contains(id) == true { continue }
             guard let list = apple.todos[id]?.listId else { continue }
             let paused = waiting.contains(list) && !deferredRefreshDeletes.contains(id)
             // A Clear recovery keeps independent writes running. Only a

@@ -1344,10 +1344,58 @@ import TodoModel
         let bridge = try BridgeCoordinator(gateway: fake, document: TodoDocument(), store: store)
         bridge.toggles["inbox"] = true
         try await bridge.pass()
-        #expect(throws: BridgeError.self) {
-            _ = try BridgeCoordinator(gateway: fake, document: TodoDocument(), store: store)
-        }
+        let before = try Data(contentsOf: file)
+        let paused = try BridgeCoordinator(gateway: fake, document: TodoDocument(), store: store)
+        paused.start()
+        paused.toggle("inbox", enabled: false)
+        try await paused.pass()
+        #expect(paused.status.error?.contains("another document") == true)
+        #expect(!paused.status.healthy)
+        #expect(try Data(contentsOf: file) == before)
         #expect(fake.calendarDeleteAttempts == 0)
+    }
+
+    @Test(arguments: [true, false]) func clearReviewSurvivesListChange(disconnect: Bool) async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        fake.lists.append(AppleList(id: "home", name: "Home"))
+        fake.rows = (0..<6).map { AppleItem(identifier: String($0), item: TodoItem(title: "Task", listId: "inbox")) }
+        let document = try TodoDocument()
+        let store = ShadowStore(url: file)
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        bridge.toggles = ["inbox": true, "home": true]
+        try await bridge.pass()
+        let inbox = try #require(bridge.documentList(for: "inbox"))
+        for index in fake.rows.indices { fake.rows[index].item.completed = true }
+        try await bridge.pass()
+        for item in try document.snapshot().todos.values {
+            _ = try await bridge.clear(item) {
+                try document.edit { $0.todos[item.id] = nil }
+                return document.heads
+            }
+        }
+        if disconnect { bridge.toggles["inbox"] = false }
+        fake.rejected = Set(fake.rows.map(\.identifier))
+        try await bridge.pass()
+        try await bridge.pass()
+        #expect(bridge.status.reviewingFailedClear)
+        #expect(try store.load().rejectedClears?.count == 6)
+        if disconnect {
+            fake.rows.append(AppleItem(identifier: "new", item: TodoItem(title: "New", listId: "home")))
+            try await bridge.pass()
+            #expect(try document.snapshot().todos.values.contains { $0.title == "New" })
+            #expect(bridge.status.held == 6)
+        } else {
+            fake.rows.removeLast(5)
+            try document.edit { $0.lists[inbox] = nil }
+            try await bridge.pass()
+            #expect(fake.calendarDeleteAttempts == 0)
+            #expect(bridge.status.deletionPreview.contains("Entire list · Inbox"))
+            bridge.decision = false
+            try await bridge.pass()
+            #expect(try document.snapshot().lists[inbox] != nil)
+            #expect(fake.calendarDeleteAttempts == 0)
+        }
     }
 
     @Test(arguments: [0, 1]) func failedClearAllowsIndependentListChanges(size: Int) async throws {
