@@ -65,9 +65,27 @@ public enum CheckpointHistory {
         guard parsedID(id) != nil else { return }
         let base = directory.appending(path: id)
         let range = directory.appending(path: id + ".incrChanges")
-        guard !FileManager.default.fileExists(atPath: base.path),
-            !FileManager.default.fileExists(atPath: range.path) else { return }
-        try Data(contentsOf: directory.appending(path: "checkpoint")).write(to: base, options: .atomic)
+        guard !FileManager.default.fileExists(atPath: base.path) else { return }
+        let data = try Data(contentsOf: directory.appending(path: "checkpoint"))
+        // Compaction may leave an empty chunk array. Only a self-contained
+        // range with all checkpoint changes can stand in for the base.
+        if FileManager.default.fileExists(atPath: range.path) {
+            let bytes = try Data(contentsOf: range)
+            let changes = try Document(data).getHistory()
+            let chunks = try? PropertyListDecoder().decode([Data].self, from: bytes)
+            if let chunks {
+                let updates = chunks.reduce(into: Data()) { $0.append($1) }
+                if let stored = try? Document(updates), Set(changes).isSubset(of: stored.getHistory()) { return }
+                // Deltas may require the missing base to decode.
+                if (try? Document(data + updates)) != nil {
+                    try data.write(to: base, options: .atomic)
+                    return
+                }
+            }
+            let backup = directory.appending(path: "Unverified-\(UUID().uuidString).incrChanges")
+            try FileManager.default.moveItem(at: range, to: backup)
+        }
+        try data.write(to: base, options: .atomic)
     }
 
     private static func repository(_ id: String, in directory: URL) throws -> Document {
@@ -82,15 +100,13 @@ public enum CheckpointHistory {
         return try Document(data)
     }
 
-    // Reuse a local repository only when its document shares changes with
-    // the checkpoint. Publish the ID last so an interrupted write can retry.
-    public static func recoverLocalID(in directory: URL, beforeReplacement: () throws -> Void) throws {
+    public static func repositoryID(in directory: URL) throws -> String? {
+        let document = try Document(Data(contentsOf: directory.appending(path: "checkpoint")))
+        return try repositoryID(in: directory, matching: document)
+    }
+
+    private static func repositoryID(in directory: URL, matching document: Document) throws -> String? {
         let files = FileManager.default
-        let checkpoint = directory.appending(path: "checkpoint")
-        let data = try Data(contentsOf: checkpoint)
-        let document = try Document(data)
-        guard !document.keys(obj: .ROOT).isEmpty else { throw LANError.storage }
-        _ = try TodoDocument(document).snapshot()
         let suffix = ".incrChanges"
         let names = try files.contentsOfDirectory(atPath: directory.path).map { name in
             name.hasSuffix(suffix) ? String(name.dropLast(suffix.count)) : name
@@ -100,8 +116,17 @@ public enum CheckpointHistory {
             guard parsedID(name) != nil, let stored = try? repository(name, in: directory) else { return false }
             return !changes.isDisjoint(with: stored.getHistory())
         }
+        return candidates.count == 1 ? candidates.first : nil
+    }
+
+    // Publish the ID last so an interrupted write can retry.
+    public static func recoverLocalID(in directory: URL, beforeReplacement: () throws -> Void) throws {
+        let data = try Data(contentsOf: directory.appending(path: "checkpoint"))
+        let document = try Document(data)
+        guard !document.keys(obj: .ROOT).isEmpty else { throw LANError.storage }
+        _ = try TodoDocument(document).snapshot()
         let id: String
-        if candidates.count == 1, let existing = candidates.first {
+        if let existing = try repositoryID(in: directory, matching: document) {
             id = existing
         } else {
             try beforeReplacement()
@@ -417,6 +442,7 @@ enum KeychainEvent: Sendable {
             networks: [])
         if exists {
             let saved = try Document(Data(contentsOf: storage.url))
+            try CheckpointHistory.seedRepositoryIfMissing(in: directory, id: id.id)
             let handle = try await repo.find(id: id)
             try handle.doc.merge(other: saved)
             live = try TodoDocument(handle.doc)

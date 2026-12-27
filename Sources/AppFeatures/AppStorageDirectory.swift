@@ -129,6 +129,7 @@ public struct AppStorageDirectory: Sendable {
             let temporary = destination.appending(path: ".import-\(UUID().uuidString)")
             defer { try? files.removeItem(at: temporary) }
             try files.copyItem(at: source, to: temporary)
+            if name == "devices.json", !PairingStore.isValid(try Data(contentsOf: temporary)) { continue }
             try files.moveItem(at: temporary, to: target)
         }
     }
@@ -194,6 +195,10 @@ public struct AppStorageDirectory: Sendable {
         } catch CocoaError.fileReadNoSuchFile where hasLocal {
             oldID = nil
         }
+        if !hasLocal && hasSource && oldID == nil {
+            // Select the matching repository before refresh filters its files.
+            oldID = try CheckpointHistory.repositoryID(in: legacy)
+        }
         let inferredIdentity = oldID == nil && history != .unrelated
         if inferredIdentity {
             if currentID == nil {
@@ -211,7 +216,10 @@ public struct AppStorageDirectory: Sendable {
             try reconcileDevices(entries, policy: copied ? .pause : .explicitRevocationsOnly)
             return
         }
-        let replacePlaceholder = currentID == nil && oldID != nil && history == .unrelated &&
+        let hasSyncState = ["devices.json", "shadow.json"].contains {
+            files.fileExists(atPath: directory.appending(path: $0).path)
+        }
+        let replacePlaceholder = !hasSyncState && currentID == nil && oldID != nil && history == .unrelated &&
             CheckpointHistory.isEmpty(checkpoint) == true && CheckpointHistory.isEmpty(sourceCheckpoint) == false
         if hasLocal && currentID == nil && history == .unrelated && !replacePlaceholder {
             try recoverLocalDocument()
@@ -282,7 +290,7 @@ public struct AppStorageDirectory: Sendable {
             try files.moveItem(at: staging, to: ready)
             return
         }
-        if incomplete && !hasLocal { throw CocoaError(.fileReadNoSuchFile) }
+        if incomplete && (!hasLocal || replacePlaceholder) { throw CocoaError(.fileReadNoSuchFile) }
         if hasLocal && currentID == nil, let oldID {
             // An earlier Riso build may have edited the checkpoint before
             // losing the ID. Recover the identity without replacing its edits.
@@ -333,32 +341,80 @@ public struct AppStorageDirectory: Sendable {
         return certificate == (try? Data(contentsOf: previous))
     }
 
-    // Install the certificate first. A crash before the device write leaves
-    // no active credentials and the next launch can repeat the import.
-    private func restorePairingFiles(from source: URL) throws {
+    // Read and validate a single snapshot before publishing credentials.
+    // A failed retry must leave newly paired phones and the marker intact.
+    private func restorePairingFiles(from source: URL, deferred: Bool = false) throws {
         let certificate = source.appending(path: "certificate.der")
         let devices = source.appending(path: "devices.json")
+        let localCertificate = directory.appending(path: "certificate.der")
         let localDevices = directory.appending(path: "devices.json")
         guard files.fileExists(atPath: certificate.path) else { return }
-        if !files.fileExists(atPath: localDevices.path) {
-            try Data(contentsOf: certificate).write(to: directory.appending(path: "certificate.der"), options: .atomic)
-            if files.fileExists(atPath: devices.path) {
-                try Data(contentsOf: devices).write(to: localDevices, options: .atomic)
-            }
-        } else if files.fileExists(atPath: devices.path) {
-            let policy: PairingStore.MigrationPolicy = sameCertificate(as: source) ? .importActive : .reconcile
-            try PairingStore.honorRevocations(in: directory, from: source, policy: policy)
+        let hasLocal = files.fileExists(atPath: localDevices.path)
+        let hasSource = files.fileExists(atPath: devices.path)
+        if !files.fileExists(atPath: localCertificate.path) || !hasLocal {
+            let data = try Data(contentsOf: certificate)
+            guard !data.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
+            try data.write(to: localCertificate, options: .atomic)
         }
+        guard hasSource else { return }
+        if !hasLocal {
+            let data = try Data(contentsOf: devices)
+            guard PairingStore.isValid(data) else {
+                if deferred { throw CocoaError(.fileReadCorruptFile) }
+                return
+            }
+            try data.write(to: localDevices, options: .atomic)
+        } else if sameCertificate(as: source) {
+            try PairingStore.honorRevocations(in: directory, from: source,
+                policy: deferred ? .deferredImport : .importActive)
+        } else if deferred {
+            _ = try PairingStore(directory: source)
+            try PairingStore.honorRevocations(in: directory, from: source, policy: .explicitRevocationsOnly)
+        }
+    }
+
+    private struct PairingRetry: Codable {
+        let archive: String
+        let targets: [String: URL]
+    }
+
+    // The archive preserves the link text, including for upgrades from
+    // earlier builds. Resolve external targets relative to the original
+    // folder, and internal targets relative to the relocated archive.
+    private func archivedFile(_ name: String, in archive: URL, beforeMove: Bool = false) -> URL {
+        let file = (beforeMove ? legacy : archive).appending(path: name)
+        guard let link = try? files.destinationOfSymbolicLink(atPath: file.path) else {
+            return archive.appending(path: name)
+        }
+        let target = URL(fileURLWithPath: link, relativeTo: URL(fileURLWithPath: legacy.path, isDirectory: true))
+            .standardizedFileURL
+        let prefix = legacy.standardizedFileURL.path + "/"
+        if target.path.hasPrefix(prefix) {
+            return archive.appending(path: String(target.path.dropFirst(prefix.count)))
+        }
+        return target
     }
 
     private func retryDeferredPairings() throws {
         guard files.fileExists(atPath: deferredPairings.path) else { return }
-        let name = try String(contentsOf: deferredPairings, encoding: .utf8)
+        let data = try Data(contentsOf: deferredPairings)
+        let retry = try? JSONDecoder().decode(PairingRetry.self, from: data)
+        let name = retry?.archive ?? String(decoding: data, as: UTF8.self)
         guard name.hasPrefix("Legacy-"), UUID(uuidString: String(name.dropFirst(7))) != nil else { return }
         let archive = directory.appending(path: name)
-        guard let id = try? documentID(in: archive), try documentID(in: directory) == id,
-            Self.pairingFiles.allSatisfy({ files.fileExists(atPath: archive.appending(path: $0).path) }) else { return }
-        try restorePairingFiles(from: archive)
+        func source(_ file: String) -> URL {
+            retry?.targets[file] ?? archivedFile(file, in: archive)
+        }
+        let id = try String(contentsOf: source("document-id"), encoding: .utf8)
+        guard try documentID(in: directory) == id else { return }
+        let staging = directory.appending(path: ".upgrade-\(UUID().uuidString)")
+        try files.createDirectory(at: staging, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: staging) }
+        for file in Self.pairingFiles {
+            let bytes = try Data(contentsOf: source(file))
+            try bytes.write(to: staging.appending(path: file))
+        }
+        try restorePairingFiles(from: staging, deferred: true)
         try files.removeItem(at: deferredPairings)
     }
 
@@ -384,7 +440,10 @@ public struct AppStorageDirectory: Sendable {
             try files.copyItem(at: file, to: staging.appending(path: name))
         }
         if verify || hasStore {
-            let policy: PairingStore.MigrationPolicy = sameCertificate(as: legacy) ? .importActive : .reconcile
+            let adoptsCertificate = !files.fileExists(atPath: directory.appending(path: "certificate.der").path)
+                && files.fileExists(atPath: legacy.appending(path: "certificate.der").path)
+            let policy: PairingStore.MigrationPolicy = adoptsCertificate || sameCertificate(as: legacy)
+                ? .importActive : .reconcile
             try PairingStore.honorRevocations(in: staging, from: legacy, policy: policy)
         }
     }
@@ -469,7 +528,8 @@ public struct AppStorageDirectory: Sendable {
                 try Self.marker.write(to: legacy, options: .withoutOverwriting)
             }
             try installUpgrade()
-            try retryDeferredPairings()
+            // Archived links are optional and may still be inaccessible.
+            try? retryDeferredPairings()
             return
         }
         guard !legacyRunning() else { throw MigrationError.anotherCopyRunning }
@@ -480,7 +540,12 @@ public struct AppStorageDirectory: Sendable {
         if entries.contains(where: {
             Self.pairingFiles.contains($0.lastPathComponent) && !files.fileExists(atPath: $0.path)
         }) {
-            try Data(archive.lastPathComponent.utf8).write(to: deferredPairings, options: .atomic)
+            var targets: [String: URL] = [:]
+            for name in Self.pairingFiles + ["document-id"] {
+                targets[name] = archivedFile(name, in: archive, beforeMove: true)
+            }
+            let retry = PairingRetry(archive: archive.lastPathComponent, targets: targets)
+            try JSONEncoder().encode(retry).write(to: deferredPairings, options: .atomic)
         }
         try Self.marker.write(to: archive, options: .withoutOverwriting)
         if renamex_np(archive.path, legacy.path, UInt32(RENAME_SWAP)) != 0 {

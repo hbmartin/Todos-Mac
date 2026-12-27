@@ -290,6 +290,10 @@ public final class PairingStore: Sendable {
         records.withLock { $0 = loaded }
     }
 
+    public static func isValid(_ data: Data) -> Bool {
+        (try? decode(data)) != nil
+    }
+
     private static func decode(_ bytes: Data) throws -> (records: Records, legacy: Bool) {
         let decoder = JSONDecoder()
         var loaded = Records()
@@ -306,7 +310,7 @@ public final class PairingStore: Sendable {
     // A v1 omission might be a revoked credential or one added only in
     // Riso. Keep it offline until the user confirms it on this Mac.
     public enum MigrationPolicy {
-        case reconcile, importActive, explicitRevocationsOnly, pause
+        case reconcile, importActive, deferredImport, explicitRevocationsOnly, pause
     }
 
     public static func honorRevocations(
@@ -322,6 +326,9 @@ public final class PairingStore: Sendable {
         }
         let file = previous.appendingPathComponent("devices.json")
         let source = try? decode(Data(contentsOf: file))
+        // Phones paired since the migration cannot appear in an archived
+        // v1 store. Only explicit revocations can remove their access.
+        if policy == .deferredImport && source == nil { throw LANError.storage }
         if policy == .explicitRevocationsOnly && source?.records.revoked.isEmpty == true { return }
         try current.modify { records in
             for (id, digest) in records.active {
@@ -329,7 +336,8 @@ public final class PairingStore: Sendable {
                     records.active[id] = nil
                     records.revoked.insert(digest)
                     records.lastSeen?[id] = nil
-                } else if policy == .pause || source == nil || (source?.legacy == true && source?.records.active[id] != digest) {
+                } else if policy == .pause || source == nil ||
+                    (policy != .deferredImport && source?.legacy == true && source?.records.active[id] != digest) {
                     records.active[id] = nil
                     records.pending = records.pending ?? [:]
                     records.pending?[id] = digest
@@ -340,7 +348,7 @@ public final class PairingStore: Sendable {
                 records.lastSeen?[id] = nil
                 records.revoked.insert(digest)
             }
-            guard policy == .importActive, let source else { return }
+            guard policy == .importActive || policy == .deferredImport, let source else { return }
             records.revoked.formUnion(source.records.revoked)
             var known = records.revoked.union(records.active.values)
             if let pending = records.pending { known.formUnion(pending.values) }

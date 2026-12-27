@@ -586,6 +586,24 @@ extension LANTests {
         await recovered.stop()
     }
 
+    @Test(arguments: [true, false]) func reopenAfterCompactionLostBase(corrupt: Bool) async throws {
+        let files = FileManager.default
+        let directory = files.temporaryDirectory.appending(path: newID())
+        defer { try? files.removeItem(at: directory) }
+        let first = try await RepoHost(directory: directory, ephemeral: true, preferredPort: 0)
+        let list = TodoList(name: "Survives compaction")
+        try await first.edit { $0.lists[list.id] = list }
+        await first.stop()
+        let id = try String(contentsOf: directory.appending(path: "document-id"), encoding: .utf8)
+        let base = directory.appending(path: id)
+        if files.fileExists(atPath: base.path) { try files.removeItem(at: base) }
+        let bytes = corrupt ? Data([1]) : try PropertyListEncoder().encode([Data]())
+        try bytes.write(to: directory.appending(path: id + ".incrChanges"))
+        let reopened = try await RepoHost(directory: directory, ephemeral: true, preferredPort: 0)
+        #expect(try reopened.document.snapshot().lists[list.id]?.name == list.name)
+        await reopened.stop()
+    }
+
     @Test func reloadHost() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(newID())
         defer { try? FileManager.default.removeItem(at: directory) }

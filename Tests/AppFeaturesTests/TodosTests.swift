@@ -102,11 +102,12 @@ import TodoModel
         if repair { try storage.prepare { false } }
         let source = root.appending(path: "moved")
         try files.createSymbolicLink(at: legacy.appending(path: "devices.json"), withDestinationURL: source)
-        try Data([1]).write(to: source)
+        let valid = Data("{}".utf8)
+        try valid.write(to: source)
         try storage.prepare { false }
         try storage.retireLegacy { false }
         try Data([2]).write(to: source)
-        #expect(try Data(contentsOf: storage.directory.appending(path: "devices.json")) == Data([1]))
+        #expect(try Data(contentsOf: storage.directory.appending(path: "devices.json")) == valid)
         #expect(!files.fileExists(atPath: legacy.appending(path: "devices.json").path))
     }
 
@@ -231,6 +232,131 @@ import TodoModel
         #expect(try Data(contentsOf: local.appending(path: "checkpoint")) == checkpoint)
         #expect(try Data(contentsOf: local.appending(path: id)) == checkpoint)
         #expect(files.fileExists(atPath: local.appending(path: "menu-drafts.json").path) == (scenario != "submitted"))
+    }
+
+    @Test(arguments: ["offline", "emptied", "shadow", "range", "noID"])
+    func recoverRepositoryFiles(scenario: String) throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let storage = AppStorageDirectory(root: root)
+        try storage.prepare { false }
+        let local = storage.directory
+        let legacy = root.appending(path: "com.hbmartin.TodosSync")
+        try files.createDirectory(at: legacy, withIntermediateDirectories: true)
+        let id = DocumentId().id
+        let original = try TodoDocument().raw.save()
+        let document = try TodoDocument()
+        let list = TodoList(name: "Saved")
+        try document.edit { $0.lists[list.id] = list }
+        let populated = document.raw.save()
+        let checkpoint = local.appending(path: "checkpoint")
+        let identity = local.appending(path: "document-id")
+        let range = legacy.appending(path: id + ".incrChanges")
+        let pairing = try JSONEncoder().encode(["phone": String(repeating: "a", count: 64)])
+        try populated.write(to: legacy.appending(path: "checkpoint"))
+        if scenario == "noID" {
+            try populated.write(to: legacy.appending(path: id))
+            try pairing.write(to: legacy.appending(path: "devices.json"))
+            try Data([1]).write(to: legacy.appending(path: "certificate.der"))
+        } else {
+            try Data(id.utf8).write(to: legacy.appending(path: "document-id"))
+            try original.write(to: checkpoint)
+        }
+        if scenario == "offline" {
+            let target = root.appending(path: "offline")
+            try files.createSymbolicLink(at: range, withDestinationURL: target)
+            #expect(throws: CocoaError.self) { try storage.retireLegacy { false } }
+            #expect(!files.fileExists(atPath: identity.path))
+            #expect(try Data(contentsOf: checkpoint) == original)
+            try PropertyListEncoder().encode([Data]()).write(to: target)
+        } else {
+            try PropertyListEncoder().encode([Data]()).write(to: range)
+        }
+        let kept = scenario == "emptied" || scenario == "shadow"
+        let localID = DocumentId().id
+        if kept {
+            try original.write(to: local.appending(path: localID))
+            try pairing.write(to: local.appending(path: scenario == "shadow" ? "shadow.json" : "devices.json"))
+        }
+        try storage.retireLegacy { false }
+        let expectedID = kept ? localID : id
+        #expect(try String(contentsOf: identity, encoding: .utf8) == expectedID)
+        #expect(try Data(contentsOf: checkpoint) == (kept ? original : populated))
+        #expect(try Data(contentsOf: local.appending(path: expectedID)) == (kept ? original : populated))
+        if scenario == "noID" { #expect(try Data(contentsOf: local.appending(path: "devices.json")) == pairing) }
+    }
+
+    @Test(arguments: ["repair", "refresh", "relative", "corrupt", "revoked", "unreadable"])
+    func recoverPairings(scenario: String) throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let storage = AppStorageDirectory(root: root)
+        try storage.prepare { false }
+        let local = storage.directory
+        let legacy = root.appending(path: "com.hbmartin.TodosSync")
+        try files.createDirectory(at: legacy, withIntermediateDirectories: true)
+        let document = try TodoDocument()
+        let id = DocumentId().id
+        for folder in [local, legacy] {
+            try Data(id.utf8).write(to: folder.appending(path: "document-id"))
+            try document.raw.save().write(to: folder.appending(path: "checkpoint"))
+        }
+        let old = String(repeating: "a", count: 64)
+        let new = String(repeating: "b", count: 64)
+        let devices = local.appending(path: "devices.json")
+        let current = try JSONEncoder().encode(["new": new])
+        let source = try JSONEncoder().encode(["old": old, "new": new])
+        let target = root.appending(path: "certificate")
+        let certificate = local.appending(path: "certificate.der")
+        try files.createSymbolicLink(atPath: legacy.appending(path: "certificate.der").path,
+            withDestinationPath: "../certificate")
+        let previous = legacy.appending(path: "devices.json")
+        let marker = local.appending(path: ".upgrade-pairings")
+        if scenario == "repair" || scenario == "refresh" {
+            try current.write(to: devices)
+            try source.write(to: previous)
+            try Data([1]).write(to: target)
+            if scenario == "refresh" {
+                try document.raw.put(obj: .ROOT, key: "edit", value: .String("later"))
+                try document.raw.save().write(to: legacy.appending(path: "checkpoint"))
+            }
+        } else {
+            let linked = root.appending(path: "phones")
+            try files.createSymbolicLink(atPath: previous.path, withDestinationPath: "../phones")
+            try storage.retireLegacy { false }
+            #expect(files.fileExists(atPath: marker.path))
+            if scenario == "unreadable" {
+                try files.createDirectory(at: target, withIntermediateDirectories: false)
+                try source.write(to: linked)
+                try storage.retireLegacy { false }
+                #expect(files.fileExists(atPath: marker.path))
+                try files.removeItem(at: target)
+            }
+            try Data([1]).write(to: target)
+            if scenario == "corrupt" {
+                try Data([1]).write(to: linked)
+                try storage.retireLegacy { false }
+                #expect(files.fileExists(atPath: marker.path))
+                #expect(!files.fileExists(atPath: devices.path))
+            }
+            try current.write(to: devices)
+            try Data([1]).write(to: certificate)
+            if scenario == "revoked" {
+                try JSONSerialization.data(withJSONObject: ["version": 2, "active": ["old": old],
+                    "revoked": [new]]).write(to: linked)
+            } else {
+                try JSONEncoder().encode(["old": old]).write(to: linked)
+            }
+        }
+        try storage.retireLegacy { false }
+        #expect(!files.fileExists(atPath: marker.path))
+        #expect(try Data(contentsOf: certificate) == Data([1]))
+        let saved = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: devices)) as? [String: Any])
+        let active = try #require(saved["active"] as? [String: String])
+        #expect(active["old"] == old)
+        #expect(active["new"] == (scenario == "revoked" ? nil : new))
     }
 
     @Test(arguments: ["certificate.der", "menu-drafts.json", "devices.json", "unrelated",

@@ -69,6 +69,11 @@ public enum Reconciler {
                     } else if a.notes != base.notes && a.notes != d.notes {
                         plan.mergeNotes.insert(id)
                     }
+                } else {
+                    // A recovered external ID can identify the same reminder
+                    // without a common text revision for a three-way merge.
+                    merged.title = choose(\.title)
+                    merged.notes = choose(\.notes)
                 }
                 if !merged.sameFields(as: d) || plan.mergeTitles.contains(id) || plan.mergeNotes.contains(id) {
                     merged.updatedAt = max(a.updatedAt, d.updatedAt)
