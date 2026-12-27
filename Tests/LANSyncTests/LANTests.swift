@@ -448,9 +448,16 @@ extension KeychainTests {
         await restarted.keychainChanged(.addition)
         #expect(await restarted.networkStatus.pairingAccess == .idle)
         #expect(await restarted.networkStatus.message?.contains("authorize") == true)
+        try await restarted.preparePairing { _, _ in throw SigningFailure.singleUse }
+        await restarted.keychainChanged(.unlock)
+        #expect(await restarted.networkStatus.pairingAccess == .failed(SigningFailure.singleUse.localizedDescription))
+        await restarted.keychainChanged(.addition)
+        #expect(await restarted.networkStatus.pairingAccess == .failed(SigningFailure.singleUse.localizedDescription))
+        #expect(await restarted.pairingStatus == nil)
         probeFailure.withLock { $0 = nil }
         await restarted.keychainChanged(.addition)
         let recoveredPort = try #require(await restarted.port)
+        #expect(await restarted.networkStatus.pairingAccess == .idle)
         #expect(await restarted.networkStatus.message == nil)
         try await check.verifyListener(port: recoveredPort)
         await restarted.stop()
