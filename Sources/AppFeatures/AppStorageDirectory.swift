@@ -25,6 +25,20 @@ public struct AppStorageDirectory {
         return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     }
 
+    // Coordinate Macs sharing one home when the volume implements flock.
+    // Only unsupported locking can fall back to the per-user local lock.
+    public func claimVolume() throws -> FileHandle? {
+        let path = directory.appending(path: "instance.lock").path
+        let fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        if flock(fd, LOCK_EX | LOCK_NB) == 0 { return handle }
+        let failure = errno
+        if failure == EWOULDBLOCK { return nil }
+        if [ENOTSUP, EOPNOTSUPP, ENOSYS, EINVAL].contains(failure) { return handle }
+        throw POSIXError(POSIXErrorCode(rawValue: failure) ?? .EIO)
+    }
+
     // Publish only a complete copy. Older binaries keep their own checkpoint
     // even if the app cannot finish saving edits during a conflicting launch.
     public func prepare(legacyRunning: () -> Bool) throws {
