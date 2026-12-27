@@ -185,6 +185,42 @@ import TodoModel
         #expect(try Data(contentsOf: checkpoint) == Data([1]))
     }
 
+    @Test func repairWithoutSourceRetiresCachedDevices() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let storage = AppStorageDirectory(root: root)
+        try storage.prepare { false }
+        let journal = storage.directory.appending(path: ".repair-pending")
+        try Data("Legacy-\(UUID().uuidString)".utf8).write(to: journal)
+        let devices = storage.directory.appending(path: "devices.json")
+        try Data("{}".utf8).write(to: devices)
+        try storage.retireLegacy { false }
+        #expect(!files.fileExists(atPath: devices.path))
+        #expect(!files.fileExists(atPath: journal.path))
+    }
+
+    @Test(arguments: [false, true]) func interruptedBeforeArchiveMove(fresh: Bool) throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let storage = AppStorageDirectory(root: root)
+        try storage.prepare { false }
+        let legacy = root.appending(path: "com.hbmartin.TodosSync")
+        try files.createDirectory(at: legacy, withIntermediateDirectories: true)
+        for folder in [legacy, storage.directory] {
+            try Data("doc".utf8).write(to: folder.appending(path: "document-id"))
+        }
+        let checkpoint = storage.directory.appending(path: "checkpoint")
+        try Data([1]).write(to: legacy.appending(path: "checkpoint"))
+        try Data([2]).write(to: checkpoint)
+        let journal = storage.directory.appending(path: fresh ? ".upgrade-pending" : ".repair-pending")
+        try Data("Legacy-\(UUID().uuidString)".utf8).write(to: journal)
+        try storage.retireLegacy { false }
+        #expect(try Data(contentsOf: checkpoint) == Data([fresh ? 1 : 2]))
+        #expect(!files.fileExists(atPath: journal.path))
+    }
+
     @Test(arguments: [false, true]) func resumeAfterArchiveMove(recreated: Bool) throws {
         let files = FileManager.default
         let root = files.temporaryDirectory.appending(path: UUID().uuidString)
