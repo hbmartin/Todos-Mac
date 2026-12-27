@@ -29,6 +29,7 @@ public typealias BridgeClient = @MainActor @Sendable (BridgeCommand) async throw
 public enum LANCommand: Sendable {
     case pair, replaceIdentity, cancel, copyLink
     case revoke(String)
+    case restoreDevice(String)
 }
 public typealias LANSyncClient = @MainActor @Sendable (LANCommand) async throws -> Void
 public typealias LoginItemClient = @MainActor @Sendable (Bool) async throws -> Bool

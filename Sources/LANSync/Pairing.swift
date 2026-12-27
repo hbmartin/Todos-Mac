@@ -255,16 +255,18 @@ public final class PairingStore: Sendable {
 
     // A malformed store must disable LAN access without replacing credentials.
     init() { file = nil }
-    private struct Records: Codable, Sendable {
+    private struct Records: Codable, Sendable, Equatable {
         var version = 2
         var active: [String: String] = [:]
+        var pending: [String: String]?
         var revoked: Set<String> = []
         var lastSeen: [String: Date]?
 
         func validate() throws {
-            let hashes = Set(active.values)
-            guard version == 2, hashes.count == active.count, hashes.isDisjoint(with: revoked),
-                active.keys.allSatisfy({ !$0.isEmpty && $0.utf8.allSatisfy { (33...126).contains($0) } }),
+            let credentials = active.merging(pending ?? [:]) { first, _ in first }
+            let hashes = Set(credentials.values)
+            guard version == 2, hashes.count == active.count + (pending?.count ?? 0), hashes.isDisjoint(with: revoked),
+                credentials.keys.allSatisfy({ !$0.isEmpty && $0.utf8.allSatisfy { (33...126).contains($0) } }),
                 hashes.union(revoked).allSatisfy({ digest in
                     digest.utf8.count == 64 && digest.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
                 })
@@ -277,6 +279,8 @@ public final class PairingStore: Sendable {
     }
 
     public var devices: [String] { records.withLock { $0.active.keys.sorted() } }
+    var hasPending: Bool { records.withLock { $0.pending?.isEmpty == false } }
+    var hasCredentials: Bool { records.withLock { !$0.active.isEmpty || $0.pending?.isEmpty == false } }
 
     public init(directory: URL) throws {
         let file = directory.appendingPathComponent("devices.json")
@@ -299,51 +303,52 @@ public final class PairingStore: Sendable {
         return (loaded, false)
     }
 
-    // An older, interrupted migration may have copied active credentials
-    // before the previous app recorded a revocation.
-    public static func honorRevocations(in directory: URL, from previous: URL) throws {
+    // A v1 omission might be a revoked credential or one added only in
+    // Riso. Keep it offline until the user confirms it on this Mac.
+    public static func honorRevocations(in directory: URL, from previous: URL, unverified: Bool = false) throws {
         let current: PairingStore
         do {
             current = try PairingStore(directory: directory)
         } catch is DecodingError {
-            // RepoHost disables LAN for malformed records, keeping local edits available.
             return
         } catch LANError.storage {
             return
         }
         let file = previous.appendingPathComponent("devices.json")
-        let bytes = try Data(contentsOf: file)
-        let previousStore: (records: Records, legacy: Bool)
-        do {
-            previousStore = try decode(bytes)
-        } catch {
-            try quarantinePairings(in: directory, malformed: bytes)
-            return
-        }
-        // Version 1 only recorded active credentials. A removed entry
-        // is the only evidence that a previously copied token was revoked.
-        let retired = current.records.withLock { records in
-            records.active.filter { id, digest in
-                if previousStore.legacy { return previousStore.records.active[id] != digest }
-                return previousStore.records.revoked.contains(digest)
+        let source = try? decode(Data(contentsOf: file))
+        try current.modify { records in
+            for (id, digest) in records.active {
+                if source?.records.revoked.contains(digest) == true {
+                    records.active[id] = nil
+                    records.revoked.insert(digest)
+                    records.lastSeen?[id] = nil
+                } else if unverified || source == nil || (source?.legacy == true && source?.records.active[id] != digest) {
+                    records.active[id] = nil
+                    records.pending = records.pending ?? [:]
+                    records.pending?[id] = digest
+                }
+            }
+            for (id, digest) in records.pending ?? [:] where source?.records.revoked.contains(digest) == true {
+                records.pending?[id] = nil
+                records.lastSeen?[id] = nil
+                records.revoked.insert(digest)
             }
         }
-        for id in retired.keys { try current.update(id, nil) }
     }
 
-    private static func quarantinePairings(in directory: URL, malformed: Data) throws {
-        // Preserve both records. RepoHost will keep LAN disabled until
-        // the invalid store has been repaired.
-        let current = directory.appendingPathComponent("devices.json")
-        let backup = directory.appendingPathComponent("Unverified-\(UUID().uuidString).json")
-        try FileManager.default.copyItem(at: current, to: backup)
-        try malformed.write(to: current, options: .atomic)
+    public func restore(_ id: String) throws {
+        try modify { records in
+            guard let digest = records.pending?.removeValue(forKey: id) else { throw LANError.pairing }
+            records.active[id] = digest
+        }
     }
 
     func devices(connected: Set<String>) -> [PairedDevice] {
         records.withLock { records in
-            records.active.keys.sorted().map {
-                PairedDevice(id: $0, connected: connected.contains($0), lastSeen: records.lastSeen?[$0])
+            let ids = Set(records.active.keys).union((records.pending ?? [:]).keys)
+            return ids.sorted().map {
+                PairedDevice(id: $0, connected: connected.contains($0), lastSeen: records.lastSeen?[$0],
+                    needsApproval: records.pending?[$0] != nil)
             }
         }
     }
@@ -367,18 +372,23 @@ public final class PairingStore: Sendable {
     }
 
     func update(_ id: String, _ hash: String?) throws {
-        try records.withLock { records in
-            guard let file else { throw LANError.storage }
-            var updated = records
+        try modify { updated in
             if let hash {
                 guard updated.active[id] == nil else { throw LANError.pairing }
                 updated.active[id] = hash
-            } else if let retired = updated.active.removeValue(forKey: id) {
+            } else if let retired = updated.active.removeValue(forKey: id) ?? updated.pending?.removeValue(forKey: id) {
                 updated.revoked.insert(retired)
                 updated.lastSeen?[id] = nil
-            } else {
-                return
             }
+        }
+    }
+
+    private func modify(_ edit: (inout Records) throws -> Void) throws {
+        try records.withLock { records in
+            guard let file else { throw LANError.storage }
+            var updated = records
+            try edit(&updated)
+            guard updated != records else { return }
             try updated.validate()
             try JSONEncoder().encode(updated).write(to: file, options: .atomic)
             records = updated

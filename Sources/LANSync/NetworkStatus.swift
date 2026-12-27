@@ -6,6 +6,7 @@ public struct PairedDevice: Identifiable, Equatable, Sendable {
     public let id: String
     public let connected: Bool
     public let lastSeen: Date?
+    public let needsApproval: Bool
 
     public var name: String {
         // PairingStore adds a random eight-character suffix to distinguish credentials.
