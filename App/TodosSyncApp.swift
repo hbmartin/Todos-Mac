@@ -173,6 +173,7 @@ private struct MenuContent: View {
     }
 
     private var instanceLock: FileHandle?
+    private var volumeLock: FileHandle?
     private var runningApps: NSKeyValueObservation?
 
     private var legacyCopyRunning: Bool {
@@ -235,6 +236,11 @@ private struct MenuContent: View {
                     return
                 }
                 try storage.prepare { legacyCopyRunning }
+                volumeLock = try storage.claimVolume()
+                guard volumeLock != nil else {
+                    NSApp.terminate(nil)
+                    return
+                }
                 // A legacy app cannot honor our lock. Quit on a run-loop turn
                 // outside the main-actor task so AppKit's modal termination
                 // loop can run the async pending-save and listener shutdown.

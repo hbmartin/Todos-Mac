@@ -26,6 +26,10 @@ import TodoModel
         try storage.prepare { false }
         let attributes = try files.attributesOfItem(atPath: storage.directory.path)
         #expect(attributes[.posixPermissions] as? Int == 0o700)
+        let first = try #require(try storage.claimVolume())
+        #expect(try storage.claimVolume() == nil)
+        try first.close()
+        #expect(try storage.claimVolume() != nil)
         if upgrade { #expect(try Data(contentsOf: newFile) == Data([1])) }
         try Data([2]).write(to: newFile)
         try storage.prepare { false }
