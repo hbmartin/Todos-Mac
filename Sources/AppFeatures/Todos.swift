@@ -22,7 +22,7 @@ public typealias TodoStoreClient = @MainActor @Sendable (Mutation) async throws 
 public enum BridgeCommand: Sendable {
     case access, disk, refresh
     case toggle(String, Bool)
-    case resolve(Bool)
+    case resolve(Bool, revision: UInt64)
     case discardAndUnlink(UnlinkReview)
 }
 public typealias BridgeClient = @MainActor @Sendable (BridgeCommand) async throws -> Void

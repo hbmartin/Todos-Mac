@@ -69,6 +69,7 @@ public struct BridgeStatus: Equatable, Sendable {
     public var hasDeletionReview: Bool { held > 0 || !deletionPreview.isEmpty }
     public var deletionPreview: [String] = []
     public var reviewingFailedClear = false
+    public fileprivate(set) var deletionRevision: UInt64 = 0
     public var pendingWrites: Int?
     public var lastSync: Date?
     fileprivate static let accessMessage = "Allow full Reminders access in Privacy & Security. If prompted, quit and reopen Riso Todos."
@@ -271,7 +272,12 @@ public struct BridgeStatus: Equatable, Sendable {
         return heads
     }
 
-    public func resolve(apply: Bool) {
+    public func resolve(apply: Bool, revision: UInt64) {
+        guard status.hasDeletionReview, status.deletionRevision == revision else { return }
+        resolve(apply: apply)
+    }
+
+    func resolve(apply: Bool) {
         decision = apply
         schedule()
     }
@@ -771,6 +777,7 @@ public struct BridgeStatus: Equatable, Sendable {
                 status.deletionPreview == preview && heldPlan?.deleteLists == plan.deleteLists &&
                 heldPlan?.deleteTodos == plan.deleteTodos && heldPlan?.deletionCount == plan.deletionCount
             if response == nil || !matches {
+                if !matches || !status.hasDeletionReview { status.deletionRevision += 1 }
                 previewLists = contents
                 heldItems = affected
                 heldPlan = plan

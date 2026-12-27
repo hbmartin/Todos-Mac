@@ -338,7 +338,7 @@ private struct MenuContent: View {
                     guard let list = bridge.documentList(for: review.calendar.id),
                         await self?.controller?.finishPendingEdits(in: list) != false else { return }
                     bridge.discardAndUnlink(review)
-                case .resolve(let apply): bridge.resolve(apply: apply)
+                case .resolve(let apply, let revision): bridge.resolve(apply: apply, revision: revision)
                 }
             },
             lan: { command in
