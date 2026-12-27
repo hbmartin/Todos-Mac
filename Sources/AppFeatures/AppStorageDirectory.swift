@@ -73,6 +73,7 @@ public struct AppStorageDirectory: Sendable {
     private static let marker = Data("Migrated to Riso Todos\n".utf8)
 
     private var pending: URL { directory.appending(path: ".upgrade-pending") }
+    private var repairPending: URL { directory.appending(path: ".repair-pending") }
     private var ready: URL { directory.appending(path: ".upgrade-ready") }
     private var files: FileManager { .default }
 
@@ -241,14 +242,17 @@ public struct AppStorageDirectory: Sendable {
             try files.removeItem(at: ready)
         }
         if files.fileExists(atPath: pending.path) { try files.removeItem(at: pending) }
+        if files.fileExists(atPath: repairPending.path) { try files.removeItem(at: repairPending) }
     }
 
     public func retireLegacy(legacyRunning: () -> Bool) throws {
         let fresh = files.fileExists(atPath: pending.path)
+        // Repairs can have newer local edits even when both document IDs match.
+        let journal = fresh ? pending : repairPending
         // The fallback rename can finish before the marker is published.
         // Only the exact recorded archive proves the source was retired.
-        if fresh {
-            let name = try String(contentsOf: pending, encoding: .utf8)
+        if files.fileExists(atPath: journal.path) {
+            let name = try String(contentsOf: journal, encoding: .utf8)
             var folder: ObjCBool = false
             if name.hasPrefix("Legacy-"), UUID(uuidString: String(name.dropFirst(7))) != nil,
                 files.fileExists(atPath: directory.appending(path: name).path, isDirectory: &folder),
@@ -287,7 +291,7 @@ public struct AppStorageDirectory: Sendable {
             guard [ENOTSUP, EOPNOTSUPP, ENOSYS, EINVAL].contains(failure) else {
                 throw POSIXError(POSIXErrorCode(rawValue: failure) ?? .EIO)
             }
-            try Data(archive.lastPathComponent.utf8).write(to: pending, options: .atomic)
+            try Data(archive.lastPathComponent.utf8).write(to: journal, options: .atomic)
             try files.moveItem(at: legacy, to: archive)
             try Self.marker.write(to: legacy, options: .withoutOverwriting)
         }
