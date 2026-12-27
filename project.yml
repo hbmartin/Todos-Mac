@@ -25,7 +25,6 @@ targets:
       path: App/Info.plist
       properties:
         LSUIElement: true
-        LSMultipleInstancesProhibited: true
         NSRemindersFullAccessUsageDescription: Sync reminders in the lists you choose with your paired devices.
         NSLocalNetworkUsageDescription: Sync your todos with paired devices on your local network.
         NSBonjourServices: ["_todos-sync._tcp"]

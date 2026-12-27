@@ -9,6 +9,30 @@ import TodoModel
     let clock = TestClock()
     let list = TodoList(name: "Work")
 
+    @Test(arguments: [true, false]) func privateStorageCopiesOnce(upgrade: Bool) throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let legacy = root.appending(path: "com.hbmartin.TodosSync")
+        let storage = AppStorageDirectory(root: root)
+        let oldFile = legacy.appending(path: "checkpoint")
+        let newFile = storage.directory.appending(path: "checkpoint")
+        if upgrade {
+            try files.createDirectory(at: legacy, withIntermediateDirectories: true)
+            try Data([1]).write(to: oldFile)
+            #expect(throws: CocoaError.self) { try storage.prepare { true } }
+            #expect(!files.fileExists(atPath: storage.directory.path))
+        }
+        try storage.prepare { false }
+        let attributes = try files.attributesOfItem(atPath: storage.directory.path)
+        #expect(attributes[.posixPermissions] as? Int == 0o700)
+        if upgrade { #expect(try Data(contentsOf: newFile) == Data([1])) }
+        try Data([2]).write(to: newFile)
+        try storage.prepare { false }
+        #expect(try Data(contentsOf: newFile) == Data([2]))
+        if upgrade { #expect(try Data(contentsOf: oldFile) == Data([1])) }
+    }
+
     @Test func listSlotsRespectPinsAndKeepEveryListReachable() {
         let lists = (1...10).map { TodoList(id: String($0), name: "List \($0)") }
         let slots = ListSlots(lists: lists, pins: ["9", "removed", "8"])

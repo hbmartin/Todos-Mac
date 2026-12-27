@@ -51,7 +51,8 @@ private struct MenuContent: View {
 
 @MainActor final class Delegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, ObservableObject {
     private var host: RepoHost?
-    private let directory = URL.applicationSupportDirectory.appending(path: "com.hbmartin.TodosSync")
+    private let storage = AppStorageDirectory()
+    private var directory: URL { storage.directory }
     private var draftsURL: URL { directory.appending(path: "menu-drafts.json") }
     @Published var controller: MenuController?
     @Published var message = "Starting Riso Todos…"
@@ -59,6 +60,9 @@ private struct MenuContent: View {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let popover = NSPopover()
     private var previousApp: NSRunningApplication?
+    private var closing = false
+    private var reopenSettings: Bool?
+    private var waitingForFocus = false
     private var badge: AnyCancellable?
     private var refreshPermissions: () -> Void = {}
 
@@ -74,7 +78,7 @@ private struct MenuContent: View {
     @objc private func clicked(_ sender: NSStatusBarButton) {
         let event = NSApp.currentEvent
         let secondary = event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true
-        if popover.isShown {
+        if popover.isShown && !closing {
             popover.performClose(nil)
             if !secondary { return }
         }
@@ -119,20 +123,44 @@ private struct MenuContent: View {
         return !button.bounds.contains(button.convert(event.locationInWindow, from: nil))
     }
 
+    func popoverWillClose(_ notification: Notification) {
+        closing = true
+        waitingForFocus = false
+    }
+
     func popoverDidClose(_ notification: Notification) {
+        closing = false
+        if let settings = reopenSettings {
+            reopenSettings = nil
+            show(settings: settings)
+            return
+        }
         defer { previousApp = nil }
         guard NSApp.isActive, let previousApp, !previousApp.isTerminated else { return }
+        NSApp.yieldActivation(to: previousApp)
         previousApp.activate()
     }
 
+    func applicationDidBecomeActive(_ notification: Notification) {
+        if waitingForFocus, popover.isShown, !closing {
+            popover.contentViewController?.view.window?.makeKey()
+            waitingForFocus = false
+        }
+    }
+
     private func show(settings: Bool) {
+        if closing {
+            reopenSettings = settings
+            return
+        }
         guard let button = item.button else { return }
         refreshPermissions()
         self.settings = settings
         if let front = NSWorkspace.shared.frontmostApplication, front != .current {
             previousApp = front
         }
-        NSApp.activate()
+        NSApp.activate(ignoringOtherApps: true)
+        waitingForFocus = !NSApp.isActive
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         if let window = popover.contentViewController?.view.window {
             if let screen = button.window?.screen {
@@ -147,25 +175,14 @@ private struct MenuContent: View {
     private var instanceLock: FileHandle?
     private var runningApps: NSKeyValueObservation?
 
-    private func claimStorage() throws -> Bool {
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let path = directory.appending(path: "instance.lock").path
-        let descriptor = open(path, O_CREAT | O_RDWR | O_EXLOCK | O_NONBLOCK | O_CLOEXEC, 0o600)
-        guard descriptor >= 0 else {
-            if errno == EWOULDBLOCK { return false }
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-        }
-        instanceLock = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-        // Older releases use the same bundle identifier but predate the lock.
-        return !legacyCopyRunning
-    }
-
     private var legacyCopyRunning: Bool {
         guard let identifier = Bundle.main.bundleIdentifier else { return false }
         return NSRunningApplication.runningApplications(withBundleIdentifier: identifier).contains { app in
             guard app.processIdentifier != ProcessInfo.processInfo.processIdentifier, !app.isTerminated,
                 let executable = app.executableURL?.lastPathComponent else { return false }
-            return executable == "Todos Sync" || executable == "Todos"
+            if executable == "Todos Sync" || executable == "Todos" { return true }
+            guard let url = app.bundleURL, executable == "Riso Todos" else { return false }
+            return Bundle(url: url)?.object(forInfoDictionaryKey: "LSMultipleInstancesProhibited") as? Bool == true
         }
     }
 
@@ -206,16 +223,18 @@ private struct MenuContent: View {
         }
         Task {
             do {
-                guard try claimStorage() else {
+                instanceLock = try AppStorageDirectory.claimInstance()
+                guard instanceLock != nil, !legacyCopyRunning else {
                     if instanceLock != nil {
                         let alert = NSAlert()
                         alert.messageText = "An older copy of Todos is running"
-                        alert.informativeText = "Quit Todos Sync or Todos before opening Riso Todos."
+                        alert.informativeText = "Quit the previous version before opening Riso Todos."
                         alert.runModal()
                     }
                     NSApp.terminate(nil)
                     return
                 }
+                try storage.prepare { legacyCopyRunning }
                 // A legacy app cannot honor our lock. Quit on a run-loop turn
                 // outside the main-actor task so AppKit's modal termination
                 // loop can run the async pending-save and listener shutdown.
