@@ -141,8 +141,8 @@ private struct MenuContent: View {
         popover.contentSize = size
         NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, self.popover.isShown,
-                event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command else { return event }
-            switch event.charactersIgnoringModifiers {
+                event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command else { return event }
+            switch event.charactersIgnoringModifiers?.lowercased() {
             case ",": self.settings = true
             case "r": self.syncNow()
             case "q": self.quit()
