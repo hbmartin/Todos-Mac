@@ -310,7 +310,7 @@ import TodoModel
         if scenario == "noID" { #expect(try Data(contentsOf: local.appending(path: "devices.json")) == pairing) }
     }
 
-    @Test(arguments: ["repair", "refresh", "relative", "corrupt", "revoked", "unreadable"])
+    @Test(arguments: ["emptyCertificate", "repair", "refresh", "relative", "corrupt", "revoked", "unreadable"])
     func recoverPairings(scenario: String) throws {
         let files = FileManager.default
         let root = files.temporaryDirectory.appending(path: UUID().uuidString)
@@ -337,6 +337,14 @@ import TodoModel
             withDestinationPath: "../certificate")
         let previous = legacy.appending(path: "devices.json")
         let marker = local.appending(path: ".upgrade-pairings")
+        if scenario == "emptyCertificate" {
+            try Data().write(to: target)
+            try source.write(to: previous)
+            try storage.retireLegacy { false }
+            #expect(!files.fileExists(atPath: certificate.path))
+            #expect(!files.fileExists(atPath: devices.path))
+            return
+        }
         if scenario == "repair" || scenario == "refresh" {
             try current.write(to: devices)
             try source.write(to: previous)

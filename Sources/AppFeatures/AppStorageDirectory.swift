@@ -356,8 +356,10 @@ public struct AppStorageDirectory: Sendable {
         let hasLocal = files.fileExists(atPath: localDevices.path)
         let hasSource = files.fileExists(atPath: devices.path)
         if !files.fileExists(atPath: localCertificate.path) || !hasLocal {
-            let data = try Data(contentsOf: certificate)
-            guard !data.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
+            guard let data = try? Data(contentsOf: certificate), !data.isEmpty else {
+                if deferred { throw CocoaError(.fileReadCorruptFile) }
+                return
+            }
             try data.write(to: localCertificate, options: .atomic)
         }
         guard hasSource else { return }
