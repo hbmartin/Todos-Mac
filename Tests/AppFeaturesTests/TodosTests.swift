@@ -35,6 +35,34 @@ import TodoModel
         try storage.prepare { false }
         #expect(try Data(contentsOf: newFile) == Data([2]))
         if upgrade { #expect(try Data(contentsOf: oldFile) == Data([1])) }
+        try storage.retireLegacy { false }
+        try storage.retireLegacy { false }
+        #expect(!files.fileExists(atPath: oldFile.path))
+        #expect(throws: CocoaError.self) { try files.createDirectory(at: legacy, withIntermediateDirectories: true) }
+        #expect(try Data(contentsOf: newFile) == Data([2]))
+    }
+
+    @Test(arguments: [false, true]) func migrateLinkedData(repair: Bool) throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let legacy = root.appending(path: "com.hbmartin.TodosSync")
+        let storage = AppStorageDirectory(root: root)
+        try files.createDirectory(at: legacy, withIntermediateDirectories: true)
+        if repair { try storage.prepare { false } }
+        let source = root.appending(path: "moved")
+        try files.createSymbolicLink(at: legacy.appending(path: "devices.json"), withDestinationURL: source)
+        if repair {
+            #expect(throws: (any Error).self) { try storage.retireLegacy { false } }
+        } else {
+            #expect(throws: (any Error).self) { try storage.prepare { false } }
+        }
+        try Data([1]).write(to: source)
+        try storage.prepare { false }
+        try storage.retireLegacy { false }
+        try Data([2]).write(to: source)
+        #expect(try Data(contentsOf: storage.directory.appending(path: "devices.json")) == Data([1]))
+        #expect(!files.fileExists(atPath: legacy.appending(path: "devices.json").path))
     }
 
     @Test func listSlotsRespectPinsAndKeepEveryListReachable() {

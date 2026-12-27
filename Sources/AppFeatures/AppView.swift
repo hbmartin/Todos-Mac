@@ -319,6 +319,10 @@ public struct AppView: View {
                 }
             }
         } else if store.bridge.hasDeletionReview {
+            if store.bridge.reviewingFailedClear {
+                Text("Apple Reminders couldn’t delete items you cleared. Restore brings them back to Riso Todos. Apply retries the deletions shown below.")
+                    .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            }
             if store.bridge.held == 0 {
                 Text("Delete the empty lists shown below from Apple Reminders?")
             } else {

@@ -449,10 +449,16 @@ import TodoModel
             let retry = try BridgeCoordinator(gateway: fake, document: document, store: store)
             try await retry.pass()
             #expect(retry.status.held == 6)
+            #expect(retry.status.reviewingFailedClear)
+            fake.rows.append(AppleItem(identifier: "other", item: TodoItem(title: "New", listId: "inbox")))
+            try await retry.pass()
+            #expect(try document.snapshot().todos.values.first?.title == "New")
+            #expect(retry.status.held == 6)
             retry.decision = false
             try await retry.pass()
-            #expect(try document.snapshot().todos.count == 6)
-            #expect(fake.rows.count == 6)
+            #expect(try document.snapshot().todos.count == 7)
+            #expect(fake.rows.count == 7)
+            #expect(!retry.status.hasDeletionReview)
             return
         }
         #expect(fake.rows.count == (extra > 0 ? 12 : 0))
