@@ -62,10 +62,20 @@ struct TLSIdentityStore {
             throw SigningFailure.listener
         }
 
-        func sign() throws {
+        private func privateKey() throws -> SecKey {
             guard let stored = SecCertificateCreateWithData(nil, certificate as CFData),
                 let key = try matchingKey(for: stored, tag: tag)
             else { throw SigningFailure.missing }
+            return key
+        }
+
+        @concurrent func isUnlocked() async -> Bool {
+            guard let key = try? privateKey() else { return false }
+            return signingKeychainUnlocked(key)
+        }
+
+        func sign() throws {
+            let key = try privateKey()
             let message = Data("Todos Sync signing access check".utf8)
             guard SecKeyCreateSignature(key, .ecdsaSignatureMessageX962SHA256, message as CFData, nil) != nil
             else { throw SigningFailure.denied }
@@ -113,6 +123,8 @@ struct TLSIdentityStore {
             certificate = stored
         } else {
             generatedIdentity = true
+            if !ephemeral, Bundle.main.bundleIdentifier == "com.hbmartin.TodosSync",
+                !defaultKeychainUnlocked() { throw SigningFailure.denied }
             let attributes: [CFString: Any] = [
                 kSecAttrKeyType: kSecAttrKeyTypeECSECPrimeRandom, kSecAttrKeySizeInBits: 256,
                 kSecPrivateKeyAttrs: [kSecAttrIsPermanent: !ephemeral, kSecAttrApplicationTag: tag, kSecAttrLabel: "Todos Sync TLS"]
@@ -162,6 +174,7 @@ enum SigningFailure: LocalizedError {
 // Only the cancellable authorization child should display Keychain UI.
 // A TLS connection cannot wait on a dialog, even during a local probe.
 public enum SigningProbe: String {
+    case unlock = "--unlock-keychain"
     case authorize = "--authorize-signing"
     case unattended = "--verify-unattended-signing"
 
@@ -170,6 +183,7 @@ public enum SigningProbe: String {
     }
 
     public func exitCode(certificate: String) -> Int32 {
+        if self == .unlock { return promptToUnlockKeychain() ? 0 : 1 }
         guard self == .authorize || disableKeychainPrompts(),
             let data = Data(base64Encoded: certificate) else { return 1 }
         let check = TLSIdentityStore.SigningCheck(certificate: data, tag: Data("com.hbmartin.TodosSync.tls".utf8))
@@ -177,6 +191,7 @@ public enum SigningProbe: String {
             try check.sign()
             return 0
         } catch SigningFailure.missing {
+            if self == .authorize && !promptToUnlockKeychain() { return 1 }
             return 2
         } catch {
             return 1

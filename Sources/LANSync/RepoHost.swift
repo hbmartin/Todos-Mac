@@ -75,11 +75,13 @@ import TodoModel
         let tag: Data
         let port: UInt16
 
+        var usesLoginKeychain: Bool {
+            !ephemeral && Bundle.main.bundleIdentifier == "com.hbmartin.TodosSync"
+        }
+
         @concurrent func loadIdentity() async throws -> sending TLSIdentityStore {
             // Only the cancellable authorization child may wait for a prompt.
-            if !ephemeral, Bundle.main.bundleIdentifier == "com.hbmartin.TodosSync",
-                !SigningProbe.prepareListenerProcess()
-            {
+            if usesLoginKeychain && !SigningProbe.prepareListenerProcess() {
                 throw SigningFailure.denied
             }
             return try TLSIdentityStore(directory: directory, ephemeral: ephemeral, tag: tag)
@@ -90,6 +92,9 @@ import TodoModel
     private var listenerRetry: SigningFailure?
     private var lastBoundPort: UInt16?
     private var listenerSetup: Task<Void, Never>?
+    private var keychainMonitor: Task<Void, Never>?
+    private var keychainLocked = false
+    private let verifyStartup: (@AutomergeRepo @Sendable (Data) async throws -> Void)?
     private var canRetryListener: Bool {
         pendingAuthorization != nil || listener != nil || startupError is SigningFailure || listenerSetup != nil
     }
@@ -103,7 +108,8 @@ import TodoModel
 
     private var identityWarning: String?
     public var warning: String? {
-        let warnings = [identityWarning, listener?.warning].compactMap { $0 }
+        let lockWarning = keychainLocked ? "Unlock the Todos Sync signing keychain to resume LAN connections." : nil
+        let warnings = [lockWarning, identityWarning, listener?.warning].compactMap { $0 }
         return warnings.isEmpty ? nil : warnings.joined(separator: " ")
     }
     public var storageFailure: String? { storage.failure }
@@ -137,23 +143,36 @@ import TodoModel
     func preparePairing(check: @AutomergeRepo (Process, TLSIdentityStore.SigningCheck?) async throws -> Void) async throws {
         guard signingRequest == nil else { return }
         listener?.closePairing()
-        let request = Process()
+        var request = Process()
         signingRequest = request
         pairingAccess = .checking
         defer {
             if signingRequest === request { signingRequest = nil }
         }
-        let pending = pendingAuthorization
-        if let pending {
+        if let pending = pendingAuthorization {
             do {
                 try await check(request, pending)
                 guard signingRequest === request else { return }
                 try Task.checkCancellation()
+            } catch SigningFailure.missing {
+                // Recheck unattended before replacing a genuinely missing key.
+                guard signingRequest === request else { return }
+                pendingAuthorization = nil
+                startupError = SigningFailure.missing
             } catch {
                 if signingRequest === request { pairingAccess = .failed(error.localizedDescription) }
                 return
             }
+        } else if configuration.usesLoginKeychain && startupError is SigningFailure {
+            do {
+                try await SigningProbe.unlock.run(request, certificate: Data())
+            } catch {
+                if signingRequest === request { pairingAccess = .failed(error.localizedDescription) }
+                return
+            }
+            guard signingRequest === request else { return }
         }
+        let authorized = pendingAuthorization
         if canRetryListener && (listenerSetup != nil || listenerRetry != nil || failure != nil || port == nil) {
             await startListener()
         }
@@ -167,9 +186,11 @@ import TodoModel
             return
         }
         do {
-            if pending == nil {
+            if authorized == nil {
+                request = Process()
+                signingRequest = request
                 try await check(request, listener.identity.signingCheck)
-            } else if pending?.certificate != listener.identity.signingCheck?.certificate {
+            } else if authorized?.certificate != listener.identity.signingCheck?.certificate {
                 throw SigningFailure.missing
             }
             guard signingRequest === request else { return }
@@ -189,6 +210,7 @@ import TodoModel
             pairingAccess = .failed(failure?.localizedDescription ?? SigningFailure.listener.localizedDescription)
             return
         }
+        keychainLocked = false
         listener.window.open()
     }
 
@@ -204,7 +226,9 @@ import TodoModel
             identityTag: Data("com.hbmartin.TodosSync.tls".utf8))
     }
 
-    init(directory: URL, ephemeral: Bool, preferredPort: UInt16, identityTag: Data) async throws {
+    init(directory: URL, ephemeral: Bool, preferredPort: UInt16, identityTag: Data,
+        verifyStartup: (@AutomergeRepo @Sendable (Data) async throws -> Void)? = nil
+    ) async throws {
         try FileManager.default.createDirectory(
             at: directory, withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700])
@@ -231,6 +255,13 @@ import TodoModel
         }
         configuration = ListenerConfiguration(document: id.id, directory: directory, ephemeral: ephemeral,
             tag: identityTag, port: preferredPort)
+        if configuration.usesLoginKeychain {
+            self.verifyStartup = { certificate in
+                try await SigningProbe.unattended.run(Process(), certificate: certificate)
+            }
+        } else {
+            self.verifyStartup = verifyStartup
+        }
         repo = Repo(sharePolicy: .agreeable, storage: Files(directory: directory, id: id.id),
             networks: [])
         if exists {
@@ -256,22 +287,35 @@ import TodoModel
             try id.id.write(to: file, atomically: true, encoding: .utf8)
         }
         if startupError == nil {
-            // The login Keychain can cache a denied ACL for the lifetime of the
-            // process that first loaded the key. Probe in a child before loading it.
-            if !ephemeral, Bundle.main.bundleIdentifier == "com.hbmartin.TodosSync",
-                let certificate = try? Data(contentsOf: directory.appendingPathComponent("certificate.der"))
-            {
-                do {
-                    try await SigningProbe.unattended.run(Process(), certificate: certificate)
-                } catch SigningFailure.missing {
-                    // Preserve identity replacement and the warning for existing peers.
-                } catch {
-                    pendingAuthorization = .init(certificate: certificate, tag: identityTag)
-                    return
+            await startListener()
+            if pendingAuthorization == nil, let error = startupError as? SigningFailure {
+                pairingAccess = .failed(error.localizedDescription)
+            }
+            if configuration.usesLoginKeychain {
+                keychainMonitor = Task { [weak self] in
+                    while !Task.isCancelled {
+                        do { try await Task.sleep(for: .seconds(10)) } catch { return }
+                        guard let self else { return }
+                        let current = self.listener
+                        let unlocked = await current?.identity.signingCheck?.isUnlocked() ?? true
+                        guard !Task.isCancelled, current === self.listener else { continue }
+                        await self.refreshKeychain(unlocked: unlocked)
+                    }
                 }
             }
+        }
+    }
+
+    func refreshKeychain(unlocked: Bool) async {
+        guard signingRequest == nil, listenerSetup == nil else { return }
+        keychainLocked = !unlocked
+        guard unlocked else {
+            listener?.closePairing()
+            return
+        }
+        if listener == nil, startupError is SigningFailure {
             await startListener()
-            if let error = startupError as? SigningFailure { pairingAccess = .failed(error.localizedDescription) }
+            if failure == nil, signingRequest == nil { pairingAccess = .idle }
         }
     }
 
@@ -292,6 +336,23 @@ import TodoModel
 
     private func installListener() async {
         guard !Task.isCancelled else { return }
+        // A denied ACL can be cached for the lifetime of the process that
+        // loaded the key. Repeat the child probe on every startup retry.
+        if listener == nil, let verifyStartup,
+            let certificate = try? Data(contentsOf: configuration.directory.appendingPathComponent("certificate.der"))
+        {
+            do {
+                try await verifyStartup(certificate)
+            } catch SigningFailure.missing {
+                // Allow the normal replacement path to warn existing peers.
+            } catch {
+                guard !Task.isCancelled else { return }
+                pendingAuthorization = .init(certificate: certificate, tag: configuration.tag)
+                startupError = SigningFailure.denied
+                return
+            }
+            guard !Task.isCancelled else { return }
+        }
         let identity: TLSIdentityStore
         do {
             identity = try await configuration.loadIdentity()
@@ -299,6 +360,11 @@ import TodoModel
             guard !Task.isCancelled else { return }
             if listener == nil {
                 startupError = SigningFailure.denied
+                if configuration.usesLoginKeychain,
+                    let saved = try? Data(contentsOf: configuration.directory.appendingPathComponent("certificate.der"))
+                {
+                    pendingAuthorization = .init(certificate: saved, tag: configuration.tag)
+                }
             } else {
                 // Report the failed replacement to Pair without disabling the live host.
                 listenerRetry = .denied
@@ -376,6 +442,7 @@ import TodoModel
     }
 
     public func stop() async {
+        keychainMonitor?.cancel()
         closePairing()
         // A synchronous Security call can outlive cancellation. Quit must not
         // wait for it, and installListener checks cancellation before binding.

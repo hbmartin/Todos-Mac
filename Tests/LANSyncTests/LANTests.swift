@@ -2,6 +2,7 @@ import AutomergeRepo
 import Foundation
 import Security
 import Network
+import Synchronization
 import Testing
 import TodoModel
 
@@ -227,6 +228,48 @@ extension LANTests {
 }
 
 extension KeychainTests {
+    @Test func automaticSigningRecovery() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(newID())
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let tag = Data(newID().utf8)
+        defer {
+            try? FileManager.default.removeItem(at: directory)
+            let query: [CFString: Any] = [kSecClass: kSecClassKey, kSecAttrApplicationTag: tag]
+            SecItemDelete(query as CFDictionary)
+        }
+        let original = try TLSIdentityStore(directory: directory, ephemeral: false, tag: tag)
+        let check = try #require(original.signingCheck)
+        #expect(await check.isUnlocked())
+        let attempts = Mutex(0)
+        let host = try await RepoHost(directory: directory, ephemeral: false, preferredPort: 0,
+            identityTag: tag, verifyStartup: { certificate in
+                #expect(certificate == check.certificate)
+                try attempts.withLock { count in
+                    count += 1
+                    if count == 1 { throw SigningFailure.denied }
+                }
+                try check.sign()
+            })
+        #expect(await host.port == nil)
+        await host.refreshKeychain(unlocked: false)
+        #expect(attempts.withLock { $0 } == 1)
+        await host.refreshKeychain(unlocked: true)
+        let port = try #require(await host.port)
+        #expect(await host.networkStatus.message == nil)
+        #expect(await host.pairingStatus == nil)
+        try await host.preparePairing { _, check in try check?.sign() }
+        #expect(await host.pairingStatus != nil)
+        await host.refreshKeychain(unlocked: false)
+        #expect(await host.networkStatus.message?.contains("Unlock") == true)
+        #expect(await host.pairingStatus == nil)
+        await host.refreshKeychain(unlocked: true)
+        #expect(await host.networkStatus.message == nil)
+        #expect(await host.port == port)
+        #expect(attempts.withLock { $0 } == 2)
+        try await check.verifyListener(port: port)
+        await host.stop()
+    }
+
     @Test func localDocumentSurvivesIdentityFailure() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(newID())
         defer { try? FileManager.default.removeItem(at: directory) }
