@@ -372,12 +372,12 @@ public struct AppView: View {
                     Button("Cancel") { store.send(.lan(.cancel)) }
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
-        } else if case .failed(let message) = store.network?.pairingAccess {
+        } else if case .failed(let message, let canReplaceIdentity) = store.network?.pairingAccess {
             GroupBox("Pair Android device") {
                 VStack(alignment: .leading) {
                     Text(message).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
                     HStack {
-                        Button("Retry") { store.send(.lan(.pair)) }
+                        Button("Retry") { store.send(.lan(canReplaceIdentity ? .replaceIdentity : .pair)) }
                         Button("Cancel") { store.send(.lan(.cancel)) }
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)

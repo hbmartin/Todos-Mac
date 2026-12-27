@@ -162,7 +162,7 @@ extension LANTests {
         for error in [SigningFailure.denied, .singleUse, .missing] {
             try await host.preparePairing { _, _ in throw error }
             let status = await host.networkStatus
-            #expect(status.pairingAccess == .failed(error.localizedDescription))
+            #expect(status.pairingAccess == .failed(error.localizedDescription, canReplaceIdentity: error == .missing))
             #expect(status.pin == nil)
             #expect(status.seconds == 0)
         }
@@ -228,6 +228,28 @@ extension LANTests {
 }
 
 extension KeychainTests {
+    @Test func installationReportsLockAndObserverFailureIndependently() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(newID())
+        let tag = Data(newID().utf8)
+        defer {
+            try? FileManager.default.removeItem(at: directory)
+            let query: [CFString: Any] = [kSecClass: kSecClassKey, kSecAttrApplicationTag: tag]
+            SecItemDelete(query as CFDictionary)
+        }
+        let unlocked = Mutex(false)
+        let host = try await RepoHost(directory: directory, ephemeral: false, preferredPort: 0,
+            identityTag: tag, registerObserver: { false }, signingKeyUnlocked: { _ in unlocked.withLock { $0 } })
+        #expect(await host.port != nil)
+        #expect(await host.networkStatus.message?.contains("Unlock") == true)
+        #expect(await host.networkStatus.message?.contains("monitor Keychain") == true)
+        unlocked.withLock { $0 = true }
+        try await host.preparePairing { _, check in try check?.sign() }
+        #expect(await host.pairingStatus != nil)
+        #expect(await host.networkStatus.message?.contains("Unlock") == false)
+        #expect(await host.networkStatus.message?.contains("monitor Keychain") == true)
+        await host.stop()
+    }
+
     @Test func firstIdentityCanFinishOnUnlock() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(newID())
         let tag = Data(newID().utf8)
@@ -340,18 +362,27 @@ extension KeychainTests {
                 }
                 try check.sign()
             })
-        await host.keychainChanged(.unlock)
-        #expect(attempts.withLock { $0 } == 3)
+        let recovery = Task { await host.keychainChanged(.unlock) }
+        for _ in 0..<100 {
+            if attempts.withLock({ $0 }) == 2 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(attempts.withLock { $0 } == 2)
+        try await host.preparePairing { _, _ in Issue.record("Pair replaced a missing identity") }
+        await recovery.value
+        #expect(await host.networkStatus.pairingAccess == .failed(SigningFailure.missing.localizedDescription,
+            canReplaceIdentity: true))
         #expect(await host.networkStatus.message?.contains("missing") == true)
         #expect(await host.port == nil)
         #expect(SecItemCopyMatching(lookup as CFDictionary, &keys) == errSecItemNotFound)
         #expect(try Data(contentsOf: directory.appendingPathComponent("certificate.der")) == check.certificate)
+        let priorAttempts = attempts.withLock { $0 }
         let automatic = Task { await host.keychainChanged(.addition) }
         for _ in 0..<100 {
-            if attempts.withLock({ $0 }) > 3 { break }
+            if attempts.withLock({ $0 }) > priorAttempts { break }
             try await Task.sleep(for: .milliseconds(10))
         }
-        try await host.preparePairing { _, check in try check?.sign() }
+        try await host.preparePairing(replaceIdentity: true) { _, check in try check?.sign() }
         await automatic.value
         #expect(await host.warning?.contains("TLS identity changed") == true)
         #expect(await host.pairingStatus != nil)
@@ -359,7 +390,7 @@ extension KeychainTests {
         await host.keychainChanged(.deletion)
         #expect(await host.warning?.contains("missing") == true)
         try await host.preparePairing { _, _ in throw SigningFailure.missing }
-        try await host.preparePairing { _, _ in throw SigningFailure.denied }
+        try await host.preparePairing(replaceIdentity: true) { _, _ in throw SigningFailure.denied }
         #expect(await host.warning?.contains("missing") == false)
         #expect(await host.warning?.contains("TLS identity changed") == true)
         await host.stop()
@@ -406,14 +437,18 @@ extension KeychainTests {
         try await check.verifyListener(port: port)
         await host.stop()
 
-        let restored = Mutex(false)
+        let probeFailure = Mutex<SigningFailure?>(.missing)
         let restarted = try await RepoHost(directory: directory, ephemeral: false, preferredPort: 0,
             identityTag: tag, verifyStartup: { _ in
-                guard restored.withLock({ $0 }) else { throw SigningFailure.missing }
+                if let failure = probeFailure.withLock({ $0 }) { throw failure }
                 try check.sign()
             })
         #expect(await restarted.port == nil)
-        restored.withLock { $0 = true }
+        probeFailure.withLock { $0 = .denied }
+        await restarted.keychainChanged(.addition)
+        #expect(await restarted.networkStatus.pairingAccess == .idle)
+        #expect(await restarted.networkStatus.message?.contains("authorize") == true)
+        probeFailure.withLock { $0 = nil }
         await restarted.keychainChanged(.addition)
         let recoveredPort = try #require(await restarted.port)
         #expect(await restarted.networkStatus.message == nil)
@@ -441,6 +476,8 @@ extension KeychainTests {
         #expect(await host.networkStatus.canRetryIdentity)
         try FileManager.default.removeItem(at: directory.appendingPathComponent("certificate.der"))
         _ = try host.pairing.issue(name: "Previous")
+        try await host.preparePairing { _, _ in Issue.record("Expected missing identity warning") }
+        #expect(await host.networkStatus.pairingAccess == .failure(SigningFailure.missing))
         @AutomergeRepo func cancelAndRetry() async throws {
             // Queue Cancel on the same actor so it runs while setup is suspended.
             let retry = Task {
@@ -453,7 +490,7 @@ extension KeychainTests {
                     try check.sign()
                 }
             }
-            try await host.preparePairing { _, _ in
+            try await host.preparePairing(replaceIdentity: true) { _, _ in
                 Issue.record("Cancelled pairing reached signing")
             }
             try await retry.value
