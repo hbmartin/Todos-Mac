@@ -130,6 +130,7 @@ private struct MenuContent: View {
             lan: { command in
                 switch command {
                 case .pair: try await host.openPairing()
+                case .replaceIdentity: try await host.openPairing(replaceIdentity: true)
                 case .cancel: await host.closePairing()
                 case .revoke(let device): try await host.revoke(device)
                 case .copyLink:

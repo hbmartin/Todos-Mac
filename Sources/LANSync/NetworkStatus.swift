@@ -18,7 +18,11 @@ public struct NetworkStatus: Equatable, Sendable {
     public let port: UInt16?
     public let devices: [PairedDevice]
     public enum PairingAccess: Equatable, Sendable {
-        case idle, checking, failed(String)
+        case idle, checking, failed(String, canReplaceIdentity: Bool = false)
+
+        static func failure(_ error: Error) -> Self {
+            .failed(error.localizedDescription, canReplaceIdentity: error as? SigningFailure == .missing)
+        }
     }
     public let canRetryIdentity: Bool
     public let pairingAccess: PairingAccess
