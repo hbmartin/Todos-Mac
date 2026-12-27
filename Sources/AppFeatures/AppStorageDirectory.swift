@@ -1,6 +1,7 @@
 import Foundation
 
 public struct AppStorageDirectory: Sendable {
+    public enum MigrationError: Error { case anotherCopyRunning }
     public let directory: URL
     private let legacy: URL
 
@@ -69,23 +70,42 @@ public struct AppStorageDirectory: Sendable {
 
     private func importFiles(into destination: URL, repairing: Bool) throws {
         let files = FileManager.default
+        var folder: ObjCBool = false
+        if files.fileExists(atPath: legacy.path, isDirectory: &folder), !folder.boolValue {
+            guard try Data(contentsOf: legacy) == Self.marker else { throw CocoaError(.fileWriteFileExists) }
+            return
+        }
         let entries: [URL]
         do {
             entries = try files.contentsOfDirectory(at: legacy, includingPropertiesForKeys: [.isSymbolicLinkKey])
         } catch CocoaError.fileReadNoSuchFile {
             return
         }
+        // Earlier builds could skip every linked file and create a new
+        // document. Never attach the old shadow or devices to that document.
+        let currentID = destination.appending(path: "document-id")
+        let oldID = legacy.appending(path: "document-id")
+        if repairing, files.fileExists(atPath: currentID.path) {
+            guard files.fileExists(atPath: oldID.path),
+                try Data(contentsOf: currentID) == Data(contentsOf: oldID) else { return }
+        }
+        let dataFiles: Set<String> = ["checkpoint", "document-id", "shadow.json", "devices.json",
+            "certificate.der", "menu-drafts.json"]
         for entry in entries where entry.lastPathComponent != "instance.lock" {
             let target = destination.appending(path: entry.lastPathComponent)
             let linked = try entry.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == true
             if repairing && (!linked || files.fileExists(atPath: target.path)) { continue }
             let source = entry.resolvingSymlinksInPath()
-            let attributes = try files.attributesOfItem(atPath: source.path)
-            guard attributes[.type] as? FileAttributeType == .typeRegular else {
-                if linked { throw CocoaError(.fileReadUnknown) }
+            let required = dataFiles.contains(entry.lastPathComponent)
+            if linked && !required && !files.fileExists(atPath: source.path) { continue }
+            guard try files.attributesOfItem(atPath: source.path)[.type] as? FileAttributeType == .typeRegular else {
+                if required { throw CocoaError(.fileReadUnknown) }
                 continue
             }
-            try files.copyItem(at: source, to: target)
+            let temporary = destination.appending(path: ".import-\(UUID().uuidString)")
+            defer { try? files.removeItem(at: temporary) }
+            try files.copyItem(at: source, to: temporary)
+            try files.moveItem(at: temporary, to: target)
         }
     }
 
@@ -104,7 +124,7 @@ public struct AppStorageDirectory: Sendable {
         try files.createDirectory(at: staging, withIntermediateDirectories: true, attributes: permissions)
         defer { try? files.removeItem(at: staging) }
         try importFiles(into: staging, repairing: false)
-        guard !legacyRunning() else { throw CocoaError(.fileWriteFileExists) }
+        guard !legacyRunning() else { throw MigrationError.anotherCopyRunning }
         let defaults = UserDefaults.standard
         let oldKey = "retiredMenuDrafts." + legacy.appending(path: "menu-drafts.json").standardizedFileURL.path
         let newKey = "retiredMenuDrafts." + directory.appending(path: "menu-drafts.json").standardizedFileURL.path
@@ -126,7 +146,7 @@ public struct AppStorageDirectory: Sendable {
             return
         }
         try importFiles(into: directory, repairing: true)
-        guard !legacyRunning() else { throw CocoaError(.fileWriteFileExists) }
+        guard !legacyRunning() else { throw MigrationError.anotherCopyRunning }
         let archive = directory.appending(path: "Legacy-\(UUID().uuidString)")
         try Self.marker.write(to: archive, options: .withoutOverwriting)
         if renamex_np(archive.path, legacy.path, UInt32(RENAME_SWAP)) != 0 {
@@ -138,6 +158,6 @@ public struct AppStorageDirectory: Sendable {
             try files.moveItem(at: legacy, to: archive)
             try Self.marker.write(to: legacy, options: .withoutOverwriting)
         }
-        guard !legacyRunning() else { throw CocoaError(.fileWriteFileExists) }
+        guard !legacyRunning() else { throw MigrationError.anotherCopyRunning }
     }
 }

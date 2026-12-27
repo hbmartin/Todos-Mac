@@ -51,7 +51,7 @@ import TodoModel
         if upgrade {
             try files.createDirectory(at: legacy, withIntermediateDirectories: true)
             try Data([1]).write(to: oldFile)
-            #expect(throws: CocoaError.self) { try storage.prepare { true } }
+            #expect(throws: AppStorageDirectory.MigrationError.self) { try storage.prepare { true } }
             #expect(!files.fileExists(atPath: storage.directory.path))
         }
         try storage.prepare { false }
@@ -94,6 +94,40 @@ import TodoModel
         try Data([2]).write(to: source)
         #expect(try Data(contentsOf: storage.directory.appending(path: "devices.json")) == Data([1]))
         #expect(!files.fileExists(atPath: legacy.appending(path: "devices.json").path))
+    }
+
+    @Test func unrelatedLinksAndResetAfterMigration() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let storage = AppStorageDirectory(root: root)
+        let legacy = root.appending(path: "com.hbmartin.TodosSync")
+        try files.createDirectory(at: legacy, withIntermediateDirectories: true)
+        try files.createSymbolicLink(at: legacy.appending(path: "folder"), withDestinationURL: root)
+        try files.createSymbolicLink(at: legacy.appending(path: "unused"), withDestinationURL: root.appending(path: "missing"))
+        try storage.prepare { false }
+        try storage.retireLegacy { false }
+        try files.removeItem(at: storage.directory)
+        try storage.prepare { false }
+        try storage.retireLegacy { false }
+        #expect(try files.contentsOfDirectory(atPath: storage.directory.path).isEmpty)
+    }
+
+    @Test func repairSkipsDifferentDocument() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let storage = AppStorageDirectory(root: root)
+        try storage.prepare { false }
+        let legacy = root.appending(path: "com.hbmartin.TodosSync")
+        try files.createDirectory(at: legacy, withIntermediateDirectories: true)
+        try Data([1]).write(to: legacy.appending(path: "document-id"))
+        try Data([2]).write(to: storage.directory.appending(path: "document-id"))
+        let source = root.appending(path: "old-shadow")
+        try Data([3]).write(to: source)
+        try files.createSymbolicLink(at: legacy.appending(path: "shadow.json"), withDestinationURL: source)
+        try storage.retireLegacy { false }
+        #expect(!files.fileExists(atPath: storage.directory.appending(path: "shadow.json").path))
     }
 
     @Test func listSlotsRespectPinsAndKeepEveryListReachable() {
