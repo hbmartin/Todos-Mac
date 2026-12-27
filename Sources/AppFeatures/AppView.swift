@@ -319,6 +319,11 @@ public struct AppView: View {
                 }
             }
         } else if store.bridge.hasDeletionReview {
+            let revision = store.bridge.deletionRevision
+            if store.bridge.reviewingFailedClear {
+                Text("Apple Reminders couldn’t delete items you cleared. Restore brings them back to Riso Todos. Apply retries the deletions shown below.")
+                    .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            }
             if store.bridge.held == 0 {
                 Text("Delete the empty lists shown below from Apple Reminders?")
             } else {
@@ -332,8 +337,8 @@ public struct AppView: View {
                 }
             }.frame(maxHeight: 110)
             HStack {
-                Button("Restore") { store.send(.bridge(.resolve(false))) }
-                Button("Apply", role: .destructive) { store.send(.bridge(.resolve(true))) }
+                Button("Restore") { store.send(.bridge(.resolve(false, revision: revision))) }
+                Button("Apply", role: .destructive) { store.send(.bridge(.resolve(true, revision: revision))) }
             }
         }
         ForEach(Array(store.failedWrites.enumerated()), id: \.offset) { _, mutation in

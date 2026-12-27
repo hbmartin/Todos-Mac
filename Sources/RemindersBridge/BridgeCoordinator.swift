@@ -21,6 +21,7 @@ struct Shadow: Codable {
     var pending: [String: TodoItem] = [:]
     var pendingLists: [String: String] = [:]
     var confirmedClears: [String: TodoItem]?
+    var rejectedClears: Set<String>?
 }
 
 struct ShadowStore {
@@ -67,6 +68,8 @@ public struct BridgeStatus: Equatable, Sendable {
     public var held = 0
     public var hasDeletionReview: Bool { held > 0 || !deletionPreview.isEmpty }
     public var deletionPreview: [String] = []
+    public var reviewingFailedClear = false
+    public fileprivate(set) var deletionRevision: UInt64 = 0
     public var pendingWrites: Int?
     public var lastSync: Date?
     fileprivate static let accessMessage = "Allow full Reminders access in Privacy & Security. If prompted, quit and reopen Riso Todos."
@@ -269,7 +272,12 @@ public struct BridgeStatus: Equatable, Sendable {
         return heads
     }
 
-    public func resolve(apply: Bool) {
+    public func resolve(apply: Bool, revision: UInt64) {
+        guard status.hasDeletionReview, status.deletionRevision == revision else { return }
+        resolve(apply: apply)
+    }
+
+    func resolve(apply: Bool) {
         decision = apply
         schedule()
     }
@@ -280,6 +288,7 @@ public struct BridgeStatus: Equatable, Sendable {
         previewLists.removeAll()
         status.held = 0
         status.deletionPreview = []
+        status.reviewingFailedClear = false
     }
 
     private func failure(_ error: Error) {
@@ -710,7 +719,11 @@ public struct BridgeStatus: Equatable, Sendable {
         for id in rejectedDeletes {
             guard let list = apple.todos[id]?.listId else { continue }
             let paused = waiting.contains(list) && !deferredRefreshDeletes.contains(id)
-            let excluded = heldPlan.map { !$0.deleteTodos.contains(id) } ?? paused
+            // A Clear recovery keeps independent writes running. Only a
+            // calendar backoff may defer their retries during that review.
+            let excluded = heldPlan.map {
+                !$0.deleteTodos.contains(id) && (!status.reviewingFailedClear || paused)
+            } ?? paused
             guard excluded else { continue }
             // The open preview kept this group's deletes out of Apply/Restore.
             // Keep its original deadline and Refresh slot for the next pass.
@@ -726,7 +739,8 @@ public struct BridgeStatus: Equatable, Sendable {
             retry.rejectedDeletes.insert(id)
             if !paused { retryDue = true }
         }
-        defer { decision = nil }
+        let response = decision
+        decision = nil
         // Count only the confirmed rows still included after retry exclusions.
         unapprovedCount -= plan.deleteTodos.filter { shadow.confirmedClears?[$0] != nil }.count
         // A previewed deletion still needs consent if another row disappeared.
@@ -734,7 +748,20 @@ public struct BridgeStatus: Equatable, Sendable {
             !$0.deleteTodos.isDisjoint(with: plan.deleteTodos)
                 || !$0.deleteLists.isDisjoint(with: plan.deleteLists)
         } ?? false
+        let failedClears = (shadow.rejectedClears ?? []).intersection(plan.deleteTodos)
+        // Keep independent small deletes and newly confirmed Clears out of
+        // the failed batch's preview. They follow their normal write path.
+        var independentDeletes = Set<String>()
+        if !failedClears.isEmpty, plan.deleteLists.isEmpty,
+            !Plan.needsApproval(for: unapprovedCount - failedClears.count) {
+            independentDeletes = plan.deleteTodos.subtracting(failedClears)
+            if let heldPlan { independentDeletes.subtract(heldPlan.deleteTodos) }
+            plan.deleteTodos.subtract(independentDeletes)
+            plan.deletionCount -= independentDeletes.count
+        }
+        var holdingClear = false
         let requiresConsent = Plan.needsApproval(for: unapprovedCount) || stillUnderReview || needsListReview
+            || !failedClears.isEmpty
         if requiresConsent {
             let affected = Set(
                 apple.todos.values.compactMap { item in
@@ -750,22 +777,30 @@ public struct BridgeStatus: Equatable, Sendable {
                 return (listNames[item.listId] ?? "List") + " · " + (item.title.isEmpty ? "Untitled" : item.title)
             }.sorted()
             let preview = lists + rows
-            guard let decision, contents == previewLists, affected == heldItems,
-                status.deletionPreview == preview, heldPlan?.deleteLists == plan.deleteLists,
-                heldPlan?.deleteTodos == plan.deleteTodos, heldPlan?.deletionCount == plan.deletionCount
-            else {
+            let matches = contents == previewLists && affected == heldItems &&
+                status.deletionPreview == preview && heldPlan?.deleteLists == plan.deleteLists &&
+                heldPlan?.deleteTodos == plan.deleteTodos && heldPlan?.deletionCount == plan.deletionCount
+            if response == nil || !matches {
+                if !matches || !status.hasDeletionReview { status.deletionRevision += 1 }
                 previewLists = contents
                 heldItems = affected
                 heldPlan = plan
                 status.healthy = false
                 status.held = plan.deletionCount
                 status.deletionPreview = preview
+                status.reviewingFailedClear = !failedClears.isEmpty
                 status.pendingWrites = nil
                 status.error = needsListReview || stillUnderReview ? listDeletionError : nil
-                notify()
-                return
-            }
-            if !decision {
+                guard !failedClears.isEmpty, plan.deleteLists.isEmpty else {
+                    notify()
+                    return
+                }
+                // Keep the pending rows absent from the document and present
+                // in the Apple merge base. Other writes can proceed normally.
+                holdingClear = true
+                retry.items.formUnion(plan.deleteTodos)
+                plan.deleteTodos.removeAll()
+            } else if response == false {
                 for id in plan.deleteLists { plan.target.lists[id] = apple.lists[id] }
                 for item in apple.todos.values
                 where plan.deleteTodos.contains(item.id)
@@ -778,6 +813,7 @@ public struct BridgeStatus: Equatable, Sendable {
                 plan.deleteLists.removeAll()
             }
         }
+        plan.deleteTodos.formUnion(independentDeletes)
         if !plan.mergeTitles.isEmpty || !plan.mergeNotes.isEmpty {
             let historical = try document.fork(at: shadow.heads)
             let base = try historical.snapshot()
@@ -827,7 +863,7 @@ public struct BridgeStatus: Equatable, Sendable {
         if !retry.ambiguous.isEmpty {
             retry.errors.append("Multiple reminders match an interrupted create.")
         }
-        let approved = requiresConsent && decision == true
+        let approved = requiresConsent && !holdingClear && response == true
         if approved && !requestedUnlinks.isEmpty {
             // Apply bypasses backoff for reviewed deletes and required moves.
             // Run pending edits in that same attempt, leaving excluded deletes
@@ -904,8 +940,10 @@ public struct BridgeStatus: Equatable, Sendable {
             }
             approvedLists[id] = approval
         }
-        heldPlan = nil
-        hideDeletionReview()
+        if !holdingClear {
+            heldPlan = nil
+            hideDeletionReview()
+        }
         shadow.snapshot = try branch.snapshot()
         shadow.heads = branch.heads
         // Keep the observed Apple values as the merge base for pending writes.
@@ -986,6 +1024,13 @@ public struct BridgeStatus: Equatable, Sendable {
         }
         let healthy = retry.errors.isEmpty && pending == 0 && shadow.unlinking.isEmpty
         var committed = shadow
+        let newlyRejected = retry.rejectedDeletes.filter { shadow.confirmedClears?[$0] != nil }
+        var remaining = failedClears.intersection(retry.items)
+        if Plan.needsApproval(for: newlyRejected.count) {
+            remaining.formUnion(newlyRejected)
+            needsFollowUp = true
+        }
+        committed.rejectedClears = remaining.isEmpty ? nil : remaining
         committed.confirmedClears = shadow.confirmedClears?.filter { id, _ in
             // A deferred delete hasn't spent its confirmation. A rejected
             // attempt must count toward the next Apply/Restore review.
@@ -1007,6 +1052,8 @@ public struct BridgeStatus: Equatable, Sendable {
         status.pendingWrites = pending
         if healthy {
             status.error = nil
+        } else if holdingClear && retry.errors.isEmpty {
+            status.error = listDeletionError
         } else if !retry.ambiguous.isEmpty {
             status.error = "Multiple reminders match an interrupted save. Resolve duplicates in Reminders, then refresh."
         } else {

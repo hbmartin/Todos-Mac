@@ -9,11 +9,19 @@ public struct AppStorageDirectory {
         legacy = root.appending(path: "com.hbmartin.TodosSync", directoryHint: .isDirectory)
     }
 
-    // Darwin supplies a local, private directory per user, independent of
-    // network home mounts and of TMPDIR overrides set by individual launchers.
+    // Use Darwin's persistent per-user local directory, outside temp cleanup.
     public static func claimInstance() throws -> FileHandle? {
+        try claimLocalLock(_CS_DARWIN_USER_DIR)
+    }
+
+    // Versions that already use the Riso folder check only this local lock.
+    public static func claimCompatibilityLock() throws -> FileHandle? {
+        try claimLocalLock(_CS_DARWIN_USER_TEMP_DIR)
+    }
+
+    private static func claimLocalLock(_ location: Int32) throws -> FileHandle? {
         var path = [CChar](repeating: 0, count: Int(PATH_MAX))
-        let length = confstr(_CS_DARWIN_USER_TEMP_DIR, &path, path.count)
+        let length = confstr(location, &path, path.count)
         guard length > 0, length <= path.count else { throw CocoaError(.fileNoSuchFile) }
         let root = FileManager.default.string(withFileSystemRepresentation: path, length: length - 1)
         let lock = URL(filePath: root).appending(path: "com.hbmartin.RisoTodos.lock")
@@ -39,8 +47,31 @@ public struct AppStorageDirectory {
         throw POSIXError(POSIXErrorCode(rawValue: failure) ?? .EIO)
     }
 
-    // Publish only a complete copy. Older binaries keep their own checkpoint
-    // even if the app cannot finish saving edits during a conflicting launch.
+    private static let marker = Data("Migrated to Riso Todos\n".utf8)
+
+    private func importFiles(into destination: URL, repairing: Bool) throws {
+        let files = FileManager.default
+        let entries: [URL]
+        do {
+            entries = try files.contentsOfDirectory(at: legacy, includingPropertiesForKeys: [.isSymbolicLinkKey])
+        } catch CocoaError.fileReadNoSuchFile {
+            return
+        }
+        for entry in entries where entry.lastPathComponent != "instance.lock" {
+            let target = destination.appending(path: entry.lastPathComponent)
+            let linked = try entry.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == true
+            if repairing && (!linked || files.fileExists(atPath: target.path)) { continue }
+            let source = entry.resolvingSymlinksInPath()
+            let attributes = try files.attributesOfItem(atPath: source.path)
+            guard attributes[.type] as? FileAttributeType == .typeRegular else {
+                if linked { throw CocoaError(.fileReadUnknown) }
+                continue
+            }
+            try files.copyItem(at: source, to: target)
+        }
+    }
+
+    // Publish only a complete copy. Interrupted upgrades retry before sync.
     public func prepare(legacyRunning: () -> Bool) throws {
         let files = FileManager.default
         let permissions: [FileAttributeKey: Any] = [.posixPermissions: 0o700]
@@ -54,21 +85,41 @@ public struct AppStorageDirectory {
         let staging = directory.deletingLastPathComponent().appending(path: ".riso-\(UUID().uuidString)")
         try files.createDirectory(at: staging, withIntermediateDirectories: true, attributes: permissions)
         defer { try? files.removeItem(at: staging) }
-        let entries: [URL]
-        do {
-            entries = try files.contentsOfDirectory(at: legacy, includingPropertiesForKeys: [.isRegularFileKey])
-        } catch CocoaError.fileReadNoSuchFile {
-            entries = []
-        }
-        for entry in entries where entry.lastPathComponent != "instance.lock" {
-            guard try entry.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { continue }
-            try files.copyItem(at: entry, to: staging.appending(path: entry.lastPathComponent))
-        }
+        try importFiles(into: staging, repairing: false)
         guard !legacyRunning() else { throw CocoaError(.fileWriteFileExists) }
         let defaults = UserDefaults.standard
         let oldKey = "retiredMenuDrafts." + legacy.appending(path: "menu-drafts.json").standardizedFileURL.path
         let newKey = "retiredMenuDrafts." + directory.appending(path: "menu-drafts.json").standardizedFileURL.path
         defaults.set(defaults.data(forKey: oldKey), forKey: newKey)
         try files.moveItem(at: staging, to: directory)
+    }
+
+    // Run with both locks held. A regular file at the old path prevents
+    // previous builds from opening stale pairings or starting a fresh repo.
+    public func retireLegacy(legacyRunning: () -> Bool) throws {
+        let files = FileManager.default
+        var isDirectory: ObjCBool = false
+        guard files.fileExists(atPath: legacy.path, isDirectory: &isDirectory) else {
+            try Self.marker.write(to: legacy, options: .withoutOverwriting)
+            return
+        }
+        guard isDirectory.boolValue else {
+            guard try Data(contentsOf: legacy) == Self.marker else { throw CocoaError(.fileWriteFileExists) }
+            return
+        }
+        try importFiles(into: directory, repairing: true)
+        guard !legacyRunning() else { throw CocoaError(.fileWriteFileExists) }
+        let archive = directory.appending(path: "Legacy-\(UUID().uuidString)")
+        try Self.marker.write(to: archive, options: .withoutOverwriting)
+        if renamex_np(archive.path, legacy.path, UInt32(RENAME_SWAP)) != 0 {
+            let failure = errno
+            try files.removeItem(at: archive)
+            guard [ENOTSUP, EOPNOTSUPP, ENOSYS, EINVAL].contains(failure) else {
+                throw POSIXError(POSIXErrorCode(rawValue: failure) ?? .EIO)
+            }
+            try files.moveItem(at: legacy, to: archive)
+            try Self.marker.write(to: legacy, options: .withoutOverwriting)
+        }
+        guard !legacyRunning() else { throw CocoaError(.fileWriteFileExists) }
     }
 }

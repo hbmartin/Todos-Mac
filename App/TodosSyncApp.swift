@@ -61,6 +61,7 @@ private struct MenuContent: View {
     private let popover = NSPopover()
     private var previousApp: NSRunningApplication?
     private var closing = false
+    private var trackingMenu = false
     private var reopenSettings: Bool?
     private var waitingForFocus = false
     private var badge: AnyCancellable?
@@ -78,6 +79,7 @@ private struct MenuContent: View {
     @objc private func clicked(_ sender: NSStatusBarButton) {
         let event = NSApp.currentEvent
         let secondary = event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true
+        trackingMenu = secondary
         if popover.isShown && !closing {
             popover.performClose(nil)
             if !secondary { return }
@@ -102,6 +104,9 @@ private struct MenuContent: View {
             }
             command("Quit", #selector(quit), "q")
             menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.minY - 4), in: sender)
+            trackingMenu = false
+            // Let an enqueued Settings command claim focus before returning it.
+            DispatchQueue.main.async { self.restoreFocusIfIdle() }
         } else {
             show(settings: false)
         }
@@ -119,8 +124,8 @@ private struct MenuContent: View {
         // For a left-click AppKit consumes the click while dismissing.
         guard let button = item.button, let event = NSApp.currentEvent,
             event.type == .rightMouseDown || (event.type == .leftMouseDown && event.modifierFlags.contains(.control)),
-            event.window === button.window else { return true }
-        return !button.bounds.contains(button.convert(event.locationInWindow, from: nil))
+            let window = button.window else { return true }
+        return !window.convertToScreen(button.convert(button.bounds, to: nil)).contains(NSEvent.mouseLocation)
     }
 
     func popoverWillClose(_ notification: Notification) {
@@ -135,6 +140,11 @@ private struct MenuContent: View {
             show(settings: settings)
             return
         }
+        restoreFocusIfIdle()
+    }
+
+    private func restoreFocusIfIdle() {
+        guard !trackingMenu, !closing, !popover.isShown else { return }
         defer { previousApp = nil }
         guard NSApp.isActive, let previousApp, !previousApp.isTerminated else { return }
         NSApp.yieldActivation(to: previousApp)
@@ -174,16 +184,13 @@ private struct MenuContent: View {
 
     private var instanceLock: FileHandle?
     private var volumeLock: FileHandle?
-    private var runningApps: NSKeyValueObservation?
+    private var compatibilityLock: FileHandle?
 
     private var legacyCopyRunning: Bool {
         guard let identifier = Bundle.main.bundleIdentifier else { return false }
         return NSRunningApplication.runningApplications(withBundleIdentifier: identifier).contains { app in
-            guard app.processIdentifier != ProcessInfo.processInfo.processIdentifier, !app.isTerminated,
-                let executable = app.executableURL?.lastPathComponent else { return false }
-            if executable == "Todos Sync" || executable == "Todos" { return true }
-            guard let url = app.bundleURL, executable == "Riso Todos" else { return false }
-            return Bundle(url: url)?.object(forInfoDictionaryKey: "LSMultipleInstancesProhibited") as? Bool == true
+            // The bundle on disk may already have been replaced in place.
+            app.processIdentifier != ProcessInfo.processInfo.processIdentifier && !app.isTerminated
         }
     }
 
@@ -225,8 +232,9 @@ private struct MenuContent: View {
         Task {
             do {
                 instanceLock = try AppStorageDirectory.claimInstance()
-                guard instanceLock != nil, !legacyCopyRunning else {
-                    if instanceLock != nil {
+                compatibilityLock = try AppStorageDirectory.claimCompatibilityLock()
+                guard instanceLock != nil, compatibilityLock != nil, !legacyCopyRunning else {
+                    if instanceLock != nil, compatibilityLock != nil {
                         let alert = NSAlert()
                         alert.messageText = "An older copy of Todos is running"
                         alert.informativeText = "Quit the previous version before opening Riso Todos."
@@ -241,16 +249,7 @@ private struct MenuContent: View {
                     NSApp.terminate(nil)
                     return
                 }
-                // A legacy app cannot honor our lock. Quit on a run-loop turn
-                // outside the main-actor task so AppKit's modal termination
-                // loop can run the async pending-save and listener shutdown.
-                runningApps = NSWorkspace.shared.observe(\.runningApplications, options: [.initial]) { [weak self] _, _ in
-                    Task { @MainActor in
-                        guard let self, self.legacyCopyRunning else { return }
-                        self.runningApps = nil
-                        self.perform(#selector(self.quit), with: nil, afterDelay: 0)
-                    }
-                }
+                try storage.retireLegacy { legacyCopyRunning }
                 try await start()
             } catch {
                 let failure = error as NSError
@@ -339,7 +338,7 @@ private struct MenuContent: View {
                     guard let list = bridge.documentList(for: review.calendar.id),
                         await self?.controller?.finishPendingEdits(in: list) != false else { return }
                     bridge.discardAndUnlink(review)
-                case .resolve(let apply): bridge.resolve(apply: apply)
+                case .resolve(let apply, let revision): bridge.resolve(apply: apply, revision: revision)
                 }
             },
             lan: { command in

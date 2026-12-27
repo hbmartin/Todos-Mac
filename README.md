@@ -1,6 +1,6 @@
 # Riso Todos
 
-When upgrading, quit any previous copy before launching Riso Todos. On first launch it copies the previous version’s data from `~/Library/Application Support/com.hbmartin.TodosSync` to `~/Library/Application Support/com.hbmartin.RisoTodos`. Older versions retain the pre-migration copy. Use one version at a time because both can still sync with Apple Reminders.
+Quit previous copies before upgrading. Riso Todos migrates data to `~/Library/Application Support/com.hbmartin.RisoTodos` and archives the previous folder inside it. Leave the marker at `~/Library/Application Support/com.hbmartin.TodosSync` in place. It blocks older builds from syncing stale reminders or accepting revoked devices.
 
 A macOS 15+ menu bar app that bridges selected Apple Reminders lists to a single Automerge document. One Mac listens for paired peers.
 
