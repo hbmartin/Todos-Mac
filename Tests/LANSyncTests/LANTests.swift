@@ -228,6 +228,59 @@ extension LANTests {
 }
 
 extension KeychainTests {
+    @Test func failedSaveAndMissingKeyDoNotRotateIdentity() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(newID())
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let tag = Data(newID().utf8)
+        let query: [CFString: Any] = [kSecClass: kSecClassKey, kSecAttrApplicationTag: tag]
+        defer {
+            try? FileManager.default.removeItem(at: directory)
+            SecItemDelete(query as CFDictionary)
+        }
+        let original = try TLSIdentityStore(directory: directory, ephemeral: false, tag: tag)
+        let check = try #require(original.signingCheck)
+        let missingDirectory = directory.appendingPathComponent("absent")
+        #expect(throws: (any Error).self) {
+            try TLSIdentityStore(directory: missingDirectory, ephemeral: false, tag: tag)
+        }
+        try check.sign()
+        var keys: CFTypeRef?
+        var lookup = query
+        lookup[kSecReturnRef] = true
+        lookup[kSecMatchLimit] = kSecMatchLimitAll
+        #expect(SecItemCopyMatching(lookup as CFDictionary, &keys) == errSecSuccess)
+        #expect((keys as? [SecKey])?.count == 1)
+
+        let first = try await RepoHost(directory: directory, ephemeral: false, preferredPort: 0, identityTag: tag)
+        _ = try await first.issue()
+        try await first.preparePairing { _, check in try check?.sign() }
+        #expect(await first.pairingStatus != nil)
+        #expect(SecItemDelete(query as CFDictionary) == errSecSuccess)
+        await first.keychainChanged(.deletion)
+        #expect(await first.networkStatus.message?.contains("missing") == true)
+        #expect(await first.pairingStatus != nil)
+        await first.stop()
+        let attempts = Mutex(0)
+        let host = try await RepoHost(directory: directory, ephemeral: false, preferredPort: 0,
+            identityTag: tag, verifyStartup: { _ in
+                try attempts.withLock { count in
+                    count += 1
+                    if count == 1 { throw SigningFailure.denied }
+                }
+                try check.sign()
+            })
+        await host.keychainChanged(.unlock)
+        #expect(attempts.withLock { $0 } == 2)
+        #expect(await host.networkStatus.message?.contains("missing") == true)
+        #expect(await host.port == nil)
+        #expect(SecItemCopyMatching(lookup as CFDictionary, &keys) == errSecItemNotFound)
+        #expect(try Data(contentsOf: directory.appendingPathComponent("certificate.der")) == check.certificate)
+        try await host.preparePairing { _, check in try check?.sign() }
+        #expect(await host.warning?.contains("TLS identity changed") == true)
+        #expect(await host.pairingStatus != nil)
+        await host.stop()
+    }
+
     @Test func automaticSigningRecovery() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(newID())
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -239,7 +292,7 @@ extension KeychainTests {
         }
         let original = try TLSIdentityStore(directory: directory, ephemeral: false, tag: tag)
         let check = try #require(original.signingCheck)
-        #expect(await check.isUnlocked())
+        #expect(try original.isUnlocked())
         let attempts = Mutex(0)
         let host = try await RepoHost(directory: directory, ephemeral: false, preferredPort: 0,
             identityTag: tag, verifyStartup: { certificate in
@@ -416,6 +469,14 @@ struct PairingTests {
         }
         let changed = fingerprint(original) != fingerprint(replacement)
         #expect(changed)
+        await other.stop()
+        let blocker = try await RepoHost(directory: directory.appendingPathComponent("blocker"),
+            ephemeral: true, preferredPort: fallback)
+        #expect(await blocker.port == fallback)
+        try await other.openPairing()
+        #expect(await other.port == port)
+        #expect(await other.warning == nil)
+        await blocker.stop()
         await other.stop()
     }
 }

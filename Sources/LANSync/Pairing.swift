@@ -15,6 +15,7 @@ private func hex(_ bytes: some Sequence<UInt8>) -> String {
 
 struct TLSIdentityStore {
     let identity: SecIdentity
+    private let signingKey: SecKey
     let fingerprint: String
     let generatedIdentity: Bool
     let signingCheck: SigningCheck?
@@ -69,9 +70,8 @@ struct TLSIdentityStore {
             return key
         }
 
-        @concurrent func isUnlocked() async -> Bool {
-            guard let key = try? privateKey() else { return false }
-            return signingKeychainUnlocked(key)
+        @concurrent func checkPresence() async throws {
+            _ = try privateKey()
         }
 
         func sign() throws {
@@ -80,6 +80,14 @@ struct TLSIdentityStore {
             guard SecKeyCreateSignature(key, .ecdsaSignatureMessageX962SHA256, message as CFData, nil) != nil
             else { throw SigningFailure.denied }
         }
+    }
+
+    func isUnlocked() throws -> Bool {
+        var unlocked = false
+        guard signingKeychainStatus(signingKey, &unlocked) == errSecSuccess else {
+            throw SigningFailure.lookup
+        }
+        return unlocked
     }
 
     private static func matchingKey(for certificate: SecCertificate, tag: Data) throws -> SecKey? {
@@ -110,7 +118,9 @@ struct TLSIdentityStore {
         return nil
     }
 
-    init(directory: URL, ephemeral: Bool, tag: Data = Data("com.hbmartin.TodosSync.tls".utf8)) throws {
+    init(directory: URL, ephemeral: Bool, tag: Data = Data("com.hbmartin.TodosSync.tls".utf8),
+        allowCreation: Bool = true
+    ) throws {
         let file = directory.appendingPathComponent("certificate.der")
         let key: SecKey
         let certificate: SecCertificate
@@ -122,6 +132,7 @@ struct TLSIdentityStore {
             key = matching
             certificate = stored
         } else {
+            guard ephemeral || allowCreation else { throw SigningFailure.missing }
             generatedIdentity = true
             if !ephemeral, Bundle.main.bundleIdentifier == "com.hbmartin.TodosSync",
                 !defaultKeychainUnlocked() { throw SigningFailure.denied }
@@ -134,6 +145,13 @@ struct TLSIdentityStore {
                 throw LANError.identity
             }
             key = generated
+            // Other identities can share the tag. Roll back only this key.
+            var saved = false
+            defer {
+                if !ephemeral && !saved {
+                    SecItemDelete([kSecClass: kSecClassKey, kSecValueRef: generated] as CFDictionary)
+                }
+            }
             let signer = try Certificate.PrivateKey(key)
             let name = try DistinguishedName { CommonName("Todos Sync") }
             // The default serial initializer crashes under Thread Sanitizer on arm64.
@@ -149,9 +167,11 @@ struct TLSIdentityStore {
                 issuerPrivateKey: signer)
             certificate = try SecCertificate.makeWithCertificate(cert)
             if !ephemeral { try (SecCertificateCopyData(certificate) as Data).write(to: file, options: .atomic) }
+            saved = true
         }
         guard let identity = SecIdentityCreate(nil, certificate, key) else { throw LANError.identity }
         self.identity = identity
+        signingKey = key
         let data = SecCertificateCopyData(certificate) as Data
         signingCheck = ephemeral ? nil : SigningCheck(certificate: data, tag: tag)
         fingerprint = hex(SHA256.hash(data: data))
@@ -159,12 +179,13 @@ struct TLSIdentityStore {
 }
 
 enum SigningFailure: LocalizedError {
-    case missing, denied, singleUse, listener
+    case missing, lookup, denied, singleUse, listener
 
     var errorDescription: String? {
         switch self {
+        case .lookup: "Couldn’t check the Todos Sync signing key. Check Keychain access and retry."
         case .listener: "Couldn’t verify the Mac’s TLS listener. Check Keychain access and retry."
-        case .missing: "The Todos Sync signing key is missing. Restore it in Keychain or restart Todos Sync to create a new identity."
+        case .missing: "The Todos Sync signing identity is missing. Restore it or choose Retry to create a new identity and pair devices again."
         case .denied: "Keychain couldn’t sign. Unlock your login keychain and retry. Choose Always Allow for automatic reconnections."
         case .singleUse: "Automatic signing failed. Allow works only once. Retry and choose Always Allow so your phone can reconnect."
         }

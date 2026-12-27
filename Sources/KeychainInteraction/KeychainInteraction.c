@@ -15,15 +15,26 @@ bool defaultKeychainUnlocked(void) {
         (status & kSecUnlockStateStatus) != 0;
 }
 
-bool signingKeychainUnlocked(SecKeyRef key) {
+static OSStatus keychainChanged(SecKeychainEvent event, SecKeychainCallbackInfo *info, void *context) {
+    KeychainObserver observer = context;
+    observer(event == kSecUnlockEvent, event == kSecDeleteEvent);
+    return errSecSuccess;
+}
+
+bool observeKeychainEvents(KeychainObserver callback) {
+    return SecKeychainAddCallback(keychainChanged,
+        kSecLockEventMask | kSecUnlockEventMask | kSecDeleteEventMask, callback) == errSecSuccess;
+}
+
+OSStatus signingKeychainStatus(SecKeyRef key, bool *unlocked) {
     SecKeychainRef keychain;
-    if (SecKeychainItemCopyKeychain((SecKeychainItemRef)key, &keychain) != errSecSuccess) {
-        return false;
-    }
+    OSStatus result = SecKeychainItemCopyKeychain((SecKeychainItemRef)key, &keychain);
+    if (result != errSecSuccess) return result;
     SecKeychainStatus status;
-    OSStatus result = SecKeychainGetStatus(keychain, &status);
+    result = SecKeychainGetStatus(keychain, &status);
     CFRelease(keychain);
-    return result == errSecSuccess && (status & kSecUnlockStateStatus) != 0;
+    if (result == errSecSuccess) *unlocked = (status & kSecUnlockStateStatus) != 0;
+    return result;
 }
 
 bool promptToUnlockKeychain(void) {
