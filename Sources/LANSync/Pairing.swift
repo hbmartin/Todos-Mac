@@ -322,7 +322,7 @@ public final class PairingStore: Sendable {
         }
         let file = previous.appendingPathComponent("devices.json")
         let source = try? decode(Data(contentsOf: file))
-        if policy == .explicitRevocationsOnly && source?.records.revoked.isEmpty != false { return }
+        if policy == .explicitRevocationsOnly && source?.records.revoked.isEmpty == true { return }
         try current.modify { records in
             for (id, digest) in records.active {
                 if source?.records.revoked.contains(digest) == true {

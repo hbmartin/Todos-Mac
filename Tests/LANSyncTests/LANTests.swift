@@ -567,10 +567,14 @@ extension LANTests {
         let id = try String(contentsOf: file, encoding: .utf8)
         try files.removeItem(at: file)
         let repository = directory.appending(path: id)
+        let range = directory.appending(path: id + ".incrChanges")
+        try Data().write(to: directory.appending(path: "bak"))
+        if files.fileExists(atPath: repository.path) { try files.removeItem(at: repository) }
         if removeRepository {
-            if files.fileExists(atPath: repository.path) { try files.removeItem(at: repository) }
+            if files.fileExists(atPath: range.path) { try files.removeItem(at: range) }
         } else {
-            try Data(contentsOf: directory.appending(path: "checkpoint")).write(to: repository)
+            let saved = try Data(contentsOf: directory.appending(path: "checkpoint"))
+            try PropertyListEncoder().encode([saved]).write(to: range)
         }
         var replaced = false
         try CheckpointHistory.recoverLocalID(in: directory) { replaced = true }

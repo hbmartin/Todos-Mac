@@ -390,6 +390,54 @@ import TodoModel
         #expect(fake.rows.first?.item.listId == "inbox")
     }
 
+    @Test(arguments: ["disconnect", "import", "mismatch", "journal"])
+    func recoverOlderShadow(action: String) async throws {
+        let checkpoint = file.appendingPathExtension("checkpoint")
+        defer {
+            try? FileManager.default.removeItem(at: file)
+            try? FileManager.default.removeItem(at: checkpoint)
+        }
+        let fake = Fake()
+        let document = try TodoDocument()
+        let store = ShadowStore(url: file)
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        bridge.toggles["inbox"] = true
+        _ = try fake.save(TodoItem(title: "Existing", listId: "inbox"), calendar: "inbox", identifier: nil)
+        try await bridge.pass()
+        var original = try store.load()
+        if action == "journal" {
+            let list = try #require(original.calendars.first?.key)
+            let item = TodoItem(title: "Saved before publication", listId: list)
+            try document.edit { $0.todos[item.id] = item }
+            original.identifiers[item.id] = try fake.save(item, calendar: "inbox", identifier: nil).identifier
+        } else if action == "disconnect" {
+            bridge.toggles["inbox"] = false
+        } else {
+            _ = try fake.save(TodoItem(title: "Later", listId: "inbox"), calendar: "inbox", identifier: nil)
+        }
+        if action != "journal" { try await bridge.pass() }
+        let before = try document.snapshot()
+        try document.raw.save().write(to: checkpoint)
+        try FileManager.default.removeItem(at: file)
+        let older = file.appendingPathExtension("older")
+        defer { try? FileManager.default.removeItem(at: older) }
+        var saved = original
+        if action == "mismatch" { saved.heads = try TodoDocument().heads }
+        try ShadowStore(url: older).save(saved)
+        try Shadow.recover(from: older, checkpoint: checkpoint, into: file)
+        if action == "mismatch" {
+            #expect(!FileManager.default.fileExists(atPath: file.path))
+            return
+        }
+        let reopened = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        try await reopened.pass()
+        try await reopened.pass()
+        #expect(fake.calendarDeleteAttempts == 0)
+        #expect(fake.lists.count == 1)
+        #expect(fake.rows.count == (action == "disconnect" ? 1 : 2))
+        #expect(try document.snapshot().todos.keys == before.todos.keys)
+    }
+
     @Test func crashRecovery() async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
