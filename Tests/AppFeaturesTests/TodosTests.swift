@@ -201,6 +201,8 @@ import TodoModel
         try doc.raw.put(obj: .ROOT, key: "edit", value: .String("later"))
         let edited = doc.raw.save()
         let local = storage.directory
+        let drafts = local.appending(path: "menu-drafts.json")
+        try Data([3]).write(to: drafts)
         try (newerLegacy ? original : edited).write(to: local.appending(path: "checkpoint"))
         try (newerLegacy ? edited : original).write(to: legacy.appending(path: "checkpoint"))
         try Data("doc".utf8).write(to: (brokenLegacyID ? local : legacy).appending(path: "document-id"))
@@ -209,6 +211,7 @@ import TodoModel
         }
         try storage.retireLegacy { false }
         #expect(try Data(contentsOf: local.appending(path: "checkpoint")) == edited)
+        #expect(try Data(contentsOf: drafts) == Data([3]))
         #expect(try Data(contentsOf: local.appending(path: "document-id")) == Data("doc".utf8))
     }
 

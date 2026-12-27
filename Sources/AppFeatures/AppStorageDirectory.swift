@@ -232,6 +232,11 @@ public struct AppStorageDirectory: Sendable {
             try files.createDirectory(at: staging, withIntermediateDirectories: false)
             defer { try? files.removeItem(at: staging) }
             try preservePairings(in: staging, entries: &sourceEntries, fresh: fresh)
+            let drafts = directory.appending(path: "menu-drafts.json")
+            if !fresh && files.fileExists(atPath: drafts.path) {
+                sourceEntries.removeAll { $0.lastPathComponent == drafts.lastPathComponent }
+                sourceEntries.append(drafts)
+            }
             try copyFiles(sourceEntries, into: staging, id: oldID, mode: .refresh)
             try files.moveItem(at: staging, to: ready)
             return
