@@ -184,7 +184,7 @@ import TodoModel
         #expect(try Data(contentsOf: checkpoint) == Data([1]))
     }
 
-    @Test func resumeAfterArchiveMove() throws {
+    @Test(arguments: [false, true]) func resumeAfterArchiveMove(recreated: Bool) throws {
         let files = FileManager.default
         let root = files.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? files.removeItem(at: root) }
@@ -194,9 +194,18 @@ import TodoModel
         let pending = storage.directory.appending(path: ".upgrade-pending")
         try Data(archive.lastPathComponent.utf8).write(to: pending)
         try files.createDirectory(at: archive, withIntermediateDirectories: false)
+        let ready = storage.directory.appending(path: ".upgrade-ready")
+        try files.createDirectory(at: ready, withIntermediateDirectories: false)
+        for name in ["devices.json", "checkpoint"] { try Data([2]).write(to: ready.appending(path: name)) }
+        if recreated {
+            try files.createDirectory(at: root.appending(path: "com.hbmartin.TodosSync"), withIntermediateDirectories: false)
+        }
         try storage.retireLegacy { false }
         try storage.retireLegacy { false }
         #expect(!files.fileExists(atPath: pending.path))
+        for name in ["devices.json", "checkpoint"] {
+            #expect(try Data(contentsOf: storage.directory.appending(path: name)) == Data([2]))
+        }
     }
 
     @Test(arguments: [true, false]) func repairSkippedIDForCopiedCheckpoint(changed: Bool) throws {

@@ -233,6 +233,26 @@ public struct AppStorageDirectory: Sendable {
 
     public func retireLegacy(legacyRunning: () -> Bool) throws {
         let fresh = files.fileExists(atPath: pending.path)
+        // The fallback rename can finish before the marker is published.
+        // Only the exact recorded archive proves the source was retired.
+        if fresh {
+            let name = try String(contentsOf: pending, encoding: .utf8)
+            var folder: ObjCBool = false
+            if name.hasPrefix("Legacy-"), UUID(uuidString: String(name.dropFirst(7))) != nil,
+                files.fileExists(atPath: directory.appending(path: name).path, isDirectory: &folder),
+                folder.boolValue {
+                guard !legacyRunning() else { throw MigrationError.anotherCopyRunning }
+                if files.fileExists(atPath: legacy.path, isDirectory: &folder), folder.boolValue {
+                    try files.moveItem(at: legacy, to: directory.appending(path: "Legacy-\(UUID().uuidString)"))
+                }
+                if !files.fileExists(atPath: legacy.path) {
+                    try Self.marker.write(to: legacy, options: .withoutOverwriting)
+                }
+                guard try Data(contentsOf: legacy) == Self.marker else { throw CocoaError(.fileWriteFileExists) }
+                try installUpgrade()
+                return
+            }
+        }
         guard let entries = try legacyEntries() else {
             if !files.fileExists(atPath: legacy.path) {
                 if fresh { try retireDevices() }
@@ -255,6 +275,7 @@ public struct AppStorageDirectory: Sendable {
             guard [ENOTSUP, EOPNOTSUPP, ENOSYS, EINVAL].contains(failure) else {
                 throw POSIXError(POSIXErrorCode(rawValue: failure) ?? .EIO)
             }
+            try Data(archive.lastPathComponent.utf8).write(to: pending, options: .atomic)
             try files.moveItem(at: legacy, to: archive)
             try Self.marker.write(to: legacy, options: .withoutOverwriting)
         }
