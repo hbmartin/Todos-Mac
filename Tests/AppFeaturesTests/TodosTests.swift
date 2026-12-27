@@ -150,6 +150,22 @@ import TodoModel
         #expect(saved["revoked"] as? [String] == [digest])
     }
 
+    @Test func repairSkippedIDForCopiedCheckpoint() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let storage = AppStorageDirectory(root: root)
+        try storage.prepare { false }
+        let legacy = root.appending(path: "com.hbmartin.TodosSync")
+        try files.createDirectory(at: legacy, withIntermediateDirectories: true)
+        let source = root.appending(path: "id")
+        try Data("doc".utf8).write(to: source)
+        try files.createSymbolicLink(at: legacy.appending(path: "document-id"), withDestinationURL: source)
+        for folder in [legacy, storage.directory] { try Data([1]).write(to: folder.appending(path: "checkpoint")) }
+        try storage.retireLegacy { false }
+        #expect(try Data(contentsOf: storage.directory.appending(path: "document-id")) == Data("doc".utf8))
+    }
+
     @Test(arguments: ["document-id", "doc", "doc.changes"]) func missingDocumentLink(name: String) throws {
         let files = FileManager.default
         let root = files.temporaryDirectory.appending(path: UUID().uuidString)

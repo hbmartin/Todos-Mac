@@ -96,7 +96,11 @@ public struct AppStorageDirectory: Sendable {
                 let currentID = try String(contentsOf: destination.appending(path: "document-id"), encoding: .utf8)
                 guard currentID == oldID else { return }
             } else if current.contains("checkpoint") {
-                return
+                // A copied checkpoint can prove which skipped linked ID
+                // belongs here. A newly initialized checkpoint cannot.
+                guard oldID != nil, let original = entries.first(where: { $0.lastPathComponent == "checkpoint" }),
+                    try Data(contentsOf: original) == Data(contentsOf: destination.appending(path: "checkpoint"))
+                else { return }
             }
         }
         let dataFiles: Set<String> = ["checkpoint", "document-id", "shadow.json", "devices.json",
