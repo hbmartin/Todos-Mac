@@ -310,7 +310,7 @@ import TodoModel
         if scenario == "noID" { #expect(try Data(contentsOf: local.appending(path: "devices.json")) == pairing) }
     }
 
-    @Test(arguments: ["emptyCertificate", "repair", "refresh", "relative", "corrupt", "revoked", "unreadable"])
+    @Test(arguments: ["missingIdentity", "emptyCertificate", "repair", "refresh", "relative", "corrupt", "revoked", "unreadable"])
     func recoverPairings(scenario: String) throws {
         let files = FileManager.default
         let root = files.temporaryDirectory.appending(path: UUID().uuidString)
@@ -325,6 +325,12 @@ import TodoModel
         for folder in [local, legacy] {
             try Data(id.utf8).write(to: folder.appending(path: "document-id"))
             try document.raw.save().write(to: folder.appending(path: "checkpoint"))
+        }
+        if scenario == "missingIdentity" {
+            try files.removeItem(at: legacy.appending(path: "document-id"))
+            try document.raw.save().write(to: legacy.appending(path: id))
+            try files.removeItem(at: local.appending(path: "checkpoint"))
+            try files.removeItem(at: local.appending(path: "document-id"))
         }
         let old = String(repeating: "a", count: 64)
         let new = String(repeating: "b", count: 64)

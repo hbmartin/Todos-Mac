@@ -411,8 +411,13 @@ public struct AppStorageDirectory: Sendable {
         func source(_ file: String) -> URL {
             retry?.targets[file] ?? archivedFile(file, in: archive)
         }
-        let id = try String(contentsOf: source("document-id"), encoding: .utf8)
-        guard try documentID(in: directory) == id else { return }
+        let id: String?
+        if try files.contentsOfDirectory(atPath: archive.path).contains("document-id") {
+            id = try String(contentsOf: source("document-id"), encoding: .utf8)
+        } else {
+            id = try CheckpointHistory.repositoryID(in: archive)
+        }
+        guard let id, try documentID(in: directory) == id else { return }
         let staging = directory.appending(path: ".upgrade-\(UUID().uuidString)")
         try files.createDirectory(at: staging, withIntermediateDirectories: false)
         defer { try? files.removeItem(at: staging) }
