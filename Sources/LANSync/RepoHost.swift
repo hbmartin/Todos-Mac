@@ -359,7 +359,7 @@ enum KeychainEvent: Sendable {
             listener?.closePairing()
             return
         }
-        if listener == nil, pendingAuthorization != nil, signingRequest == nil, listenerSetup == nil {
+        if listener == nil, startupError is SigningFailure, signingRequest == nil, listenerSetup == nil {
             await startListener(allowCreation: false)
             if failure == nil, signingRequest == nil { pairingAccess = .idle }
         }

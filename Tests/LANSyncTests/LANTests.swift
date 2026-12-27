@@ -321,6 +321,20 @@ extension KeychainTests {
         #expect(attempts.withLock { $0 } == 2)
         try await check.verifyListener(port: port)
         await host.stop()
+
+        let restored = Mutex(false)
+        let restarted = try await RepoHost(directory: directory, ephemeral: false, preferredPort: 0,
+            identityTag: tag, verifyStartup: { _ in
+                guard restored.withLock({ $0 }) else { throw SigningFailure.missing }
+                try check.sign()
+            })
+        #expect(await restarted.port == nil)
+        restored.withLock { $0 = true }
+        await restarted.keychainChanged(.unlock)
+        let recoveredPort = try #require(await restarted.port)
+        #expect(await restarted.networkStatus.message == nil)
+        try await check.verifyListener(port: recoveredPort)
+        await restarted.stop()
     }
 
     @Test func localDocumentSurvivesIdentityFailure() async throws {
