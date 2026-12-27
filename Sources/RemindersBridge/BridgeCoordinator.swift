@@ -745,8 +745,9 @@ public struct BridgeStatus: Equatable, Sendable {
         if !failedClears.isEmpty, plan.deleteLists.isEmpty,
             !Plan.needsApproval(for: unapprovedCount - failedClears.count) {
             independentDeletes = plan.deleteTodos.subtracting(failedClears)
-            plan.deleteTodos = failedClears
-            plan.deletionCount = failedClears.count
+            if let heldPlan { independentDeletes.subtract(heldPlan.deleteTodos) }
+            plan.deleteTodos.subtract(independentDeletes)
+            plan.deletionCount -= independentDeletes.count
         }
         var holdingClear = false
         let requiresConsent = Plan.needsApproval(for: unapprovedCount) || stillUnderReview || needsListReview
