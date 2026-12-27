@@ -201,7 +201,10 @@ public struct AppStorageDirectory: Sendable {
         if hasSource && oldID == nil && (!hasLocal || history != .unrelated) {
             // Select the matching repository before refresh filters its files.
             let recovered = try CheckpointHistory.repositoryID(in: legacy)
-            if !hasLocal || recovered == currentID { oldID = recovered }
+            if let recovered, !hasLocal || recovered == currentID {
+                oldID = recovered
+                sourceEntries.removeAll { $0.lastPathComponent == "document-id" }
+            }
         }
         let inferredIdentity = oldID == nil && history != .unrelated
         if inferredIdentity {
@@ -412,7 +415,7 @@ public struct AppStorageDirectory: Sendable {
             retry?.targets[file] ?? archivedFile(file, in: archive)
         }
         let id: String?
-        if try files.contentsOfDirectory(atPath: archive.path).contains("document-id") {
+        if files.fileExists(atPath: source("document-id").path) {
             id = try String(contentsOf: source("document-id"), encoding: .utf8)
         } else {
             id = try CheckpointHistory.repositoryID(in: archive)

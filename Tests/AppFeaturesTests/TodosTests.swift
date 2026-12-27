@@ -234,7 +234,7 @@ import TodoModel
         #expect(files.fileExists(atPath: local.appending(path: "menu-drafts.json").path) == (scenario != "submitted"))
     }
 
-    @Test func preferNewerLocalRepository() throws {
+    @Test(arguments: ["local", "dangling"]) func preferNewerRepository(scenario: String) throws {
         let files = FileManager.default
         let root = files.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? files.removeItem(at: root) }
@@ -249,7 +249,13 @@ import TodoModel
         try document.raw.save().write(to: legacy.appending(path: id))
         let list = TodoList(name: "Newer local list")
         try document.edit { $0.lists[list.id] = list }
-        try document.raw.save().write(to: local.appending(path: id))
+        if scenario == "dangling" {
+            try files.copyItem(at: legacy.appending(path: id), to: local.appending(path: id))
+            try files.createSymbolicLink(at: legacy.appending(path: "document-id"), withDestinationURL: root.appending(path: "offline"))
+            try document.raw.save().write(to: legacy.appending(path: "checkpoint"))
+        } else {
+            try document.raw.save().write(to: local.appending(path: id))
+        }
         try Data(id.utf8).write(to: local.appending(path: "document-id"))
         try storage.retireLegacy { false }
         let data = try Data(contentsOf: local.appending(path: "checkpoint"))
