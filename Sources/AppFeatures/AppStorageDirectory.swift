@@ -102,6 +102,7 @@ public struct AppStorageDirectory: Sendable {
     }
 
     private enum CopyMode { case initial, refresh, repair }
+    private static let optionalFiles: Set<String> = ["certificate.der", "menu-drafts.json", "devices.json"]
 
     private func copyFiles(_ entries: [URL], into destination: URL, id: String?, mode: CopyMode) throws {
         for entry in entries {
@@ -115,7 +116,7 @@ public struct AppStorageDirectory: Sendable {
             if mode == .repair && !linked && name != "document-id" { continue }
             let source = entry.resolvingSymlinksInPath()
             if linked && !files.fileExists(atPath: source.path) {
-                guard required else { continue }
+                guard required && !Self.optionalFiles.contains(name) else { continue }
                 throw CocoaError(.fileReadNoSuchFile)
             }
             guard try files.attributesOfItem(atPath: source.path)[.type] as? FileAttributeType == .typeRegular else {
@@ -173,57 +174,64 @@ public struct AppStorageDirectory: Sendable {
     }
 
     private func stageUpgrade(_ entries: [URL], fresh: Bool) throws {
-        let currentID = try documentID(in: directory)
+        // A bare archive name from an older build is ambiguous for task
+        // freshness, but its copied credentials still need verification.
+        let copied = files.fileExists(atPath: pending.path)
+        var currentID = try documentID(in: directory)
         let checkpoint = directory.appending(path: "checkpoint")
         let hasLocal = files.fileExists(atPath: checkpoint.path)
         let sourceCheckpoint = legacy.appending(path: "checkpoint")
         let hasSource = files.fileExists(atPath: sourceCheckpoint.path)
-        let oldID: String?
+        var oldID: String?
         var sourceEntries = entries
-        var sourceAhead = false
+        let history = hasLocal && hasSource ? CheckpointHistory.compare(checkpoint, sourceCheckpoint) : .unrelated
+        let sourceAhead = history == .sourceAhead
         do {
             oldID = try documentID(in: legacy)
-        } catch CocoaError.fileReadNoSuchFile where hasLocal && currentID != nil {
-            // Recover a dangling ID only with evidence of the same document.
-            guard let currentID, hasSource else {
-                try reconcileDevices(entries)
-                return
+        } catch CocoaError.fileReadNoSuchFile where hasLocal {
+            oldID = nil
+        }
+        let inferredIdentity = oldID == nil && history != .unrelated
+        if inferredIdentity && (currentID != nil || sourceAhead) {
+            if currentID == nil {
+                try recoverLocalDocument()
+                currentID = try documentID(in: directory)
             }
-            let history = CheckpointHistory.compare(checkpoint, sourceCheckpoint)
-            guard entries.contains(where: { $0.lastPathComponent == currentID }) || history != .unrelated else {
-                try reconcileDevices(entries)
-                return
-            }
-            sourceAhead = history == .sourceAhead
             oldID = currentID
-            sourceEntries.removeAll { $0.lastPathComponent == "document-id" }
+            // Shared edits establish ancestry, not the identity phones use.
+            sourceEntries.removeAll { ["document-id", "devices.json", "certificate.der"].contains($0.lastPathComponent) }
             sourceEntries.append(directory.appending(path: "document-id"))
         }
 
         if let currentID, currentID != oldID {
             // Revocations apply to tokens even when documents differ.
-            try reconcileDevices(entries, unverified: fresh && oldID != nil)
+            try reconcileDevices(entries, policy: copied ? .pause : .explicitRevocationsOnly)
+            return
+        }
+        if hasLocal && currentID == nil && (history == .unrelated || (oldID == nil && !fresh)) {
+            try recoverLocalDocument()
             return
         }
         if hasLocal && !hasSource {
-            try reconcileDevices(entries)
+            try reconcileDevices(entries, copied: copied)
             return
         }
         if !hasLocal && oldID != nil && !hasSource {
             throw CocoaError(.fileReadNoSuchFile)
         }
 
-        if hasLocal && currentID == nil, let oldID {
-            let history = CheckpointHistory.compare(checkpoint, sourceCheckpoint)
-            guard files.fileExists(atPath: directory.appending(path: oldID).path) ||
-                history != .unrelated else { throw CocoaError(.fileReadCorruptFile) }
-            sourceAhead = history == .sourceAhead
+        for name in ["certificate.der", "menu-drafts.json"] {
+            let local = directory.appending(path: name)
+            if !files.fileExists(atPath: legacy.appending(path: name).path) && files.fileExists(atPath: local.path) {
+                sourceEntries.removeAll { $0.lastPathComponent == name }
+                sourceEntries.append(local)
+            }
         }
         // An unpublished copy can be refreshed, but never assemble a new
         // checkpoint with range files or a shadow from a different snapshot.
         let incomplete = sourceEntries.contains { entry in
             let name = entry.lastPathComponent
-            return name != "devices.json" && isDataFile(name, id: oldID) &&
+            return !Self.optionalFiles.contains(name) && isDataFile(name, id: oldID) &&
                 !files.fileExists(atPath: entry.path)
         }
         if (fresh || sourceAhead || (!hasLocal && hasSource)) && !incomplete {
@@ -231,7 +239,16 @@ public struct AppStorageDirectory: Sendable {
             let staging = directory.appending(path: ".upgrade-\(UUID().uuidString)")
             try files.createDirectory(at: staging, withIntermediateDirectories: false)
             defer { try? files.removeItem(at: staging) }
-            try preservePairings(in: staging, entries: &sourceEntries, fresh: fresh)
+            if inferredIdentity {
+                try reconcileDevices(entries, copied: copied)
+                for name in ["devices.json", "certificate.der"] {
+                    let local = directory.appending(path: name)
+                    sourceEntries.removeAll { $0.lastPathComponent == name }
+                    if files.fileExists(atPath: local.path) { sourceEntries.append(local) }
+                }
+            } else {
+                try preservePairings(in: staging, entries: &sourceEntries, fresh: fresh, verify: copied || sourceAhead)
+            }
             // A strict descendant shares the local document's history. A
             // missing legacy shadow must not turn linked lists into new ones.
             let shadow = directory.appending(path: "shadow.json")
@@ -245,6 +262,9 @@ public struct AppStorageDirectory: Sendable {
                 sourceEntries.append(drafts)
             }
             try copyFiles(sourceEntries, into: staging, id: oldID, mode: .refresh)
+            if inferredIdentity, let oldID, !files.fileExists(atPath: staging.appending(path: oldID).path) {
+                try files.copyItem(at: staging.appending(path: "checkpoint"), to: staging.appending(path: oldID))
+            }
             try files.moveItem(at: staging, to: ready)
             return
         }
@@ -257,10 +277,20 @@ public struct AppStorageDirectory: Sendable {
         if !incomplete && (!hasLocal || files.contentsEqual(atPath: checkpoint.path, andPath: sourceCheckpoint.path)) {
             try copyFiles(sourceEntries, into: directory, id: oldID, mode: .repair)
         }
-        try reconcileDevices(entries)
+        if !inferredIdentity && currentID != nil && history != .unrelated {
+            let linked = entries.filter { ["devices.json", "certificate.der"].contains($0.lastPathComponent) }
+            try copyFiles(linked, into: directory, id: oldID, mode: .repair)
+        }
+        try reconcileDevices(entries, copied: copied || sourceAhead)
     }
 
-    private func preservePairings(in staging: URL, entries: inout [URL], fresh: Bool) throws {
+    private func recoverLocalDocument() throws {
+        try PairingStore.honorRevocations(in: directory, from: legacy, policy: .pause)
+        // Restoring an old token cannot change the document ID on a phone.
+        try CheckpointHistory.recoverLocalID(in: directory, beforeReplacement: retireDevices)
+    }
+
+    private func preservePairings(in staging: URL, entries: inout [URL], fresh: Bool, verify: Bool) throws {
         let devices = directory.appending(path: "devices.json")
         guard files.fileExists(atPath: devices.path) else { return }
         let sourceExists = files.fileExists(atPath: legacy.appending(path: "devices.json").path)
@@ -268,20 +298,22 @@ public struct AppStorageDirectory: Sendable {
 
         // Retain the local TLS identity with its credentials. Apply legacy
         // revocations to the staged copy before it can reach the listener.
-        let verify = fresh || entries.contains { $0.lastPathComponent == "devices.json" }
+        let hasStore = entries.contains { $0.lastPathComponent == "devices.json" }
         for name in ["devices.json", "certificate.der"] {
             let file = directory.appending(path: name)
             guard files.fileExists(atPath: file.path) else { continue }
             entries.removeAll { $0.lastPathComponent == name }
             try files.copyItem(at: file, to: staging.appending(path: name))
         }
-        if verify { try PairingStore.honorRevocations(in: staging, from: legacy) }
+        if verify || hasStore { try PairingStore.honorRevocations(in: staging, from: legacy, policy: .importActive) }
     }
 
-    private func reconcileDevices(_ entries: [URL], unverified: Bool = false) throws {
-        guard unverified || entries.contains(where: { $0.lastPathComponent == "devices.json" }),
+    private func reconcileDevices(
+        _ entries: [URL], copied: Bool = false, policy: PairingStore.MigrationPolicy = .reconcile
+    ) throws {
+        guard copied || policy == .pause || entries.contains(where: { $0.lastPathComponent == "devices.json" }),
             files.fileExists(atPath: directory.appending(path: "devices.json").path) else { return }
-        try PairingStore.honorRevocations(in: directory, from: legacy, unverified: unverified)
+        try PairingStore.honorRevocations(in: directory, from: legacy, policy: policy)
     }
 
     // The directory and instance.lock must keep their inodes throughout.

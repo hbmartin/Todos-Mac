@@ -555,6 +555,33 @@ extension LANTests {
         await host.stop()
     }
 
+    @Test(arguments: [false, true]) func recoverSavedCheckpoint(removeRepository: Bool) async throws {
+        let files = FileManager.default
+        let directory = files.temporaryDirectory.appending(path: newID())
+        defer { try? files.removeItem(at: directory) }
+        let host = try await RepoHost(directory: directory, ephemeral: true, preferredPort: 0)
+        let list = TodoList(name: "Local")
+        try await host.edit { $0.lists[list.id] = list }
+        await host.stop()
+        let file = directory.appending(path: "document-id")
+        let id = try String(contentsOf: file, encoding: .utf8)
+        try files.removeItem(at: file)
+        let repository = directory.appending(path: id)
+        if removeRepository {
+            if files.fileExists(atPath: repository.path) { try files.removeItem(at: repository) }
+        } else {
+            try Data(contentsOf: directory.appending(path: "checkpoint")).write(to: repository)
+        }
+        var replaced = false
+        try CheckpointHistory.recoverLocalID(in: directory) { replaced = true }
+        #expect(replaced == removeRepository)
+        let restoredID = try String(contentsOf: file, encoding: .utf8)
+        #expect((restoredID != id) == removeRepository)
+        let recovered = try await RepoHost(directory: directory, ephemeral: true, preferredPort: 0)
+        #expect(try recovered.document.snapshot().lists[list.id]?.name == list.name)
+        await recovered.stop()
+    }
+
     @Test func reloadHost() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(newID())
         defer { try? FileManager.default.removeItem(at: directory) }

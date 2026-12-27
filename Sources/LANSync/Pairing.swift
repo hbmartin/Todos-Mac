@@ -305,7 +305,13 @@ public final class PairingStore: Sendable {
 
     // A v1 omission might be a revoked credential or one added only in
     // Riso. Keep it offline until the user confirms it on this Mac.
-    public static func honorRevocations(in directory: URL, from previous: URL, unverified: Bool = false) throws {
+    public enum MigrationPolicy {
+        case reconcile, importActive, explicitRevocationsOnly, pause
+    }
+
+    public static func honorRevocations(
+        in directory: URL, from previous: URL, policy: MigrationPolicy = .reconcile
+    ) throws {
         let current: PairingStore
         do {
             current = try PairingStore(directory: directory)
@@ -316,13 +322,14 @@ public final class PairingStore: Sendable {
         }
         let file = previous.appendingPathComponent("devices.json")
         let source = try? decode(Data(contentsOf: file))
+        if policy == .explicitRevocationsOnly && source?.records.revoked.isEmpty != false { return }
         try current.modify { records in
             for (id, digest) in records.active {
                 if source?.records.revoked.contains(digest) == true {
                     records.active[id] = nil
                     records.revoked.insert(digest)
                     records.lastSeen?[id] = nil
-                } else if unverified || source == nil || (source?.legacy == true && source?.records.active[id] != digest) {
+                } else if policy == .pause || source == nil || (source?.legacy == true && source?.records.active[id] != digest) {
                     records.active[id] = nil
                     records.pending = records.pending ?? [:]
                     records.pending?[id] = digest
@@ -332,6 +339,14 @@ public final class PairingStore: Sendable {
                 records.pending?[id] = nil
                 records.lastSeen?[id] = nil
                 records.revoked.insert(digest)
+            }
+            guard policy == .importActive, let source else { return }
+            records.revoked.formUnion(source.records.revoked)
+            var known = records.revoked.union(records.active.values)
+            if let pending = records.pending { known.formUnion(pending.values) }
+            for (id, digest) in source.records.active where records.active[id] == nil &&
+                records.pending?[id] == nil && !known.contains(digest) {
+                records.active[id] = digest
             }
         }
     }
