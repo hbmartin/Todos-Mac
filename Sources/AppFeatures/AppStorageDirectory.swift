@@ -251,7 +251,8 @@ public struct AppStorageDirectory: Sendable {
         let journal = fresh ? pending : repairPending
         // The fallback rename can finish before the marker is published.
         // Only the exact recorded archive proves the source was retired.
-        if files.fileExists(atPath: journal.path) {
+        let interrupted = files.fileExists(atPath: journal.path)
+        if interrupted {
             let name = try String(contentsOf: journal, encoding: .utf8)
             var folder: ObjCBool = false
             if name.hasPrefix("Legacy-"), UUID(uuidString: String(name.dropFirst(7))) != nil,
@@ -271,7 +272,7 @@ public struct AppStorageDirectory: Sendable {
         }
         guard let entries = try legacyEntries() else {
             if !files.fileExists(atPath: legacy.path) {
-                if fresh { try retireDevices() }
+                if interrupted { try retireDevices() }
                 let stagedDevices = ready.appending(path: "devices.json")
                 if files.fileExists(atPath: stagedDevices.path) { try files.removeItem(at: stagedDevices) }
                 try Self.marker.write(to: legacy, options: .withoutOverwriting)
