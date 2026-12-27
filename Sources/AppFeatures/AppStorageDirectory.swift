@@ -212,6 +212,12 @@ public struct AppStorageDirectory: Sendable {
             throw CocoaError(.fileReadNoSuchFile)
         }
 
+        if hasLocal && currentID == nil, let oldID {
+            let history = CheckpointHistory.compare(checkpoint, sourceCheckpoint)
+            guard files.fileExists(atPath: directory.appending(path: oldID).path) ||
+                history != .unrelated else { throw CocoaError(.fileReadCorruptFile) }
+            sourceAhead = history == .sourceAhead
+        }
         // An unpublished copy can be refreshed, but never assemble a new
         // checkpoint with range files or a shadow from a different snapshot.
         let incomplete = sourceEntries.contains { entry in
@@ -233,10 +239,6 @@ public struct AppStorageDirectory: Sendable {
         if hasLocal && currentID == nil, let oldID {
             // An earlier Riso build may have edited the checkpoint before
             // losing the ID. Recover the identity without replacing its edits.
-            guard files.fileExists(atPath: directory.appending(path: oldID).path) ||
-                CheckpointHistory.compare(checkpoint, sourceCheckpoint) != .unrelated else {
-                throw CocoaError(.fileReadCorruptFile)
-            }
             try Data(oldID.utf8).write(to: directory.appending(path: "document-id"), options: .atomic)
         }
         if !incomplete && (!hasLocal || files.contentsEqual(atPath: checkpoint.path, andPath: sourceCheckpoint.path)) {

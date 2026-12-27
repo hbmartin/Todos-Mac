@@ -186,7 +186,8 @@ import TodoModel
         #expect(try Data(contentsOf: checkpoint) == Data([1]))
     }
 
-    @Test(arguments: [true, false]) func recoverIdentityWithSharedHistory(newerLegacy: Bool) throws {
+    @Test(arguments: [true, false], [true, false])
+    func recoverIdentityWithSharedHistory(newerLegacy: Bool, brokenLegacyID: Bool) throws {
         let files = FileManager.default
         let root = files.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? files.removeItem(at: root) }
@@ -201,8 +202,8 @@ import TodoModel
         let local = storage.directory
         try (newerLegacy ? original : edited).write(to: local.appending(path: "checkpoint"))
         try (newerLegacy ? edited : original).write(to: legacy.appending(path: "checkpoint"))
-        try Data("doc".utf8).write(to: (newerLegacy ? local : legacy).appending(path: "document-id"))
-        if newerLegacy {
+        try Data("doc".utf8).write(to: (brokenLegacyID ? local : legacy).appending(path: "document-id"))
+        if brokenLegacyID {
             try files.createSymbolicLink(at: legacy.appending(path: "document-id"), withDestinationURL: root.appending(path: "missing"))
         }
         try storage.retireLegacy { false }
