@@ -450,14 +450,35 @@ import TodoModel
             try await retry.pass()
             #expect(retry.status.held == 6)
             #expect(retry.status.reviewingFailedClear)
-            fake.rows.append(AppleItem(identifier: "other", item: TodoItem(title: "New", listId: "inbox")))
+            let firstRevision = retry.status.deletionRevision
+            for index in 0..<7 {
+                fake.rows.append(AppleItem(identifier: "other-\(index)", item: TodoItem(title: "New", listId: "inbox")))
+            }
             try await retry.pass()
-            #expect(try document.snapshot().todos.values.first?.title == "New")
+            let others = Array(try document.snapshot().todos.values)
+            try #require(others.count == 7)
+            fake.rejected.formUnion(fake.rows.map(\.identifier))
+            try document.edit { $0.todos[others[0].id] = nil }
+            try await retry.pass()
+            #expect(fake.rows.count == 13)
+            fake.rejected.removeAll()
+            try await retry.pass()
+            #expect(fake.rows.count == 12)
             #expect(retry.status.held == 6)
+            try document.edit { $0.todos.removeAll() }
+            try await retry.pass()
+            #expect(retry.status.held == 12)
+            retry.resolve(apply: true, revision: firstRevision)
+            try await retry.pass()
+            #expect(fake.rows.count == 12)
+            try document.edit { $0.todos[others[1].id] = others[1] }
+            try await retry.pass()
+            #expect(retry.status.held == 11)
+            #expect(fake.rows.count == 12)
             retry.decision = false
             try await retry.pass()
-            #expect(try document.snapshot().todos.count == 7)
-            #expect(fake.rows.count == 7)
+            #expect(try document.snapshot().todos.count == 12)
+            #expect(fake.rows.count == 12)
             #expect(!retry.status.hasDeletionReview)
             return
         }
