@@ -81,7 +81,13 @@ private struct MenuContent: View {
         let secondary = event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true
         trackingMenu = secondary
         if popover.isShown && !closing {
-            popover.performClose(nil)
+            if secondary {
+                // The delegate vetoes automatic dismissal on Control-down.
+                // The explicit menu handoff must bypass that veto.
+                popover.close()
+            } else {
+                popover.performClose(nil)
+            }
             if !secondary { return }
         }
         if secondary {
@@ -207,22 +213,24 @@ private struct MenuContent: View {
     private func openStorage() async throws -> [FileHandle]? {
         // A simultaneous launch remains visible until the losing process
         // finishes its lock check. It can also appear during migration.
-        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
         while true {
-            if !Self.legacyCopyRunning {
-                do {
-                    return try await Task.detached(priority: .userInitiated) { [storage] in
-                        try storage.prepare { Self.legacyCopyRunning }
-                        guard let locks = try storage.claimVolume() else { return [FileHandle]?.none }
-                        try storage.retireLegacy { Self.legacyCopyRunning }
-                        return locks
-                    }.value
-                } catch AppStorageDirectory.MigrationError.anotherCopyRunning {
-                    // Retry the interrupted copy with a fresh snapshot.
-                }
+            // Measure only continuous contention. Copying a large document
+            // can take longer than the losing process's entire grace period.
+            let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+            while Self.legacyCopyRunning {
+                guard ContinuousClock.now < deadline else { throw AppStorageDirectory.MigrationError.anotherCopyRunning }
+                try await Task.sleep(for: .milliseconds(50))
             }
-            guard ContinuousClock.now < deadline else { throw AppStorageDirectory.MigrationError.anotherCopyRunning }
-            try await Task.sleep(for: .milliseconds(50))
+            do {
+                return try await Task.detached(priority: .userInitiated) { [storage] in
+                    try storage.prepare { Self.legacyCopyRunning }
+                    guard let locks = try storage.claimVolume() else { return [FileHandle]?.none }
+                    try storage.retireLegacy { Self.legacyCopyRunning }
+                    return locks
+                }.value
+            } catch AppStorageDirectory.MigrationError.anotherCopyRunning {
+                continue
+            }
         }
     }
 
@@ -314,7 +322,11 @@ private struct MenuContent: View {
                 }
                 let failure = error as NSError
                 startupLog.error("Startup failed: \(failure.domain, privacy: .public) code \(failure.code)")
-                message = "Riso Todos couldn’t start. " + String(describing: error)
+                if failure.domain == NSPOSIXErrorDomain && failure.code == Int(ENOLCK) {
+                    message = "The data folder’s lock service is unavailable. Check the network volume and reopen Riso Todos."
+                } else {
+                    message = "Riso Todos couldn’t start. " + String(describing: error)
+                }
                 updateIcon(attention: true)
             }
         }

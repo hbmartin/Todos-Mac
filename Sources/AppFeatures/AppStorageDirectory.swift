@@ -1,4 +1,5 @@
 import Foundation
+import LANSync
 
 public struct AppStorageDirectory: Sendable {
     public enum MigrationError: Error { case anotherCopyRunning }
@@ -34,17 +35,18 @@ public struct AppStorageDirectory: Sendable {
         return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     }
 
-    // Every new writer also locks the directory so a writer starting at
-    // quota still excludes later launches after disk space becomes available.
+    // Only local volumes can rely on a directory lock at quota. NFS can
+    // report success without enforcing it and SMB can reject it outright.
     public func claimVolume() throws -> [FileHandle]? {
         try claimVolume(
             openFile: { open($0, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600) },
-            lock: { flock($0, LOCK_EX | LOCK_NB) })
+            lock: { flock($0, LOCK_EX | LOCK_NB) },
+            local: directory.resourceValues(forKeys: [.volumeIsLocalKey]).volumeIsLocal == true)
     }
 
-    func claimVolume(openFile: (String) -> Int32, lock: (Int32) -> Int32) throws -> [FileHandle]? {
+    func claimVolume(openFile: (String) -> Int32, lock: (Int32) -> Int32, local: Bool = true) throws -> [FileHandle]? {
         var locks = [FileHandle]()
-        func acquire(_ fd: Int32) throws -> Bool {
+        func acquire(_ fd: Int32, directoryLock: Bool = false) throws -> Bool {
             guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
             let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
             if lock(fd) == 0 {
@@ -53,15 +55,17 @@ public struct AppStorageDirectory: Sendable {
             }
             let failure = errno
             if failure == EWOULDBLOCK { return false }
-            if [ENOTSUP, EOPNOTSUPP, ENOSYS, EINVAL, ENOLCK].contains(failure) { return true }
+            if directoryLock && (failure == EISDIR || failure == ENOLCK) { return true }
+            if (directoryLock || local) && [ENOTSUP, EOPNOTSUPP, ENOSYS, EINVAL].contains(failure) { return true }
             throw POSIXError(POSIXErrorCode(rawValue: failure) ?? .EIO)
         }
-        guard try acquire(open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)) else {
+        guard try acquire(open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC),
+            directoryLock: true) else {
             return nil
         }
         // Keep honoring the file lock used by earlier Riso releases.
         let fd = openFile(directory.appending(path: "instance.lock").path)
-        if fd < 0 && (errno == ENOSPC || errno == EDQUOT) { return locks }
+        if fd < 0 && (errno == ENOSPC || errno == EDQUOT) && local && !locks.isEmpty { return locks }
         guard try acquire(fd) else { return nil }
         return locks
     }
@@ -83,25 +87,37 @@ public struct AppStorageDirectory: Sendable {
         }
         // Earlier builds could skip every linked file and create a new
         // document. Never attach the old shadow or devices to that document.
-        let currentID = destination.appending(path: "document-id")
-        let oldID = legacy.appending(path: "document-id")
-        if repairing, files.fileExists(atPath: currentID.path) {
-            guard files.fileExists(atPath: oldID.path),
-                try Data(contentsOf: currentID) == Data(contentsOf: oldID) else { return }
+        let oldID = try entries.first { $0.lastPathComponent == "document-id" }.map {
+            try String(contentsOf: $0, encoding: .utf8)
+        }
+        if repairing {
+            let current = try files.contentsOfDirectory(atPath: destination.path)
+            if current.contains("document-id") {
+                let currentID = try String(contentsOf: destination.appending(path: "document-id"), encoding: .utf8)
+                guard currentID == oldID else { return }
+            } else if current.contains("checkpoint") {
+                // A copied checkpoint can prove which skipped linked ID
+                // belongs here. A newly initialized checkpoint cannot.
+                guard oldID != nil, let original = entries.first(where: { $0.lastPathComponent == "checkpoint" }),
+                    try Data(contentsOf: original) == Data(contentsOf: destination.appending(path: "checkpoint"))
+                else { return }
+            }
         }
         let dataFiles: Set<String> = ["checkpoint", "document-id", "shadow.json", "devices.json",
             "certificate.der", "menu-drafts.json"]
-        for entry in entries where entry.lastPathComponent != "instance.lock" {
+        for entry in entries where entry.lastPathComponent != "instance.lock" && entry.lastPathComponent != ".upgrade-pending" {
             let target = destination.appending(path: entry.lastPathComponent)
             let linked = try entry.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == true
-            if repairing && (!linked || files.fileExists(atPath: target.path)) { continue }
+            if repairing && !linked { continue }
             let source = entry.resolvingSymlinksInPath()
-            let required = dataFiles.contains(entry.lastPathComponent)
+            let name = entry.lastPathComponent
+            let required = dataFiles.contains(name) || oldID.map { name == $0 || name.hasPrefix($0 + ".") } == true
             if linked && !required && !files.fileExists(atPath: source.path) { continue }
             guard try files.attributesOfItem(atPath: source.path)[.type] as? FileAttributeType == .typeRegular else {
                 if required { throw CocoaError(.fileReadUnknown) }
                 continue
             }
+            if repairing && files.fileExists(atPath: target.path) { continue }
             let temporary = destination.appending(path: ".import-\(UUID().uuidString)")
             defer { try? files.removeItem(at: temporary) }
             try files.copyItem(at: source, to: temporary)
@@ -124,6 +140,9 @@ public struct AppStorageDirectory: Sendable {
         try files.createDirectory(at: staging, withIntermediateDirectories: true, attributes: permissions)
         defer { try? files.removeItem(at: staging) }
         try importFiles(into: staging, repairing: false)
+        if files.fileExists(atPath: staging.appending(path: "devices.json").path) {
+            try Data().write(to: staging.appending(path: ".upgrade-pending"))
+        }
         guard !legacyRunning() else { throw MigrationError.anotherCopyRunning }
         let defaults = UserDefaults.standard
         let oldKey = "retiredMenuDrafts." + legacy.appending(path: "menu-drafts.json").standardizedFileURL.path
@@ -136,16 +155,40 @@ public struct AppStorageDirectory: Sendable {
     // previous builds from opening stale pairings or starting a fresh repo.
     public func retireLegacy(legacyRunning: () -> Bool) throws {
         let files = FileManager.default
+        let pending = directory.appending(path: ".upgrade-pending")
+        let freshUpgrade = files.fileExists(atPath: pending.path)
         var isDirectory: ObjCBool = false
         guard files.fileExists(atPath: legacy.path, isDirectory: &isDirectory) else {
+            if freshUpgrade {
+                let name = try String(contentsOf: pending, encoding: .utf8)
+                guard name.hasPrefix("Legacy-"), UUID(uuidString: String(name.dropFirst(7))) != nil,
+                    files.fileExists(atPath: directory.appending(path: name).path, isDirectory: &isDirectory),
+                    isDirectory.boolValue else { throw CocoaError(.fileReadNoSuchFile) }
+            }
             try Self.marker.write(to: legacy, options: .withoutOverwriting)
+            if freshUpgrade { try files.removeItem(at: pending) }
             return
         }
         guard isDirectory.boolValue else {
             guard try Data(contentsOf: legacy) == Self.marker else { throw CocoaError(.fileWriteFileExists) }
+            if freshUpgrade { try files.removeItem(at: pending) }
             return
         }
+        let hadDevices = files.fileExists(atPath: directory.appending(path: "devices.json").path)
         try importFiles(into: directory, repairing: true)
+        // A failed startup can leave a published copy while the old app
+        // still accepts revocations. Refresh it under the volume lock.
+        if freshUpgrade {
+            let target = directory.appending(path: "devices.json")
+            if try files.contentsOfDirectory(atPath: legacy.path).contains("devices.json") {
+                try Data(contentsOf: legacy.appending(path: "devices.json")).write(to: target, options: .atomic)
+            } else if files.fileExists(atPath: target.path) {
+                try files.removeItem(at: target)
+            }
+        } else if hadDevices,
+            files.fileExists(atPath: legacy.appending(path: "devices.json").path) {
+            try PairingStore.honorRevocations(in: directory, from: legacy)
+        }
         guard !legacyRunning() else { throw MigrationError.anotherCopyRunning }
         let archive = directory.appending(path: "Legacy-\(UUID().uuidString)")
         try Self.marker.write(to: archive, options: .withoutOverwriting)
@@ -155,9 +198,11 @@ public struct AppStorageDirectory: Sendable {
             guard [ENOTSUP, EOPNOTSUPP, ENOSYS, EINVAL].contains(failure) else {
                 throw POSIXError(POSIXErrorCode(rawValue: failure) ?? .EIO)
             }
+            if freshUpgrade { try Data(archive.lastPathComponent.utf8).write(to: pending, options: .atomic) }
             try files.moveItem(at: legacy, to: archive)
             try Self.marker.write(to: legacy, options: .withoutOverwriting)
         }
+        if freshUpgrade { try files.removeItem(at: pending) }
         guard !legacyRunning() else { throw MigrationError.anotherCopyRunning }
     }
 }

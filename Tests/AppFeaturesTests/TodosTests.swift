@@ -24,15 +24,29 @@ import TodoModel
         #expect(try storage.claimVolume() != nil)
     }
 
-    @Test func missingLockServiceFallsBackButContentionDoesNot() throws {
+    @Test func networkLocksRequireAWorkingFileLock() throws {
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let storage = AppStorageDirectory(root: root)
         try storage.prepare { false }
-        let locks = try storage.claimVolume(
-            openFile: { open($0, O_CREAT | O_RDWR, 0o600) },
-            lock: { _ in errno = ENOLCK; return -1 })
-        #expect(locks?.isEmpty == true)
+        let create = { (path: String) in open(path, O_CREAT | O_RDWR, 0o600) }
+        #expect(throws: POSIXError.self) {
+            _ = try storage.claimVolume(openFile: create, lock: { _ in errno = ENOLCK; return -1 })
+        }
+        #expect(throws: POSIXError.self) {
+            _ = try storage.claimVolume(openFile: { _ in errno = EDQUOT; return -1 }, lock: { _ in 0 }, local: false)
+        }
+        var first = true
+        let locks = try storage.claimVolume(openFile: create, lock: { fd in
+            if first {
+                first = false
+                errno = EISDIR
+                return -1
+            }
+            return flock(fd, LOCK_EX | LOCK_NB)
+        }, local: false)
+        #expect(locks?.count == 1)
+        try locks?.first?.close()
         let path = storage.directory.appending(path: "instance.lock").path
         let old = open(path, O_RDWR | O_EXLOCK | O_NONBLOCK)
         try #require(old >= 0)
@@ -113,7 +127,92 @@ import TodoModel
         #expect(try files.contentsOfDirectory(atPath: storage.directory.path).isEmpty)
     }
 
-    @Test func repairSkipsDifferentDocument() throws {
+    @Test(arguments: [true, false]) func interruptedUpgradeRefreshesDevices(marked: Bool) throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let storage = AppStorageDirectory(root: root)
+        let legacy = root.appending(path: "com.hbmartin.TodosSync")
+        try files.createDirectory(at: legacy, withIntermediateDirectories: true)
+        let devices = legacy.appending(path: "devices.json")
+        let digest = String(repeating: "a", count: 64)
+        try JSONEncoder().encode(["phone": digest]).write(to: devices)
+        try storage.prepare { false }
+        #expect(throws: AppStorageDirectory.MigrationError.self) { try storage.retireLegacy { true } }
+        if !marked { try files.removeItem(at: storage.directory.appending(path: ".upgrade-pending")) }
+        let revoked = try JSONSerialization.data(withJSONObject: ["version": 2, "active": [:], "revoked": [digest]])
+        try revoked.write(to: devices)
+        try storage.prepare { false }
+        try storage.retireLegacy { false }
+        let data = try Data(contentsOf: storage.directory.appending(path: "devices.json"))
+        let saved = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(saved["active"] as? [String: String] == [:])
+        #expect(saved["revoked"] as? [String] == [digest])
+    }
+
+    @Test func malformedCurrentPairingsDoNotPreventRetirement() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let storage = AppStorageDirectory(root: root)
+        try storage.prepare { false }
+        let legacy = root.appending(path: "com.hbmartin.TodosSync")
+        try files.createDirectory(at: legacy, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: legacy.appending(path: "devices.json"))
+        let current = storage.directory.appending(path: "devices.json")
+        try Data([1]).write(to: current)
+        try storage.retireLegacy { false }
+        #expect(try Data(contentsOf: current) == Data([1]))
+    }
+
+    @Test func resumeAfterArchiveMove() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let storage = AppStorageDirectory(root: root)
+        try storage.prepare { false }
+        let archive = storage.directory.appending(path: "Legacy-\(UUID().uuidString)")
+        let pending = storage.directory.appending(path: ".upgrade-pending")
+        try Data(archive.lastPathComponent.utf8).write(to: pending)
+        #expect(throws: CocoaError.self) { try storage.retireLegacy { false } }
+        try files.createDirectory(at: archive, withIntermediateDirectories: false)
+        try storage.retireLegacy { false }
+        try storage.retireLegacy { false }
+        #expect(!files.fileExists(atPath: pending.path))
+    }
+
+    @Test func repairSkippedIDForCopiedCheckpoint() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let storage = AppStorageDirectory(root: root)
+        try storage.prepare { false }
+        let legacy = root.appending(path: "com.hbmartin.TodosSync")
+        try files.createDirectory(at: legacy, withIntermediateDirectories: true)
+        let source = root.appending(path: "id")
+        try Data("doc".utf8).write(to: source)
+        try files.createSymbolicLink(at: legacy.appending(path: "document-id"), withDestinationURL: source)
+        for folder in [legacy, storage.directory] { try Data([1]).write(to: folder.appending(path: "checkpoint")) }
+        try storage.retireLegacy { false }
+        #expect(try Data(contentsOf: storage.directory.appending(path: "document-id")) == Data("doc".utf8))
+    }
+
+    @Test(arguments: ["document-id", "doc", "doc.changes"]) func missingDocumentLink(name: String) throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let storage = AppStorageDirectory(root: root)
+        try storage.prepare { false }
+        let legacy = root.appending(path: "com.hbmartin.TodosSync")
+        try files.createDirectory(at: legacy, withIntermediateDirectories: true)
+        try Data("doc".utf8).write(to: storage.directory.appending(path: "document-id"))
+        if name != "document-id" { try Data("doc".utf8).write(to: legacy.appending(path: "document-id")) }
+        try files.createSymbolicLink(at: legacy.appending(path: name), withDestinationURL: root.appending(path: "missing"))
+        #expect(throws: (any Error).self) { try storage.retireLegacy { false } }
+        #expect(try files.contentsOfDirectory(atPath: legacy.path).contains(name))
+    }
+
+    @Test(arguments: ["document-id", "checkpoint"]) func repairSkipsDifferentDocument(current: String) throws {
         let files = FileManager.default
         let root = files.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? files.removeItem(at: root) }
@@ -122,7 +221,7 @@ import TodoModel
         let legacy = root.appending(path: "com.hbmartin.TodosSync")
         try files.createDirectory(at: legacy, withIntermediateDirectories: true)
         try Data([1]).write(to: legacy.appending(path: "document-id"))
-        try Data([2]).write(to: storage.directory.appending(path: "document-id"))
+        try Data([2]).write(to: storage.directory.appending(path: current))
         let source = root.appending(path: "old-shadow")
         try Data([3]).write(to: source)
         try files.createSymbolicLink(at: legacy.appending(path: "shadow.json"), withDestinationURL: source)
