@@ -185,7 +185,7 @@ import TodoModel
         #expect(try Data(contentsOf: checkpoint) == Data([1]))
     }
 
-    @Test(arguments: ["missing", "dangling", "placeholder", "submitted"])
+    @Test(arguments: ["missing", "dangling", "placeholder", "submitted", "offline"])
     func recoverFreshCheckpoint(scenario: String) throws {
         let files = FileManager.default
         let root = files.temporaryDirectory.appending(path: UUID().uuidString)
@@ -205,13 +205,28 @@ import TodoModel
         if scenario == "dangling" {
             try files.createSymbolicLink(at: legacy.appending(path: "document-id"), withDestinationURL: root.appending(path: "offline"))
         }
-        if scenario == "placeholder" {
+        let offline = root.appending(path: "offline")
+        let devices = local.appending(path: "devices.json")
+        let pairing = try JSONEncoder().encode(["phone": String(repeating: "a", count: 64)])
+        if scenario == "offline" {
+            try pairing.write(to: legacy.appending(path: "devices.json"))
+            try files.createSymbolicLink(at: legacy.appending(path: "certificate.der"), withDestinationURL: offline)
+            try Data([2]).write(to: local.appending(path: "certificate.der"))
+        }
+        if scenario == "placeholder" || scenario == "offline" {
             try files.removeItem(at: local.appending(path: ".upgrade-pending"))
             try TodoDocument().raw.save().write(to: local.appending(path: "checkpoint"))
             try Data(DocumentId().id.utf8).write(to: legacy.appending(path: "document-id"))
         }
         if scenario == "submitted" { try files.removeItem(at: drafts) }
         try storage.retireLegacy { false }
+        if scenario == "offline" {
+            #expect(!files.fileExists(atPath: devices.path))
+            try Data([1]).write(to: offline)
+            try storage.retireLegacy { false }
+            #expect(try Data(contentsOf: devices) == pairing)
+            #expect(try Data(contentsOf: local.appending(path: "certificate.der")) == Data([1]))
+        }
         let id = try String(contentsOf: local.appending(path: "document-id"), encoding: .utf8)
         #expect(try Data(contentsOf: local.appending(path: "checkpoint")) == checkpoint)
         #expect(try Data(contentsOf: local.appending(path: id)) == checkpoint)

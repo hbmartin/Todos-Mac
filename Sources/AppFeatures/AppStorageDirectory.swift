@@ -257,7 +257,12 @@ public struct AppStorageDirectory: Sendable {
                     sourceEntries.removeAll { $0.lastPathComponent == name }
                     if files.fileExists(atPath: local.path) { sourceEntries.append(local) }
                 }
-            } else if !replacePlaceholder {
+            } else if replacePlaceholder {
+                // The placeholder's certificate cannot authenticate legacy phones.
+                if !files.fileExists(atPath: legacy.appending(path: "certificate.der").path) {
+                    sourceEntries.removeAll { Self.pairingFiles.contains($0.lastPathComponent) }
+                }
+            } else {
                 try preservePairings(in: staging, entries: &sourceEntries, fresh: fresh, verify: copied || sourceAhead)
             }
             // A strict descendant shares the local document's history. A
