@@ -360,14 +360,13 @@ public struct AppStorageDirectory: Sendable {
         let devices = source.appending(path: "devices.json")
         let localCertificate = directory.appending(path: "certificate.der")
         let localDevices = directory.appending(path: "devices.json")
-        guard files.fileExists(atPath: certificate.path) else { return }
+        guard let data = try? Data(contentsOf: certificate), !data.isEmpty else {
+            if deferred { throw CocoaError(.fileReadCorruptFile) }
+            return
+        }
         let hasLocal = files.fileExists(atPath: localDevices.path)
         let hasSource = files.fileExists(atPath: devices.path)
         if !files.fileExists(atPath: localCertificate.path) || !hasLocal {
-            guard let data = try? Data(contentsOf: certificate), !data.isEmpty else {
-                if deferred { throw CocoaError(.fileReadCorruptFile) }
-                return
-            }
             try data.write(to: localCertificate, options: .atomic)
         }
         guard hasSource else { return }

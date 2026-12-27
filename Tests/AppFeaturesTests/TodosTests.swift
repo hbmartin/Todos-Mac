@@ -394,6 +394,14 @@ import TodoModel
             }
             try current.write(to: devices)
             try Data([1]).write(to: certificate)
+            if scenario == "relative" {
+                try source.write(to: linked)
+                try Data().write(to: target)
+                try storage.retireLegacy { false }
+                #expect(files.fileExists(atPath: marker.path))
+                #expect(try Data(contentsOf: devices) == current)
+                try Data([1]).write(to: target)
+            }
             if scenario == "revoked" {
                 try JSONSerialization.data(withJSONObject: ["version": 2, "active": ["old": old],
                     "revoked": [new]]).write(to: linked)
