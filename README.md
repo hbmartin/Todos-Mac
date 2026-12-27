@@ -1,6 +1,6 @@
 # Riso Todos
 
-When upgrading, quit Todos Sync or Todos and replace the previous copy. Riso Todos uses the same bundle identifier and saved data.
+When upgrading, quit any previous copy before launching Riso Todos. On first launch it copies the previous version’s data from `~/Library/Application Support/com.hbmartin.TodosSync` to `~/Library/Application Support/com.hbmartin.RisoTodos`. Older versions retain the pre-migration copy. Use one version at a time because both can still sync with Apple Reminders.
 
 A macOS 15+ menu bar app that bridges selected Apple Reminders lists to a single Automerge document. One Mac listens for paired peers.
 
@@ -13,7 +13,7 @@ A macOS 15+ menu bar app that bridges selected Apple Reminders lists to a single
 5. Use the dots or ⌘1–7 to switch lists. Right-click a dot to pin it. The overflow menu includes additional lists and pin controls. Active reminders appear newest first. Hover a row and click the info button to edit details.
 6. Right-click the menu bar icon for **Sync now**, **Copy diagnostics** and **Settings…**. Settings manages lists, pairing and launch at login. For transaction watching, grant Riso Todos Full Disk Access in System Settings, relaunch and check the mode. **Copy diagnostics** includes the app version, protocol capabilities, listening port, bridge mode, pending writes and last successful Reminders sync. EventKit-only mode uses change notifications and a periodic full diff.
 
-All Apple reads and writes use EventKit. The non-sandboxed app opens the private databases read-only to check history. It stores the repo, checkpoint, selected calendars, shadow and pending creates under `~/Library/Application Support/com.hbmartin.TodosSync`. The signing key for LAN TLS lives in Keychain.
+All Apple reads and writes use EventKit. The non-sandboxed app opens the private databases read-only to check history. It stores the repo, checkpoint, selected calendars, shadow and pending creates in the private Riso Todos data folder. The signing key for LAN TLS lives in Keychain.
 
 If a linked calendar disappears, reconciliation pauses until it returns or you disable the unavailable list in settings. EventKit can hide calendars when an account is offline or disabled. If Reminders rejects a write, the bridge keeps the peer change and retries it on the next pass. Ambiguous reminder creates wait for a unique match while unrelated changes continue.
 

@@ -143,7 +143,7 @@ struct TodoView: View {
     @State private var details = false
     @State private var date = Date()
     @State private var timed = false
-    @State private var dateEdited = false
+    @State private var initialDate: DueDate?
     @FocusState private var editing: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -198,7 +198,7 @@ struct TodoView: View {
             Button {
                 date = store.item.due?.components.date ?? Date()
                 timed = store.item.due?.components.hour != nil
-                dateEdited = false
+                initialDate = selectedDate
                 details = true
             } label: {
                 Image(systemName: "info.circle").font(.system(size: 16))
@@ -212,11 +212,17 @@ struct TodoView: View {
         .overlay(alignment: .bottom) { Divider().padding(.leading, 34) }
     }
 
-    private func saveDate() {
+    private var selectedDate: DueDate? {
         let fields: Set<Calendar.Component> =
             timed ? [.year, .month, .day, .hour, .minute, .timeZone] : [.year, .month, .day]
-        store.send(.due(DueDate(Calendar(identifier: .gregorian).dateComponents(fields, from: date))))
-        dateEdited = false
+        return DueDate(Calendar(identifier: .gregorian).dateComponents(fields, from: date))
+    }
+
+    private var dateEdited: Bool { selectedDate != initialDate }
+
+    private func saveDate() {
+        initialDate = selectedDate
+        store.send(.due(initialDate))
     }
 
     private var inspector: some View {
@@ -253,13 +259,11 @@ struct TodoView: View {
             }
             Divider()
             DatePicker("Due", selection: $date, displayedComponents: timed ? [.date, .hourAndMinute] : .date)
-                .onChange(of: date) { dateEdited = true }
             HStack {
                 Toggle("Include time", isOn: $timed)
-                    .onChange(of: timed) { dateEdited = true }
                 Spacer()
                 Button("Clear") {
-                    dateEdited = false
+                    initialDate = selectedDate
                     store.send(.due(nil))
                 }.disabled(store.item.due == nil && !dateEdited)
                 Button("Set date", action: saveDate)

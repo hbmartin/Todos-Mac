@@ -418,7 +418,8 @@ import TodoModel
         #expect(try document.snapshot().todos[item.id]?.externalID == fake.rows.first?.identifier)
     }
 
-    @Test(arguments: [0, 6]) func confirmedClearDoesNotApproveOtherDeletes(extra: Int) async throws {
+    @Test(arguments: [(0, false), (6, false), (0, true)])
+    func confirmedClearDoesNotApproveOtherDeletes(extra: Int, reject: Bool) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
         let document = try TodoDocument()
@@ -440,8 +441,20 @@ import TodoModel
         }
         try document.edit { $0.todos.removeAll() }
         let resumed = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        if reject { fake.rejected = Set(fake.rows.map(\.identifier)) }
         try await resumed.pass()
         #expect(resumed.status.hasDeletionReview == (extra > 0))
+        if reject {
+            #expect(fake.rows.count == 6)
+            let retry = try BridgeCoordinator(gateway: fake, document: document, store: store)
+            try await retry.pass()
+            #expect(retry.status.held == 6)
+            retry.decision = false
+            try await retry.pass()
+            #expect(try document.snapshot().todos.count == 6)
+            #expect(fake.rows.count == 6)
+            return
+        }
         #expect(fake.rows.count == (extra > 0 ? 12 : 0))
     }
 

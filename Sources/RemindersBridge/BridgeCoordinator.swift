@@ -987,7 +987,9 @@ public struct BridgeStatus: Equatable, Sendable {
         let healthy = retry.errors.isEmpty && pending == 0 && shadow.unlinking.isEmpty
         var committed = shadow
         committed.confirmedClears = shadow.confirmedClears?.filter { id, _ in
-            !requestedDeletes.contains(id) || retry.items.contains(id)
+            // A deferred delete hasn't spent its confirmation. A rejected
+            // attempt must count toward the next Apply/Restore review.
+            !requestedDeletes.contains(id) || (retry.items.contains(id) && !retry.rejectedDeletes.contains(id))
         }
         committed.ambiguousCreates = retry.ambiguous.isEmpty ? nil : retry.ambiguous
         if healthy { committed.lastSuccess = Date() }
