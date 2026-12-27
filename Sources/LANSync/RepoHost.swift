@@ -2,7 +2,6 @@ import Network
 import Automerge
 import AutomergeRepo
 import Foundation
-import KeychainInteraction
 import TodoDocument
 import TodoModel
 
@@ -82,9 +81,7 @@ import TodoModel
 
         @concurrent func loadIdentity() async throws -> sending TLSIdentityStore {
             // Only the cancellable authorization child may wait for a prompt.
-            if usesLoginKeychain,
-                !SigningProbe.prepareListenerProcess() || !defaultKeychainUnlocked()
-            {
+            if usesLoginKeychain && !SigningProbe.prepareListenerProcess() {
                 throw SigningFailure.denied
             }
             return try TLSIdentityStore(directory: directory, ephemeral: ephemeral, tag: tag)
@@ -111,7 +108,7 @@ import TodoModel
 
     private var identityWarning: String?
     public var warning: String? {
-        let lockWarning = keychainLocked ? "Unlock your login keychain to resume LAN connections." : nil
+        let lockWarning = keychainLocked ? "Unlock the Todos Sync signing keychain to resume LAN connections." : nil
         let warnings = [lockWarning, identityWarning, listener?.warning].compactMap { $0 }
         return warnings.isEmpty ? nil : warnings.joined(separator: " ")
     }
@@ -152,8 +149,7 @@ import TodoModel
         defer {
             if signingRequest === request { signingRequest = nil }
         }
-        let pending = pendingAuthorization
-        if let pending {
+        if let pending = pendingAuthorization {
             do {
                 try await check(request, pending)
                 guard signingRequest === request else { return }
@@ -167,7 +163,7 @@ import TodoModel
                 if signingRequest === request { pairingAccess = .failed(error.localizedDescription) }
                 return
             }
-        } else if configuration.usesLoginKeychain && (startupError is SigningFailure || keychainLocked) {
+        } else if configuration.usesLoginKeychain && startupError is SigningFailure {
             do {
                 try await SigningProbe.unlock.run(request, certificate: Data())
             } catch {
@@ -299,17 +295,15 @@ import TodoModel
                 keychainMonitor = Task { [weak self] in
                     while !Task.isCancelled {
                         do { try await Task.sleep(for: .seconds(10)) } catch { return }
-                        let unlocked = await Self.isUnlocked()
-                        guard let self, !Task.isCancelled else { return }
+                        guard let self else { return }
+                        let current = self.listener
+                        let unlocked = await current?.identity.signingCheck?.isUnlocked() ?? true
+                        guard !Task.isCancelled, current === self.listener else { continue }
                         await self.refreshKeychain(unlocked: unlocked)
                     }
                 }
             }
         }
-    }
-
-    @concurrent private static func isUnlocked() async -> Bool {
-        defaultKeychainUnlocked()
     }
 
     func refreshKeychain(unlocked: Bool) async {
@@ -366,6 +360,11 @@ import TodoModel
             guard !Task.isCancelled else { return }
             if listener == nil {
                 startupError = SigningFailure.denied
+                if configuration.usesLoginKeychain,
+                    let saved = try? Data(contentsOf: configuration.directory.appendingPathComponent("certificate.der"))
+                {
+                    pendingAuthorization = .init(certificate: saved, tag: configuration.tag)
+                }
             } else {
                 // Report the failed replacement to Pair without disabling the live host.
                 listenerRetry = .denied

@@ -239,6 +239,7 @@ extension KeychainTests {
         }
         let original = try TLSIdentityStore(directory: directory, ephemeral: false, tag: tag)
         let check = try #require(original.signingCheck)
+        #expect(await check.isUnlocked())
         let attempts = Mutex(0)
         let host = try await RepoHost(directory: directory, ephemeral: false, preferredPort: 0,
             identityTag: tag, verifyStartup: { certificate in

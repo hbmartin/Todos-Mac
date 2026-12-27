@@ -15,6 +15,17 @@ bool defaultKeychainUnlocked(void) {
         (status & kSecUnlockStateStatus) != 0;
 }
 
+bool signingKeychainUnlocked(SecKeyRef key) {
+    SecKeychainRef keychain;
+    if (SecKeychainItemCopyKeychain((SecKeychainItemRef)key, &keychain) != errSecSuccess) {
+        return false;
+    }
+    SecKeychainStatus status;
+    OSStatus result = SecKeychainGetStatus(keychain, &status);
+    CFRelease(keychain);
+    return result == errSecSuccess && (status & kSecUnlockStateStatus) != 0;
+}
+
 bool promptToUnlockKeychain(void) {
     return SecKeychainUnlock(NULL, 0, NULL, false) == errSecSuccess;
 }
