@@ -158,7 +158,7 @@ import TodoModel
         #expect(store.state.todos[id: item.id]?.drafts.isEmpty == true)
     }
 
-    @Test(arguments: [true, false]) func clearSkipsReopenedOrMovedReminder(reopened: Bool) async {
+    @Test(arguments: ["reopen", "move", "rename"]) func clearSkipsChangedReminder(change: String) async {
         var item = TodoItem(title: "One", listId: list.id)
         item.completed = true
         var changes: [Mutation] = []
@@ -167,8 +167,12 @@ import TodoModel
         } withDependencies: { $0.continuousClock = clock }
         store.exhaustivity = .off
         await store.send(.todos(.element(id: item.id, action: .clearCompleted)))
-        #expect(store.state.removing[item.id] == .clearing(listID: list.id))
-        if reopened { item.completed = false } else { item.listId = "another" }
+        #expect(store.state.removing[item.id] == .clearing(item))
+        switch change {
+        case "reopen": item.completed = false
+        case "move": item.listId = "another"
+        default: item.title = "New title"
+        }
         var snapshot = DocumentSnapshot()
         snapshot.todos[item.id] = item
         await store.send(.snapshot(snapshot))

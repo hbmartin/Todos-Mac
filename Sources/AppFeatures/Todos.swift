@@ -36,7 +36,7 @@ public typealias LoginItemClient = @MainActor @Sendable (Bool) async throws -> B
 @Reducer
 struct Todos {
     enum Deletion: Sendable, Equatable {
-        case undoable, clearing(listID: String), saving
+        case undoable, clearing(TodoItem), saving
     }
 
     @ObservableState
@@ -262,13 +262,13 @@ struct Todos {
                 return .cancel(id: id)
             case .expire(let id):
                 guard let deletion = state.removing[id], deletion != .saving else { return .none }
-                if case .clearing(let listID) = deletion {
-                    guard let row = state.todos[id: id], row.item.completed,
-                        row.item.listId == listID, row.drafts.isEmpty else {
+                if case .clearing(let confirmed) = deletion {
+                    guard let row = state.todos[id: id], confirmed.completed,
+                        row.item.sameFields(as: confirmed), row.drafts.isEmpty else {
                         state.removing[id] = nil
                         return .cancel(id: id)
                     }
-                    return .merge(.cancel(id: id), write(.delete(id, cleared: row.item), state: &state))
+                    return .merge(.cancel(id: id), write(.delete(id, cleared: confirmed), state: &state))
                 }
                 return .merge(.cancel(id: id), write(.delete(id), state: &state))
             case .sortCompletedTodos:
@@ -292,7 +292,7 @@ struct Todos {
                 case .due(let value): return write(.due(id, value), state: &state)
                 case .delete, .clearCompleted:
                     guard state.removing[id] == nil, let row = state.todos[id: id] else { return .none }
-                    state.removing[id] = action == .clearCompleted ? .clearing(listID: row.item.listId) : .undoable
+                    state.removing[id] = action == .clearCompleted ? .clearing(row.item) : .undoable
                     return .run { send in
                         try await clock.sleep(for: .seconds(6))
                         await send(.expire(id))
