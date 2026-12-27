@@ -182,10 +182,11 @@ public struct AppStorageDirectory: Sendable {
         // freshness, but its copied credentials still need verification.
         let copied = files.fileExists(atPath: pending.path)
         var currentID = try documentID(in: directory)
-        if let currentID {
+        let checkpoint = directory.appending(path: "checkpoint")
+        let missingCheckpoint = !files.fileExists(atPath: checkpoint.path)
+        if missingCheckpoint, let currentID {
             try CheckpointHistory.restoreCheckpoint(in: directory, id: currentID)
         }
-        let checkpoint = directory.appending(path: "checkpoint")
         let hasLocal = files.fileExists(atPath: checkpoint.path)
         let sourceCheckpoint = legacy.appending(path: "checkpoint")
         let hasSource = files.fileExists(atPath: sourceCheckpoint.path)
@@ -302,6 +303,10 @@ public struct AppStorageDirectory: Sendable {
             // An earlier Riso build may have edited the checkpoint before
             // losing the ID. Recover the identity without replacing its edits.
             try Data(oldID.utf8).write(to: directory.appending(path: "document-id"), options: .atomic)
+        }
+        let shadow = directory.appending(path: "shadow.json")
+        if missingCheckpoint && hasLocal && history != .unrelated && !files.fileExists(atPath: shadow.path) {
+            try Shadow.recover(from: legacy.appending(path: "shadow.json"), checkpoint: checkpoint, into: shadow)
         }
         if !incomplete && (!hasLocal || files.contentsEqual(atPath: checkpoint.path, andPath: sourceCheckpoint.path)) {
             let repair = sourceEntries.filter { entry in

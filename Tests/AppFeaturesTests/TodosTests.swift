@@ -261,6 +261,9 @@ import TodoModel
         let data = try Data(contentsOf: local.appending(path: "checkpoint"))
         let restored = try TodoDocument(.init(data))
         #expect(try restored.snapshot().lists[list.id]?.name == list.name)
+        let shadow = try Data(contentsOf: local.appending(path: "shadow.json"))
+        let state = try #require(try JSONSerialization.jsonObject(with: shadow) as? [String: Any])
+        #expect(state["requiresRelinking"] as? Bool == true)
     }
 
     @Test(arguments: ["offline", "emptied", "shadow", "range", "noID"])
