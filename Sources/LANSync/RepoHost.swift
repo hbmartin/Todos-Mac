@@ -100,6 +100,16 @@ public enum CheckpointHistory {
         return try Document(data)
     }
 
+    public static func restoreCheckpoint(in directory: URL, id: String) throws {
+        guard parsedID(id) != nil else { return }
+        let checkpoint = directory.appending(path: "checkpoint")
+        guard !FileManager.default.fileExists(atPath: checkpoint.path),
+            let stored = try? repository(id, in: directory),
+            !stored.keys(obj: .ROOT).isEmpty,
+            (try? TodoDocument(stored).snapshot()) != nil else { return }
+        try stored.save().write(to: checkpoint, options: .atomic)
+    }
+
     public static func repositoryID(in directory: URL) throws -> String? {
         let document = try Document(Data(contentsOf: directory.appending(path: "checkpoint")))
         return try repositoryID(in: directory, matching: document)

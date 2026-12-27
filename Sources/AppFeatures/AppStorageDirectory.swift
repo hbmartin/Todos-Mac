@@ -182,6 +182,9 @@ public struct AppStorageDirectory: Sendable {
         // freshness, but its copied credentials still need verification.
         let copied = files.fileExists(atPath: pending.path)
         var currentID = try documentID(in: directory)
+        if let currentID {
+            try CheckpointHistory.restoreCheckpoint(in: directory, id: currentID)
+        }
         let checkpoint = directory.appending(path: "checkpoint")
         let hasLocal = files.fileExists(atPath: checkpoint.path)
         let sourceCheckpoint = legacy.appending(path: "checkpoint")
@@ -195,9 +198,10 @@ public struct AppStorageDirectory: Sendable {
         } catch CocoaError.fileReadNoSuchFile where hasLocal {
             oldID = nil
         }
-        if !hasLocal && hasSource && oldID == nil {
+        if hasSource && oldID == nil && (!hasLocal || history != .unrelated) {
             // Select the matching repository before refresh filters its files.
-            oldID = try CheckpointHistory.repositoryID(in: legacy)
+            let recovered = try CheckpointHistory.repositoryID(in: legacy)
+            if !hasLocal || recovered == currentID { oldID = recovered }
         }
         let inferredIdentity = oldID == nil && history != .unrelated
         if inferredIdentity {

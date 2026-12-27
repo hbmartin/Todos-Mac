@@ -234,6 +234,29 @@ import TodoModel
         #expect(files.fileExists(atPath: local.appending(path: "menu-drafts.json").path) == (scenario != "submitted"))
     }
 
+    @Test func preferNewerLocalRepository() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let storage = AppStorageDirectory(root: root)
+        try storage.prepare { false }
+        let local = storage.directory
+        let legacy = root.appending(path: "com.hbmartin.TodosSync")
+        try files.createDirectory(at: legacy, withIntermediateDirectories: true)
+        let id = DocumentId().id
+        let document = try TodoDocument()
+        try document.raw.save().write(to: legacy.appending(path: "checkpoint"))
+        try document.raw.save().write(to: legacy.appending(path: id))
+        let list = TodoList(name: "Newer local list")
+        try document.edit { $0.lists[list.id] = list }
+        try document.raw.save().write(to: local.appending(path: id))
+        try Data(id.utf8).write(to: local.appending(path: "document-id"))
+        try storage.retireLegacy { false }
+        let data = try Data(contentsOf: local.appending(path: "checkpoint"))
+        let restored = try TodoDocument(.init(data))
+        #expect(try restored.snapshot().lists[list.id]?.name == list.name)
+    }
+
     @Test(arguments: ["offline", "emptied", "shadow", "range", "noID"])
     func recoverRepositoryFiles(scenario: String) throws {
         let files = FileManager.default
