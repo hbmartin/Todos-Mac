@@ -187,7 +187,7 @@ public struct AppStorageDirectory: Sendable {
             }
         } else if hadDevices,
             files.fileExists(atPath: legacy.appending(path: "devices.json").path) {
-            try PairingStore(directory: directory).honorRevocations(from: PairingStore(directory: legacy))
+            try PairingStore.honorRevocations(in: directory, from: legacy)
         }
         guard !legacyRunning() else { throw MigrationError.anotherCopyRunning }
         let archive = directory.appending(path: "Legacy-\(UUID().uuidString)")

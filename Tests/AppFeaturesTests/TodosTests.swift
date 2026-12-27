@@ -150,6 +150,21 @@ import TodoModel
         #expect(saved["revoked"] as? [String] == [digest])
     }
 
+    @Test func malformedCurrentPairingsDoNotPreventRetirement() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let storage = AppStorageDirectory(root: root)
+        try storage.prepare { false }
+        let legacy = root.appending(path: "com.hbmartin.TodosSync")
+        try files.createDirectory(at: legacy, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: legacy.appending(path: "devices.json"))
+        let current = storage.directory.appending(path: "devices.json")
+        try Data([1]).write(to: current)
+        try storage.retireLegacy { false }
+        #expect(try Data(contentsOf: current) == Data([1]))
+    }
+
     @Test func resumeAfterArchiveMove() throws {
         let files = FileManager.default
         let root = files.temporaryDirectory.appending(path: UUID().uuidString)

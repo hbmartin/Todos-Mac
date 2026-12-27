@@ -296,10 +296,20 @@ public final class PairingStore: Sendable {
 
     // An older, interrupted migration may have copied active credentials
     // before the previous app recorded a revocation.
-    public func honorRevocations(from legacy: PairingStore) throws {
+    public static func honorRevocations(in directory: URL, from previous: URL) throws {
+        let current: PairingStore
+        do {
+            current = try PairingStore(directory: directory)
+        } catch is DecodingError {
+            // RepoHost disables LAN for malformed records, keeping local edits available.
+            return
+        } catch LANError.storage {
+            return
+        }
+        let legacy = try PairingStore(directory: previous)
         let revoked = legacy.records.withLock { $0.revoked }
-        let retired = records.withLock { $0.active.filter { revoked.contains($0.value) } }
-        for id in retired.keys { try update(id, nil) }
+        let retired = current.records.withLock { $0.active.filter { revoked.contains($0.value) } }
+        for id in retired.keys { try current.update(id, nil) }
     }
 
     func devices(connected: Set<String>) -> [PairedDevice] {
