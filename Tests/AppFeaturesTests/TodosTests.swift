@@ -358,6 +358,11 @@ import TodoModel
             try storage.retireLegacy { false }
             #expect(!files.fileExists(atPath: certificate.path))
             #expect(!files.fileExists(atPath: devices.path))
+            #expect(files.fileExists(atPath: marker.path))
+            try Data([1]).write(to: target)
+            try storage.retireLegacy { false }
+            #expect(try Data(contentsOf: devices) == source)
+            #expect(!files.fileExists(atPath: marker.path))
             return
         }
         if scenario == "repair" || scenario == "refresh" {

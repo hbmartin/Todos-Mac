@@ -557,7 +557,11 @@ public struct AppStorageDirectory: Sendable {
         guard !legacyRunning() else { throw MigrationError.anotherCopyRunning }
         let archive = directory.appending(path: "Legacy-\(UUID().uuidString)")
         if entries.contains(where: {
-            Self.pairingFiles.contains($0.lastPathComponent) && !files.fileExists(atPath: $0.path)
+            guard Self.pairingFiles.contains($0.lastPathComponent) else { return false }
+            if $0.lastPathComponent == "certificate.der" {
+                return (try? Data(contentsOf: $0).isEmpty) != false
+            }
+            return !files.fileExists(atPath: $0.path)
         }) {
             var targets: [String: URL] = [:]
             for name in Self.pairingFiles + ["document-id"] {
