@@ -719,7 +719,11 @@ public struct BridgeStatus: Equatable, Sendable {
         for id in rejectedDeletes {
             guard let list = apple.todos[id]?.listId else { continue }
             let paused = waiting.contains(list) && !deferredRefreshDeletes.contains(id)
-            let excluded = heldPlan.map { !$0.deleteTodos.contains(id) } ?? paused
+            // A Clear recovery keeps independent writes running. Only a
+            // calendar backoff may defer their retries during that review.
+            let excluded = heldPlan.map {
+                !$0.deleteTodos.contains(id) && (!status.reviewingFailedClear || paused)
+            } ?? paused
             guard excluded else { continue }
             // The open preview kept this group's deletes out of Apply/Restore.
             // Keep its original deadline and Refresh slot for the next pass.
