@@ -44,7 +44,7 @@ struct ReminderList: View {
                             for id in ids {
                                 guard let row = store.todos[id: id], row.item.listId == store.selection,
                                     row.item.completed, row.drafts.isEmpty else { continue }
-                                store.send(.todos(.element(id: id, action: .delete)))
+                                store.send(.todos(.element(id: id, action: .clearCompleted)))
                             }
                         }
                     }

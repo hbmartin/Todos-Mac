@@ -261,7 +261,7 @@ public struct AppView: View {
                         Spacer()
                         Button("Undo") {
                             for id in store.removing.keys { store.send(.undo(id)) }
-                        }.disabled(!store.removing.values.contains(.undoable))
+                        }.disabled(store.removing.values.allSatisfy { $0 == .saving })
                     }.padding(12)
                 }
             }

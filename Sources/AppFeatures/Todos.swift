@@ -35,7 +35,9 @@ public typealias LoginItemClient = @MainActor @Sendable (Bool) async throws -> B
 
 @Reducer
 struct Todos {
-    enum Deletion: Sendable { case undoable, saving }
+    enum Deletion: Sendable, Equatable {
+        case undoable, clearing(listID: String), saving
+    }
 
     @ObservableState
     struct State: Equatable {
@@ -255,11 +257,18 @@ struct Todos {
                     return .send(.todos(.element(id: id, action: .commit(field))))
                 }
             case .undo(let id):
-                guard state.removing[id] == .undoable else { return .none }
+                guard let deletion = state.removing[id], deletion != .saving else { return .none }
                 state.removing[id] = nil
                 return .cancel(id: id)
             case .expire(let id):
-                guard state.removing[id] == .undoable else { return .none }
+                guard let deletion = state.removing[id], deletion != .saving else { return .none }
+                if case .clearing(let listID) = deletion {
+                    guard let row = state.todos[id: id], row.item.completed,
+                        row.item.listId == listID, row.drafts.isEmpty else {
+                        state.removing[id] = nil
+                        return .cancel(id: id)
+                    }
+                }
                 return .merge(.cancel(id: id), write(.delete(id), state: &state))
             case .sortCompletedTodos:
                 state.todos.sort { $1.item.completed && !$0.item.completed }
@@ -280,9 +289,9 @@ struct Todos {
                 case .complete(let done): return .merge(write(.complete(id, done), state: &state), delayedSort())
                 case .priority(let value): return write(.priority(id, value), state: &state)
                 case .due(let value): return write(.due(id, value), state: &state)
-                case .delete:
-                    guard state.removing[id] == nil else { return .none }
-                    state.removing[id] = .undoable
+                case .delete, .clearCompleted:
+                    guard state.removing[id] == nil, let row = state.todos[id: id] else { return .none }
+                    state.removing[id] = action == .clearCompleted ? .clearing(listID: row.item.listId) : .undoable
                     return .run { send in
                         try await clock.sleep(for: .seconds(6))
                         await send(.expire(id))

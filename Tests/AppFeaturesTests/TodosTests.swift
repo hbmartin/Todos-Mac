@@ -158,6 +158,25 @@ import TodoModel
         #expect(store.state.todos[id: item.id]?.drafts.isEmpty == true)
     }
 
+    @Test(arguments: [true, false]) func clearSkipsReopenedOrMovedReminder(reopened: Bool) async {
+        var item = TodoItem(title: "One", listId: list.id)
+        item.completed = true
+        var changes: [Mutation] = []
+        let store = TestStore(initialState: Todos.State(todos: [.init(item: item)])) {
+            reducer { changes.append($0) }
+        } withDependencies: { $0.continuousClock = clock }
+        store.exhaustivity = .off
+        await store.send(.todos(.element(id: item.id, action: .clearCompleted)))
+        #expect(store.state.removing[item.id] == .clearing(listID: list.id))
+        if reopened { item.completed = false } else { item.listId = "another" }
+        var snapshot = DocumentSnapshot()
+        snapshot.todos[item.id] = item
+        await store.send(.snapshot(snapshot))
+        await clock.advance(by: .seconds(6))
+        await store.receive(\.expire)
+        #expect(store.state.removing.isEmpty && changes.isEmpty)
+    }
+
     @Test func independentUndo() async {
         let first = TodoItem(title: "One", listId: list.id)
         let second = TodoItem(title: "Two", listId: list.id)

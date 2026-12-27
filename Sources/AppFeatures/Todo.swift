@@ -107,6 +107,7 @@ struct Todo {
         case due(DueDate?)
         case move(String)
         case delete
+        case clearCompleted
     }
     @Dependency(\.continuousClock) var clock
 
