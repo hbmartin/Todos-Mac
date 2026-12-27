@@ -47,10 +47,34 @@ import TodoModel
 public enum CheckpointHistory {
     case unrelated, related, sourceAhead
 
+    // Reuse a local repository only when its document shares changes with
+    // the checkpoint. Publish the ID last so an interrupted write can retry.
+    public static func recoverLocalID(in directory: URL) throws {
+        let files = FileManager.default
+        let checkpoint = directory.appending(path: "checkpoint")
+        let data = try Data(contentsOf: checkpoint)
+        let document = try Document(data)
+        guard !document.keys(obj: .ROOT).isEmpty else { throw LANError.storage }
+        _ = try TodoDocument(document).snapshot()
+        let candidates = try files.contentsOfDirectory(atPath: directory.path).filter { name in
+            name.count <= 32 && DocumentId(name) != nil &&
+                compare(checkpoint, directory.appending(path: name)) != .unrelated
+        }
+        let id: String
+        if candidates.count == 1, let existing = candidates.first {
+            id = existing
+        } else {
+            id = DocumentId().id
+            try data.write(to: directory.appending(path: id), options: .atomic)
+        }
+        try Data(id.utf8).write(to: directory.appending(path: "document-id"), options: .atomic)
+    }
+
     public static func compare(_ first: URL, _ second: URL) -> Self {
         if FileManager.default.contentsEqual(atPath: first.path, andPath: second.path) { return .related }
         guard let local = try? Document(Data(contentsOf: first)),
-            let source = try? Document(Data(contentsOf: second)) else { return .unrelated }
+            let source = try? Document(Data(contentsOf: second)),
+            (try? TodoDocument(source).snapshot()) != nil else { return .unrelated }
         let localChanges = Set(local.getHistory())
         let sourceChanges = Set(source.getHistory())
         guard !localChanges.isDisjoint(with: sourceChanges) else { return .unrelated }

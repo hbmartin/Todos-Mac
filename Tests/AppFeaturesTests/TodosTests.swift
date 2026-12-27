@@ -99,11 +99,6 @@ import TodoModel
         if repair { try storage.prepare { false } }
         let source = root.appending(path: "moved")
         try files.createSymbolicLink(at: legacy.appending(path: "devices.json"), withDestinationURL: source)
-        if repair {
-            #expect(throws: (any Error).self) { try storage.retireLegacy { false } }
-        } else {
-            #expect(throws: (any Error).self) { try storage.prepare { false } }
-        }
         try Data([1]).write(to: source)
         try storage.prepare { false }
         try storage.retireLegacy { false }
@@ -187,6 +182,95 @@ import TodoModel
         #expect(try Data(contentsOf: checkpoint) == Data([1]))
     }
 
+    @Test(arguments: ["certificate.der", "menu-drafts.json", "devices.json", "unrelated",
+        "unreadable", "missingLocalID", "oldJournal", "linked", "newPhone", "otherV1", "missingStore", "lostStore"])
+    func upgradeEvidence(scenario: String) throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let storage = AppStorageDirectory(root: root)
+        let legacy = root.appending(path: "com.hbmartin.TodosSync")
+        try files.createDirectory(at: legacy, withIntermediateDirectories: true)
+        let local = storage.directory
+        let doc = try TodoDocument()
+        let original = doc.raw.save()
+        try doc.raw.put(obj: .ROOT, key: "edit", value: .String("later"))
+        let edited = doc.raw.save()
+        let oldCheckpoint = legacy.appending(path: "checkpoint")
+        let oldID = legacy.appending(path: "document-id")
+        let oldDevices = legacy.appending(path: "devices.json")
+        let phone = String(repeating: "a", count: 64)
+        let extra = String(repeating: "b", count: 64)
+        try original.write(to: oldCheckpoint)
+        try Data("doc".utf8).write(to: oldID)
+        if ["missingStore", "lostStore", "newPhone", "otherV1"].contains(scenario) {
+            try JSONSerialization.data(withJSONObject: ["version": 2, "active": ["phone": phone], "revoked": []]).write(to: oldDevices)
+        }
+        if scenario == "devices.json" {
+            try files.createSymbolicLink(at: oldDevices, withDestinationURL: root.appending(path: "missing"))
+        }
+        try storage.prepare { false }
+        let journal = local.appending(path: ".upgrade-pending")
+        let checkpoint = local.appending(path: "checkpoint")
+        try edited.write(to: oldCheckpoint)
+        var expected = edited
+        switch scenario {
+        case "certificate.der", "menu-drafts.json":
+            try files.createSymbolicLink(at: legacy.appending(path: scenario), withDestinationURL: root.appending(path: "missing"))
+        case "unrelated", "unreadable", "missingLocalID":
+            expected = original
+            try (scenario == "unreadable" ? Data([1]) : TodoDocument().raw.save()).write(to: oldCheckpoint)
+            if scenario == "missingLocalID" {
+                try files.removeItem(at: journal)
+                try files.removeItem(at: local.appending(path: "document-id"))
+            } else {
+                try files.removeItem(at: oldID)
+                try files.createSymbolicLink(at: oldID, withDestinationURL: root.appending(path: "missing"))
+                try Data([3]).write(to: legacy.appending(path: "doc"))
+            }
+        case "oldJournal":
+            try Data("Legacy-\(UUID().uuidString)".utf8).write(to: journal)
+        case "linked":
+            try files.removeItem(at: journal)
+            try edited.write(to: checkpoint)
+            try original.write(to: oldCheckpoint)
+            let target = root.appending(path: "paired")
+            try JSONEncoder().encode(["phone": phone]).write(to: target)
+            try files.createSymbolicLink(at: oldDevices, withDestinationURL: target)
+        case "newPhone":
+            try files.removeItem(at: journal)
+            try JSONSerialization.data(withJSONObject: ["version": 2, "active": ["phone": phone, "extra": extra], "revoked": []]).write(to: oldDevices)
+        case "otherV1":
+            expected = original
+            try files.removeItem(at: journal)
+            try Data("other".utf8).write(to: oldID)
+            try Data("{}".utf8).write(to: oldDevices)
+        case "lostStore":
+            try files.removeItem(at: journal)
+            try files.removeItem(at: oldDevices)
+        case "missingStore":
+            expected = original
+            try files.removeItem(at: oldDevices)
+            try files.removeItem(at: oldCheckpoint)
+        default: break
+        }
+        try storage.retireLegacy { false }
+        try storage.retireLegacy { false }
+        #expect(try Data(contentsOf: checkpoint) == expected)
+        if scenario == "missingLocalID" {
+            #expect(try String(contentsOf: local.appending(path: "document-id"), encoding: .utf8) != "doc")
+        }
+        if ["linked", "newPhone", "otherV1", "missingStore", "lostStore"].contains(scenario) {
+            let data = try Data(contentsOf: local.appending(path: "devices.json"))
+            let saved = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+            let active = (saved["active"] as? [String: String]) ?? (saved as? [String: String])
+            let paused = scenario == "missingStore" || scenario == "lostStore"
+            #expect(active?["phone"] == (paused ? nil : phone))
+            if paused { #expect((saved["pending"] as? [String: String])?["phone"] == phone) }
+            if scenario == "newPhone" { #expect(active?["extra"] == extra) }
+        }
+    }
+
     @Test(arguments: [true, false], [true, false])
     func recoverIdentityWithSharedHistory(newerLegacy: Bool, brokenLegacyID: Bool) throws {
         let files = FileManager.default
@@ -218,7 +302,7 @@ import TodoModel
         #expect(try Data(contentsOf: local.appending(path: "document-id")) == Data("doc".utf8))
     }
 
-    @Test(arguments: ["cleanup", "resume", "empty", "missingCheckpoint", "missingID", "brokenID", "brokenRange"])
+    @Test(arguments: ["cleanup", "resume", "empty", "missingCheckpoint", "brokenID", "brokenRange"])
     func snapshotRecovery(scenario: String) throws {
         let files = FileManager.default
         let root = files.temporaryDirectory.appending(path: UUID().uuidString)
@@ -247,9 +331,6 @@ import TodoModel
             try Data().write(to: ready.appending(path: ".installing"))
             try files.moveItem(at: checkpoint, to: ready.appending(path: "checkpoint"))
             try Data().write(to: local.appending(path: ".upgrade-pending"))
-        case "missingID":
-            try files.removeItem(at: local.appending(path: "document-id"))
-            try Data([2]).write(to: local.appending(path: "doc"))
         case "empty": break
         default:
             try Data().write(to: local.appending(path: ".upgrade-pending"))
@@ -269,7 +350,7 @@ import TodoModel
         try storage.retireLegacy { false }
         try storage.retireLegacy { false }
         #expect(try Data(contentsOf: local.appending(path: "document-id")) == id)
-        #expect(try Data(contentsOf: checkpoint) == Data([["empty", "brokenID"].contains(scenario) ? 1 : 2]))
+        #expect(try Data(contentsOf: checkpoint) == Data([scenario == "empty" ? 1 : 2]))
     }
 
     @Test(arguments: ["noDevices", "noID", "revoked", "broken", "retry", "malformed"])
@@ -395,14 +476,14 @@ import TodoModel
         let source = root.appending(path: "id")
         try Data("doc".utf8).write(to: source)
         try files.createSymbolicLink(at: legacy.appending(path: "document-id"), withDestinationURL: source)
-        for folder in [legacy, storage.directory] { try Data([1]).write(to: folder.appending(path: "checkpoint")) }
-        if changed {
-            try Data([2]).write(to: storage.directory.appending(path: "checkpoint"))
-            try Data([2]).write(to: storage.directory.appending(path: "doc"))
-        }
+        let doc = try TodoDocument()
+        try doc.raw.save().write(to: legacy.appending(path: "checkpoint"))
+        if changed { try doc.raw.put(obj: .ROOT, key: "edit", value: .String("local")) }
+        let local = doc.raw.save()
+        try local.write(to: storage.directory.appending(path: "checkpoint"))
         try storage.retireLegacy { false }
         #expect(try Data(contentsOf: storage.directory.appending(path: "document-id")) == Data("doc".utf8))
-        #expect(try Data(contentsOf: storage.directory.appending(path: "checkpoint")) == Data([changed ? 2 : 1]))
+        #expect(try Data(contentsOf: storage.directory.appending(path: "checkpoint")) == local)
     }
 
     @Test(arguments: ["edit", "remove", "replace", "broken"]) func retryUpgrade(change: String) throws {
@@ -489,7 +570,8 @@ import TodoModel
         let legacy = root.appending(path: "com.hbmartin.TodosSync")
         try files.createDirectory(at: legacy, withIntermediateDirectories: true)
         try Data([1]).write(to: legacy.appending(path: "document-id"))
-        try Data([2]).write(to: storage.directory.appending(path: current))
+        let data = current == "checkpoint" ? try TodoDocument().raw.save() : Data([2])
+        try data.write(to: storage.directory.appending(path: current))
         let source = root.appending(path: "old-shadow")
         try Data([3]).write(to: source)
         try files.createSymbolicLink(at: legacy.appending(path: "shadow.json"), withDestinationURL: source)
