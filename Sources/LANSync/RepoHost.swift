@@ -482,7 +482,9 @@ enum KeychainEvent: Sendable {
     private func installListener(allowCreation: Bool) async {
         guard !Task.isCancelled else { return }
         defer {
-            if signingRequest == nil, pendingAuthorization != nil {
+            if signingRequest == nil, pendingAuthorization != nil,
+                case .failed(_, canReplaceIdentity: true) = pairingAccess
+            {
                 pairingAccess = .idle
             }
         }
