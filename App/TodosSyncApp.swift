@@ -1,4 +1,5 @@
 import AppFeatures
+import Combine
 import EventKit
 import LANSync
 import OSLog
@@ -19,9 +20,7 @@ import SwiftUI
 struct TodosSyncApp: App {
     @NSApplicationDelegateAdaptor(Delegate.self) var delegate
     var body: some Scene {
-        MenuBarExtra("Todos Sync", systemImage: "checklist") {
-            MenuContent(delegate: delegate)
-        }.menuBarExtraStyle(.window)
+        Settings { EmptyView() }
     }
 }
 
@@ -32,7 +31,7 @@ private struct MenuContent: View {
 
     var body: some View {
         if let controller = delegate.controller {
-            AppView(controller)
+            AppView(controller, settings: $delegate.settings)
                 .onAppear {
                     startupLog.notice("Main menu appeared")
                 }
@@ -40,7 +39,7 @@ private struct MenuContent: View {
             VStack {
                 Text(delegate.message).textSelection(.enabled)
                 Button("Quit") { NSApp.terminate(nil) }
-            }.padding()
+            }.padding().frame(width: 360)
         }
     }
 }
@@ -50,16 +49,115 @@ private struct MenuContent: View {
     private let directory = URL.applicationSupportDirectory.appending(path: "com.hbmartin.TodosSync")
     private var draftsURL: URL { directory.appending(path: "menu-drafts.json") }
     @Published var controller: MenuController?
-    @Published var message = "Starting Todos Sync…"
+    @Published var message = "Starting Todos…"
+    @Published var settings = false
+    private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    private let popover = NSPopover()
+    private var badge: AnyCancellable?
+    private var refreshPermissions: () -> Void = {}
+
+    private let warningDot = CALayer()
+
+    private func updateIcon(attention: Bool) {
+        let label = attention ? "Todos needs attention" : "Todos"
+        item.button?.image = NSImage(systemSymbolName: "checklist", accessibilityDescription: label)
+        warningDot.isHidden = !attention
+        item.button?.toolTip = label + " · Right-click for settings"
+    }
+
+    @objc private func clicked(_ sender: NSStatusBarButton) {
+        let event = NSApp.currentEvent
+        let secondary = event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true
+        if popover.isShown {
+            popover.performClose(nil)
+            if !secondary { return }
+        }
+        if secondary {
+            refreshPermissions()
+            let menu = NSMenu()
+            menu.autoenablesItems = false
+            for line in controller?.statusLines ?? [message] {
+                menu.addItem(withTitle: line, action: nil, keyEquivalent: "").isEnabled = false
+            }
+            menu.addItem(.separator())
+            func command(_ title: String, _ action: Selector, _ key: String = "") {
+                let entry = menu.addItem(withTitle: title, action: action, keyEquivalent: key)
+                entry.target = self
+            }
+            if controller != nil {
+                command("Sync now", #selector(syncNow), "r")
+                command("Copy diagnostics", #selector(copyDiagnostics))
+                menu.addItem(.separator())
+                command("Settings…", #selector(showSettings), ",")
+            }
+            command("Quit", #selector(quit), "q")
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.minY - 4), in: sender)
+        } else {
+            show(settings: false)
+        }
+    }
+
+    @objc private func syncNow() { controller?.syncNow() }
+    @objc private func copyDiagnostics() { controller?.copyDiagnostics() }
+    @objc private func quit() { NSApp.terminate(nil) }
+    @objc private func showSettings() {
+        DispatchQueue.main.async { self.show(settings: true) }
+    }
+
+    private func show(settings: Bool) {
+        guard let button = item.button else { return }
+        refreshPermissions()
+        self.settings = settings
+        NSApp.activate(ignoringOtherApps: true)
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        if let window = popover.contentViewController?.view.window {
+            if let screen = button.window?.screen {
+                let bounds = screen.visibleFrame.insetBy(dx: 4, dy: 0)
+                let x = max(bounds.minX, min(window.frame.minX, bounds.maxX - window.frame.width))
+                if x != window.frame.minX { window.setFrameOrigin(NSPoint(x: x, y: window.frame.minY)) }
+            }
+            window.makeKey()
+        }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        updateIcon(attention: false)
+        item.button?.wantsLayer = true
+        warningDot.frame = CGRect(x: 2, y: 2, width: 7, height: 7)
+        warningDot.cornerRadius = 3.5
+        warningDot.backgroundColor = NSColor.systemOrange.cgColor
+        item.button?.layer?.addSublayer(warningDot)
+        item.button?.target = self
+        item.button?.action = #selector(clicked(_:))
+        item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        popover.behavior = .transient
+        // AppKit positions the popover using its initial size, before SwiftUI
+        // swaps startup content for the list or Settings.
+        let size = NSSize(width: 424, height: 500)
+        let content = MenuContent(delegate: self).frame(width: size.width, height: size.height)
+        let hosting = NSHostingController(rootView: content)
+        hosting.sizingOptions = []
+        popover.contentViewController = hosting
+        popover.contentSize = size
+        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, self.popover.isShown,
+                event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command else { return event }
+            switch event.charactersIgnoringModifiers {
+            case ",": self.settings = true
+            case "r": self.syncNow()
+            case "q": self.quit()
+            default: return event
+            }
+            return nil
+        }
         Task {
             do {
                 try await start()
             } catch {
                 let failure = error as NSError
                 startupLog.error("Startup failed: \(failure.domain, privacy: .public) code \(failure.code)")
-                message = "Todos Sync couldn’t start. " + String(describing: error)
+                message = "Todos couldn’t start. " + String(describing: error)
+                updateIcon(attention: true)
             }
         }
     }
@@ -147,7 +245,8 @@ private struct MenuContent: View {
                 }
                 return SMAppService.mainApp.status == .enabled
             }, enabled: SMAppService.mainApp.status == .enabled)
-        // MenuBarExtra can reuse its SwiftUI content across presentations.
+        refreshPermissions = { [weak bridge] in bridge?.refreshPermissions() }
+        badge = menu.needsAttention.sink { [weak self] in self?.updateIcon(attention: $0) }
         NotificationCenter.default.addObserver(
             forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main
         ) { [weak bridge] _ in

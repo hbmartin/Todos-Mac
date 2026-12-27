@@ -39,7 +39,7 @@ struct Todos {
 
     @ObservableState
     struct State: Equatable {
-        var filter: Filter = .all
+        var filter: Filter = .active
         var selection = ""
         var quickAdd = ""
         var adding = false
@@ -63,7 +63,7 @@ struct Todos {
                 (bridge.mode == "Waiting for access" ? "Waiting for access" : "Transaction watching")
             let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
             return [
-                "Todos Sync " + version,
+                "Todos " + version,
                 "Automerge Repo v1 · " + NetworkStatus.capabilities.joined(separator: ", "),
                 "Listening port " + (network?.port.map(String.init) ?? "unavailable"),
                 network?.message == nil ? nil : "LAN warning",

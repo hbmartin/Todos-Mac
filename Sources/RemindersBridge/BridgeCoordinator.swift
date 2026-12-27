@@ -59,6 +59,7 @@ public struct BridgeStatus: Equatable, Sendable {
         return "Transaction history unavailable"
     }
     public var lists: [AppleList] = []
+    public fileprivate(set) var listColors: [String: CGColor] = [:]
     public var enabled: Set<String> = []
     public var disconnecting: [String: String] = [:]
     public var unlinkReview: UnlinkReview?
@@ -67,7 +68,7 @@ public struct BridgeStatus: Equatable, Sendable {
     public var deletionPreview: [String] = []
     public var pendingWrites: Int?
     public var lastSync: Date?
-    fileprivate static let accessMessage = "Allow full Reminders access in Privacy & Security. If prompted, quit and reopen Todos Sync."
+    fileprivate static let accessMessage = "Allow full Reminders access in Privacy & Security. If prompted, quit and reopen Todos."
     public var error: String?
     public init() {}
 }
@@ -124,6 +125,13 @@ public struct BridgeStatus: Equatable, Sendable {
     public private(set) var status = BridgeStatus()
     public var changed: (BridgeStatus) -> Void = { _ in }
 
+    private func notify() {
+        var colors: [String: CGColor] = [:]
+        for calendar in status.lists { colors[calendar.id] = calendar.color }
+        status.listColors = shadow.calendars.compactMapValues { colors[$0] }
+        changed(status)
+    }
+
     public convenience init(
         gateway: EventKitGateway, document: TodoDocument.Reader, directory: URL,
         publish: @escaping (TodoDocument, Data?) async throws -> Void
@@ -177,7 +185,7 @@ public struct BridgeStatus: Equatable, Sendable {
         status.needsDiskAccess = watcher.diskAccessDenied
         watcher.start(gateway: gateway) { [weak self] in self?.schedule(historyOnly: true) }
         status.mode = watcher.mode
-        changed(status)
+        notify()
         if jobs.isEmpty {
             jobs.append(
                 Task { [weak self] in
@@ -230,7 +238,7 @@ public struct BridgeStatus: Equatable, Sendable {
             status.healthy = false
             do {
                 try store.save(shadow)
-                changed(status)
+                notify()
             } catch { failure(error) }
         }
         schedule()
@@ -276,7 +284,7 @@ public struct BridgeStatus: Equatable, Sendable {
         } else {
             status.error = "Sync paused. Check Reminders and available disk space, then refresh. " + error.localizedDescription
         }
-        changed(status)
+        notify()
     }
 
     func schedule(historyOnly: Bool = false) {
@@ -480,7 +488,7 @@ public struct BridgeStatus: Equatable, Sendable {
                 : nil
             status.pendingWrites = nil
             hideDeletionReview()
-            changed(status)
+            notify()
             return
         }
         var apple = DocumentSnapshot()
@@ -730,7 +738,7 @@ public struct BridgeStatus: Equatable, Sendable {
                 status.deletionPreview = preview
                 status.pendingWrites = nil
                 status.error = needsListReview || stillUnderReview ? listDeletionError : nil
-                changed(status)
+                notify()
                 return
             }
             if !decision {
@@ -975,7 +983,7 @@ public struct BridgeStatus: Equatable, Sendable {
         } else {
             status.error = retry.errors.isEmpty ? listDeletionError ?? retry.writeError : retry.writeError
         }
-        changed(status)
+        notify()
     }
 
     private func scheduleListRetry(_ id: String, after failures: Int) -> ContinuousClock.Instant? {

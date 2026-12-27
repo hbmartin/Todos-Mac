@@ -162,190 +162,206 @@ extension MenuDrafts {
     public func report(_ error: Error) { store.send(.failure(error.localizedDescription)) }
 }
 
+extension Todos.State {
+    var needsAttention: Bool {
+        !bridge.remindersAuthorized || bridge.error != nil || bridge.hasDeletionReview ||
+            bridge.unlinkReview != nil || network?.storageFailure != nil ||
+            (network?.devices.isEmpty == false && network?.message != nil) ||
+            error != nil || !failedWrites.isEmpty || todos.contains { $0.drafts.values.contains(where: \.failed) }
+    }
+}
+
+extension MenuController {
+    public var needsAttention: AnyPublisher<Bool, Never> {
+        store.publisher.map(\.needsAttention).removeDuplicates().eraseToAnyPublisher()
+    }
+
+    public var statusLines: [String] {
+        let time = DateFormatter()
+        time.doesRelativeDateFormatting = true
+        time.dateStyle = .short
+        time.timeStyle = .short
+        let synced = store.bridge.lastSync.map { "Synced " + time.string(from: $0) } ?? "Not yet synced"
+        let devices = store.network?.devices.filter(\.connected).map(\.name) ?? []
+        var lines = [synced, devices.isEmpty ? "No devices connected" : devices.joined(separator: ", "),
+            store.network?.port.map { "Port \($0)" } ?? "Not listening"]
+        if store.state.needsAttention || store.network?.message != nil { lines.append("Needs attention · Open Settings") }
+        return lines
+    }
+
+    public func syncNow() { store.send(.bridge(.refresh)) }
+
+    public func copyDiagnostics() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(store.state.diagnostics, forType: .string)
+    }
+}
+
 public struct AppView: View {
     @Bindable private var store: StoreOf<Todos>
-    @FocusState private var quickAddFocused: Bool
-    @State private var settings = false
+    @Binding private var settings: Bool
     @State private var issuingLink = false
     @State private var revoking: PairedDevice?
     @State private var addresses: [ManualAddress] = []
+    @Environment(\.colorScheme) private var scheme
 
-    public init(_ controller: MenuController) { store = controller.store }
+    private var networkWarning: String? {
+        if case .failed(let message, _) = store.network?.pairingAccess, message == store.network?.message {
+            return nil
+        }
+        return store.network?.message
+    }
+
+    public init(_ controller: MenuController, settings: Binding<Bool>) {
+        store = controller.store
+        _settings = settings
+    }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("Todos Sync").font(.headline)
-                Spacer()
-                Text(store.network?.port.map { "Port " + String($0) } ?? "Not listening")
-                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                Button {
-                    store.send(.bridge(.refresh))
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                }.help("Refresh Apple Reminders").accessibilityLabel("Refresh Apple Reminders")
-                Button {
-                    settings.toggle()
-                } label: {
-                    Image(systemName: "gearshape")
-                }.help("Toggle settings").accessibilityLabel("Toggle settings")
-            }
-            let connected = store.network?.devices.filter(\.connected).map(\.name) ?? []
-            Label(connected.isEmpty ? "No devices connected" : "Connected · " + connected.joined(separator: ", "),
-                systemImage: "network").font(.caption).lineLimit(2)
-            remindersStatus
-            if let message = store.network?.message {
-                Text(message).foregroundStyle(.orange).textSelection(.enabled)
-            }
-            if let error = store.network?.storageFailure {
-                Text(error).foregroundStyle(.red).textSelection(.enabled)
-            }
-            if let error = store.bridge.error {
-                Text(error).foregroundStyle(.red).textSelection(.enabled)
-            }
-            if let error = store.error {
-                Text(error).foregroundStyle(.red).textSelection(.enabled)
-            }
-            if let review = store.bridge.unlinkReview {
-                Text("Stop sharing “\(review.calendar.name)”?").font(.headline)
-                Text("Reminders sync is paused. Discarding removes this entire list and all its reminders from Todos Sync and paired devices.")
-                    .font(.caption).fixedSize(horizontal: false, vertical: true)
-                if review.unavailable {
-                    Text("This Mac can’t confirm that a copy still exists in Apple Reminders. You may lose the only copy.")
-                        .foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
-                } else {
-                    Text("Discarding skips the pending changes to this Apple list.")
-                        .font(.caption).fixedSize(horizontal: false, vertical: true)
-                }
-                ScrollView {
-                    LazyVStack(alignment: .leading) {
-                        ForEach(review.edits.indices, id: \.self) { index in
-                            Text(review.edits[index]).font(.caption)
-                        }
-                    }
-                }.frame(maxHeight: 110)
+        VStack(spacing: 0) {
+            if settings {
                 HStack {
-                    Button("Retry") { store.send(.bridge(.toggle(review.calendar.id, false))) }
-                    Button("Keep Sharing") { store.send(.bridge(.toggle(review.calendar.id, true))) }
-                    Button("Discard Edits and Stop Sharing", role: .destructive) {
-                        store.send(.bridge(.discardAndUnlink(review)))
-                    }
-                }
-            } else if store.bridge.hasDeletionReview {
-                if store.bridge.held == 0 {
-                    Text("Delete the empty lists shown below from Apple Reminders?")
-                } else {
-                    Text("Delete \(store.bridge.held) reminders from Apple Reminders?")
-                }
+                    Text("Settings").font(.title2.bold())
+                    Spacer()
+                    Button("Done") { settings = false }
+                }.padding(16)
+                Divider()
                 ScrollView {
-                    LazyVStack(alignment: .leading) {
-                        ForEach(store.bridge.deletionPreview.indices, id: \.self) { index in
-                            Text(store.bridge.deletionPreview[index]).font(.caption)
+                    VStack(alignment: .leading, spacing: 12) {
+                        remindersStatus
+                        ForEach([networkWarning, store.network?.storageFailure,
+                            store.bridge.error, store.error].compactMap { $0 }, id: \.self) { message in
+                            Text(message).foregroundStyle(.orange).textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
-                    }
-                }.frame(maxHeight: 110)
-                HStack {
-                    Button("Restore") { store.send(.bridge(.resolve(false))) }
-                    Button("Apply", role: .destructive) { store.send(.bridge(.resolve(true))) }
+                        recovery
+                        Divider()
+                        controls
+                    }.padding(16)
                 }
-            }
-            ForEach(Array(store.failedWrites.enumerated()), id: \.offset) { _, mutation in
-                if case let .text(_, field, value, _) = mutation {
-                    HStack {
-                        Text("Recovered \(field.rawValue) from a deleted reminder").lineLimit(2)
-                        Button("Copy") {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(value, forType: .string)
-                        }
-                        Button("Discard", role: .destructive) { store.send(.discardRecovered(mutation)) }
-                    }
-                    Text(value).font(.caption).lineLimit(2).textSelection(.enabled)
-                } else if let todo = store.todos[id: mutation.target] {
-                    HStack {
-                        Text("Couldn’t \(mutation.operation) “\(todo.item.title)”").lineLimit(1)
-                        Button("Retry") { store.send(.retry(mutation)) }
-                    }
-                }
-            }
-            ForEach(store.todos.filter { $0.drafts.values.contains(where: \.failed) }) { todo in
-                ForEach([TextFieldKind.title, .notes], id: \.self) { field in
-                    if todo.drafts[field]?.failed == true {
-                        HStack {
-                            Text("Couldn’t save \(field == .title ? "title" : "notes") for “\(todo.item.title)”").lineLimit(1)
-                            Button("Retry") { store.send(.todos(.element(id: todo.id, action: .commit(field)))) }
-                        }
-                    }
-                }
-            }
-            ForEach(store.removing.keys.sorted(), id: \.self) { id in
-                if let todo = store.todos[id: id] {
-                    HStack {
-                        Text("Deleting “\(todo.item.title)”").lineLimit(1)
-                        Spacer()
-                        if store.removing[id] == .undoable {
-                            Button("Undo") { store.send(.undo(id)) }
-                        }
-                    }
-                }
-            }
-            Divider()
-            if settings || store.lists.isEmpty {
-                if !store.adding, let add = store.failedAdd,
-                    let list = store.lists.first(where: { $0.id == add.listId }) {
-                    Text("Quick Add failed for “\(list.name)”. Close Settings to retry or clear the draft.")
-                        .foregroundStyle(.red)
-                }
-                if store.lists.isEmpty && store.hasUnsubmittedInput {
-                    Text("Share a list to finish your Quick Add draft.")
-                }
-                ScrollView { controls }.frame(minHeight: 140, idealHeight: 330, maxHeight: 420)
             } else {
-                Picker("List", selection: $store.selection) {
-                    if store.selection.isEmpty { Text("Choose a list for this draft").tag("") }
-                    ForEach(store.lists) { Text($0.name).tag($0.id) }
+                if !store.bridge.remindersAuthorized {
+                    banner("Reminders access needed", action: "Grant access") { store.send(.bridge(.access)) }
+                } else if store.state.needsAttention {
+                    banner(attentionTitle, action: "Review") { settings = true }
                 }
-                Picker("Filter", selection: $store.filter) {
-                    ForEach(Filter.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                }.pickerStyle(.segmented).labelsHidden()
-                HStack {
-                    TextField("Add a reminder", text: $store.quickAdd)
-                        .focused($quickAddFocused)
-                        .disabled(store.adding)
-                        .onSubmit { store.send(.addTodoButtonTapped) }
-                        .onChange(of: store.adding) { _, adding in
-                            if !adding { quickAddFocused = true }
-                        }
-                    Button(store.adding || store.failedAdd == nil ? "Add" : "Retry") { store.send(.addTodoButtonTapped) }
-                        .disabled(store.adding || store.selection.isEmpty ||
-                            store.quickAdd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                if store.lists.isEmpty {
+                    VStack(spacing: 12) {
+                        Image(systemName: "checklist").font(.system(size: 40)).foregroundStyle(.orange)
+                        Text("Todos").font(.system(size: 30, weight: .bold, design: .rounded))
+                        Text("Choose the Reminders lists you want here.").foregroundStyle(.secondary)
+                        Button("Choose Lists…") { settings = true }.buttonStyle(.borderedProminent)
+                    }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ReminderList(store: store)
                 }
-                if !store.adding, let failed = store.failedAdd {
-                    if let list = store.lists.first(where: { $0.id == failed.listId }) {
-                        Text("Couldn’t add to \(list.name). Retry saves to that list.").foregroundStyle(.red)
-                    } else {
-                        Text("The original list is unavailable. Edit the draft to use the selected list.").foregroundStyle(.red)
-                    }
+                if !store.removing.isEmpty {
+                    HStack {
+                        Text("Deleting \(store.removing.count) reminder\(store.removing.count == 1 ? "" : "s")")
+                        Spacer()
+                        Button("Undo") {
+                            for id in store.removing.keys { store.send(.undo(id)) }
+                        }.disabled(!store.removing.values.contains(.undoable))
+                    }.padding(12)
                 }
-                List {
-                    let visible = store.filteredTodos
-                    ForEach(store.scope(\.todos, action: \.todos).filter { visible[id: $0.id] != nil }) {
-                        TodoView(store: $0, lists: store.lists)
-                    }
-                }.frame(minHeight: 140, idealHeight: 330, maxHeight: 330)
             }
-            HStack {
-                Button("Copy diagnostics") {
-                    copy(store.state.diagnostics)
-                }
-                Spacer()
-                Button("Quit") { NSApp.terminate(nil) }.keyboardShortcut("q")
-            }
-        }.padding().frame(width: 460)
+        }.frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(white: scheme == .dark ? 0.12 : 0.99).opacity(0.96))
         .task(id: store.network?.pin) {
             guard store.network?.pin != nil else { addresses = []; return }
             while !Task.isCancelled, let port = store.network?.port {
                 addresses = ManualAddress.current(port: port)
                 do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            }
+        }
+    }
+
+    private var attentionTitle: String {
+        if store.bridge.hasDeletionReview || store.bridge.unlinkReview != nil { return "Changes need review" }
+        if store.network?.storageFailure != nil { return "Couldn’t save changes" }
+        if store.bridge.error != nil { return "Reminders sync needs attention" }
+        if store.network?.devices.isEmpty == false, store.network?.message != nil { return "Device sync needs attention" }
+        return "Changes need attention"
+    }
+
+    private func banner(_ text: String, action: String, perform: @escaping () -> Void) -> some View {
+        HStack {
+            Label(text, systemImage: "exclamationmark.triangle.fill").lineLimit(1)
+            Spacer()
+            Button(action, action: perform)
+        }.padding(.horizontal, 16).padding(.vertical, 9).background(.orange.opacity(0.13))
+    }
+
+    @ViewBuilder private var recovery: some View {
+        if let review = store.bridge.unlinkReview {
+            Text("Stop sharing “\(review.calendar.name)”?").font(.headline)
+            Text("Reminders sync is paused. Discarding removes this entire list and all its reminders from Todos and paired devices.")
+                .font(.caption).fixedSize(horizontal: false, vertical: true)
+            if review.unavailable {
+                Text("This Mac can’t confirm that a copy still exists in Apple Reminders. You may lose the only copy.")
+                    .foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text("Discarding skips the pending changes to this Apple list.")
+                    .font(.caption).fixedSize(horizontal: false, vertical: true)
+            }
+            ScrollView {
+                LazyVStack(alignment: .leading) {
+                    ForEach(review.edits.indices, id: \.self) { index in
+                        Text(review.edits[index]).font(.caption)
+                    }
+                }
+            }.frame(maxHeight: 110)
+            VStack(alignment: .leading) {
+                Button("Retry") { store.send(.bridge(.toggle(review.calendar.id, false))) }
+                Button("Keep Sharing") { store.send(.bridge(.toggle(review.calendar.id, true))) }
+                Button("Discard Edits and Stop Sharing", role: .destructive) {
+                    store.send(.bridge(.discardAndUnlink(review)))
+                }
+            }
+        } else if store.bridge.hasDeletionReview {
+            if store.bridge.held == 0 {
+                Text("Delete the empty lists shown below from Apple Reminders?")
+            } else {
+                Text("Delete \(store.bridge.held) reminders from Apple Reminders?")
+            }
+            ScrollView {
+                LazyVStack(alignment: .leading) {
+                    ForEach(store.bridge.deletionPreview.indices, id: \.self) { index in
+                        Text(store.bridge.deletionPreview[index]).font(.caption)
+                    }
+                }
+            }.frame(maxHeight: 110)
+            HStack {
+                Button("Restore") { store.send(.bridge(.resolve(false))) }
+                Button("Apply", role: .destructive) { store.send(.bridge(.resolve(true))) }
+            }
+        }
+        ForEach(Array(store.failedWrites.enumerated()), id: \.offset) { _, mutation in
+            if case let .text(_, field, value, _) = mutation {
+                HStack {
+                    Text("Recovered \(field.rawValue) from a deleted reminder").lineLimit(2)
+                    Button("Copy") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(value, forType: .string)
+                    }
+                    Button("Discard", role: .destructive) { store.send(.discardRecovered(mutation)) }
+                }
+                Text(value).font(.caption).lineLimit(2).textSelection(.enabled)
+            } else if let todo = store.todos[id: mutation.target] {
+                HStack {
+                    Text("Couldn’t \(mutation.operation) “\(todo.item.title)”").lineLimit(1)
+                    Button("Retry") { store.send(.retry(mutation)) }
+                }
+            }
+        }
+        ForEach(store.todos.filter { $0.drafts.values.contains(where: \.failed) }) { todo in
+            ForEach([TextFieldKind.title, .notes], id: \.self) { field in
+                if todo.drafts[field]?.failed == true {
+                    HStack {
+                        Text("Couldn’t save \(field == .title ? "title" : "notes") for “\(todo.item.title)”").lineLimit(1)
+                        Button("Retry") { store.send(.todos(.element(id: todo.id, action: .commit(field)))) }
+                    }
+                }
             }
         }
     }
@@ -367,7 +383,7 @@ public struct AppView: View {
             GroupBox("Pair Android device") {
                 VStack(alignment: .leading) {
                     Text("Checking Keychain access…")
-                    Text("Choose Always Allow so Todos Sync can sign new connections automatically.")
+                    Text("Choose Always Allow so Todos can sign new connections automatically.")
                         .font(.caption).fixedSize(horizontal: false, vertical: true)
                     Button("Cancel") { store.send(.lan(.cancel)) }
                 }.frame(maxWidth: .infinity, alignment: .leading)
