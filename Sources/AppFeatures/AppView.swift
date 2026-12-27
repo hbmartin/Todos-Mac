@@ -165,7 +165,7 @@ extension MenuDrafts {
 extension Todos.State {
     var needsAttention: Bool {
         !bridge.remindersAuthorized || bridge.error != nil || bridge.hasDeletionReview ||
-            bridge.unlinkReview != nil || network?.storageFailure != nil ||
+            bridge.unlinkReview != nil || bridge.relinkReview != nil || network?.storageFailure != nil ||
             (network?.devices.isEmpty == false && network?.message != nil) ||
             error != nil || !failedWrites.isEmpty || todos.contains { $0.drafts.values.contains(where: \.failed) }
     }
@@ -194,6 +194,42 @@ extension MenuController {
     public func copyDiagnostics() {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(store.state.diagnostics, forType: .string)
+    }
+}
+
+private struct RelinkLists: View {
+    let review: RelinkReview
+    let apply: ([String: ListDestination]) -> Void
+    @State private var choices: [String: ListDestination] = [:]
+
+    private func calendarLabel(_ calendar: AppleList) -> String {
+        let label = [calendar.name, calendar.account].compactMap { $0 }.joined(separator: " · ")
+        let duplicate = review.calendars.contains {
+            $0.id != calendar.id && $0.name == calendar.name && $0.account == calendar.account
+        }
+        return duplicate ? "\(label) · \(calendar.id.prefix(6))" : label
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Reconnect recovered lists").font(.headline)
+            Text("Reminders sync is paused because the saved links were lost. Choose an Apple list for each recovered list, or create a new one.")
+            Text("Linking merges reminders, uses the Riso list name and shares the list with paired devices.")
+            ForEach(review.lists) { list in
+                let duplicate = review.lists.contains { $0.id != list.id && $0.name == list.name }
+                Picker(duplicate ? "\(list.name) · \(list.id.prefix(6))" : list.name, selection: $choices[list.id]) {
+                    Text("Choose list…").tag(ListDestination?.none)
+                    ForEach(review.calendars, id: \.id) { calendar in
+                        Text(calendarLabel(calendar)).tag(ListDestination.existing(calendar.id))
+                            .disabled(choices.contains { $0.key != list.id && $0.value == .existing(calendar.id) })
+                    }
+                    Text("Create new Apple list").tag(ListDestination.create)
+                }
+            }
+            Button("Apply and resume sync") { apply(choices) }
+                .disabled(!review.accepts(choices))
+        }.fixedSize(horizontal: false, vertical: true)
+        .onChange(of: review) { _, _ in choices.removeAll() }
     }
 }
 
@@ -278,6 +314,7 @@ public struct AppView: View {
     }
 
     private var attentionTitle: String {
+        if store.bridge.relinkReview != nil { return "Reconnect recovered lists" }
         if store.bridge.hasDeletionReview || store.bridge.unlinkReview != nil { return "Changes need review" }
         if store.network?.storageFailure != nil { return "Couldn’t save changes" }
         if store.bridge.error != nil { return "Reminders sync needs attention" }
@@ -294,7 +331,9 @@ public struct AppView: View {
     }
 
     @ViewBuilder private var recovery: some View {
-        if let review = store.bridge.unlinkReview {
+        if let review = store.bridge.relinkReview {
+            RelinkLists(review: review) { store.send(.bridge(.relink(review, $0))) }
+        } else if let review = store.bridge.unlinkReview {
             Text("Stop sharing “\(review.calendar.name)”?").font(.headline)
             Text("Reminders sync is paused. Discarding removes this entire list and all its reminders from Riso Todos and paired devices.")
                 .font(.caption).fixedSize(horizontal: false, vertical: true)
@@ -461,6 +500,7 @@ public struct AppView: View {
                     isOn: Binding(
                         get: { store.bridge.enabled.contains(list.id) },
                         set: { store.send(.bridge(.toggle(list.id, $0))) }))
+                    .disabled(store.bridge.relinkReview != nil)
             }
             Divider()
             Toggle("Launch at login", isOn: Binding(get: { store.login }, set: { store.send(.login($0)) }))

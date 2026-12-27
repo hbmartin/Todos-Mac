@@ -402,6 +402,7 @@ private struct MenuContent: View {
                     if try await gateway.authorize() { bridge.start() } else { openPrivacy("Reminders") }
                 case .disk: openPrivacy("AllFiles")
                 case .refresh: bridge.start(refresh: true)
+                case .relink(let review, let choices): try bridge.relink(review, choices: choices)
                 case .toggle(let id, let enabled):
                     if !enabled, let list = bridge.documentList(for: id),
                         await self?.controller?.finishPendingEdits(in: list) == false { return }

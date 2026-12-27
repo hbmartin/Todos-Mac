@@ -268,7 +268,7 @@ public struct AppStorageDirectory: Sendable {
             // A strict descendant shares the local document's history. A
             // missing legacy shadow must not turn linked lists into new ones.
             let shadow = directory.appending(path: "shadow.json")
-            if sourceAhead && files.fileExists(atPath: shadow.path) &&
+            if sourceAhead &&
                 !sourceEntries.contains(where: { $0.lastPathComponent == shadow.lastPathComponent }) {
                 try Shadow.recover(from: shadow, checkpoint: sourceCheckpoint, into: staging.appending(path: "shadow.json"))
             }
