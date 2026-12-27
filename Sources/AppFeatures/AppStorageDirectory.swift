@@ -177,29 +177,29 @@ public struct AppStorageDirectory: Sendable {
         // A bare archive name from an older build is ambiguous for task
         // freshness, but its copied credentials still need verification.
         let copied = files.fileExists(atPath: pending.path)
-        let currentID = try documentID(in: directory)
+        var currentID = try documentID(in: directory)
         let checkpoint = directory.appending(path: "checkpoint")
         let hasLocal = files.fileExists(atPath: checkpoint.path)
         let sourceCheckpoint = legacy.appending(path: "checkpoint")
         let hasSource = files.fileExists(atPath: sourceCheckpoint.path)
-        let oldID: String?
+        var oldID: String?
         var sourceEntries = entries
         let history = hasLocal && hasSource ? CheckpointHistory.compare(checkpoint, sourceCheckpoint) : .unrelated
         let sourceAhead = history == .sourceAhead
         do {
             oldID = try documentID(in: legacy)
         } catch CocoaError.fileReadNoSuchFile where hasLocal {
-            // Recover a dangling ID only with evidence of the same document.
-            guard let currentID else {
+            oldID = nil
+        }
+        let inferredIdentity = oldID == nil && history != .unrelated
+        if inferredIdentity && (currentID != nil || sourceAhead) {
+            if currentID == nil {
                 try recoverLocalDocument()
-                return
-            }
-            guard history != .unrelated else {
-                try reconcileDevices(entries, policy: copied ? .pause : .explicitRevocationsOnly)
-                return
+                currentID = try documentID(in: directory)
             }
             oldID = currentID
-            sourceEntries.removeAll { $0.lastPathComponent == "document-id" }
+            // Shared edits establish ancestry, not the identity phones use.
+            sourceEntries.removeAll { ["document-id", "devices.json", "certificate.der"].contains($0.lastPathComponent) }
             sourceEntries.append(directory.appending(path: "document-id"))
         }
 
@@ -239,7 +239,16 @@ public struct AppStorageDirectory: Sendable {
             let staging = directory.appending(path: ".upgrade-\(UUID().uuidString)")
             try files.createDirectory(at: staging, withIntermediateDirectories: false)
             defer { try? files.removeItem(at: staging) }
-            try preservePairings(in: staging, entries: &sourceEntries, fresh: fresh, verify: copied || sourceAhead)
+            if inferredIdentity {
+                try reconcileDevices(entries, copied: copied)
+                for name in ["devices.json", "certificate.der"] {
+                    let local = directory.appending(path: name)
+                    sourceEntries.removeAll { $0.lastPathComponent == name }
+                    if files.fileExists(atPath: local.path) { sourceEntries.append(local) }
+                }
+            } else {
+                try preservePairings(in: staging, entries: &sourceEntries, fresh: fresh, verify: copied || sourceAhead)
+            }
             // A strict descendant shares the local document's history. A
             // missing legacy shadow must not turn linked lists into new ones.
             let shadow = directory.appending(path: "shadow.json")
@@ -253,6 +262,9 @@ public struct AppStorageDirectory: Sendable {
                 sourceEntries.append(drafts)
             }
             try copyFiles(sourceEntries, into: staging, id: oldID, mode: .refresh)
+            if inferredIdentity, let oldID, !files.fileExists(atPath: staging.appending(path: oldID).path) {
+                try files.copyItem(at: staging.appending(path: "checkpoint"), to: staging.appending(path: oldID))
+            }
             try files.moveItem(at: staging, to: ready)
             return
         }
@@ -265,7 +277,7 @@ public struct AppStorageDirectory: Sendable {
         if !incomplete && (!hasLocal || files.contentsEqual(atPath: checkpoint.path, andPath: sourceCheckpoint.path)) {
             try copyFiles(sourceEntries, into: directory, id: oldID, mode: .repair)
         }
-        if currentID != nil && history != .unrelated {
+        if !inferredIdentity && currentID != nil && history != .unrelated {
             let linked = entries.filter { ["devices.json", "certificate.der"].contains($0.lastPathComponent) }
             try copyFiles(linked, into: directory, id: oldID, mode: .repair)
         }

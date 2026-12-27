@@ -183,7 +183,7 @@ import TodoModel
     }
 
     @Test(arguments: ["certificate.der", "menu-drafts.json", "devices.json", "unrelated",
-        "unreadable", "missingLocalID", "oldJournal", "linked", "newPhone", "otherV1", "missingStore", "lostStore"])
+        "unreadable", "missingLocalID", "oldJournal", "linked", "newPhone", "otherV1", "missingStore", "lostStore", "bothMissing"])
     func upgradeEvidence(scenario: String) throws {
         let files = FileManager.default
         let root = files.temporaryDirectory.appending(path: UUID().uuidString)
@@ -228,6 +228,11 @@ import TodoModel
                 try files.createSymbolicLink(at: oldID, withDestinationURL: root.appending(path: "missing"))
                 try Data([3]).write(to: legacy.appending(path: "doc"))
             }
+        case "bothMissing":
+            try files.removeItem(at: journal)
+            try files.removeItem(at: local.appending(path: "document-id"))
+            try files.removeItem(at: oldID)
+            try files.createSymbolicLink(at: oldID, withDestinationURL: root.appending(path: "missing"))
         case "oldJournal":
             try Data("Legacy-\(UUID().uuidString)".utf8).write(to: journal)
         case "linked":
@@ -257,7 +262,7 @@ import TodoModel
         try storage.retireLegacy { false }
         try storage.retireLegacy { false }
         #expect(try Data(contentsOf: checkpoint) == expected)
-        if scenario == "missingLocalID" {
+        if scenario == "missingLocalID" || scenario == "bothMissing" {
             #expect(try String(contentsOf: local.appending(path: "document-id"), encoding: .utf8) != "doc")
         }
         if ["linked", "newPhone", "otherV1", "missingStore", "lostStore"].contains(scenario) {
