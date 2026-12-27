@@ -165,6 +165,25 @@ import TodoModel
         #expect(try Data(contentsOf: current) == Data([1]))
     }
 
+    @Test func brokenLegacyIdentityRetiresUnverifiedPairings() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let storage = AppStorageDirectory(root: root)
+        try storage.prepare { false }
+        let legacy = root.appending(path: "com.hbmartin.TodosSync")
+        try files.createDirectory(at: legacy, withIntermediateDirectories: true)
+        try files.createSymbolicLink(at: legacy.appending(path: "document-id"), withDestinationURL: root.appending(path: "missing"))
+        try Data("doc".utf8).write(to: storage.directory.appending(path: "document-id"))
+        let checkpoint = storage.directory.appending(path: "checkpoint")
+        try Data([1]).write(to: checkpoint)
+        let devices = storage.directory.appending(path: "devices.json")
+        try Data("{}".utf8).write(to: devices)
+        try storage.retireLegacy { false }
+        #expect(!files.fileExists(atPath: devices.path))
+        #expect(try Data(contentsOf: checkpoint) == Data([1]))
+    }
+
     @Test func resumeAfterArchiveMove() throws {
         let files = FileManager.default
         let root = files.temporaryDirectory.appending(path: UUID().uuidString)

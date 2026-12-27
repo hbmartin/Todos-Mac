@@ -171,17 +171,18 @@ public struct AppStorageDirectory: Sendable {
         } catch CocoaError.fileReadNoSuchFile where currentID != nil &&
             files.fileExists(atPath: directory.appending(path: "checkpoint").path) {
             // No reliable source identity. Keep the complete local document.
-            if fresh { try retireDevices() }
+            try retireDevices()
             return
         }
         if let currentID, currentID != oldID {
-            if fresh { try retireDevices() }
+            if fresh || oldID == nil { try retireDevices() }
             return
         }
 
         let checkpoint = directory.appending(path: "checkpoint")
         let missingID = currentID == nil && files.fileExists(atPath: checkpoint.path)
         if missingID && !entries.contains(where: { $0.lastPathComponent == "checkpoint" }) {
+            try retireDevices()
             return
         }
         if fresh || (missingID && oldID != nil) {
