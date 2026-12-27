@@ -12,9 +12,6 @@ import SwiftUI
         if args.count == 3, let probe = SigningProbe(rawValue: args[1]) {
             exit(probe.exitCode(certificate: args[2]))
         }
-        if !SigningProbe.prepareListenerProcess() {
-            startupLog.error("Could not disable interactive signing in the listener process")
-        }
         TodosSyncApp.main()
     }
 }

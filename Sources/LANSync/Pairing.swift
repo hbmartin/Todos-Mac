@@ -36,7 +36,10 @@ struct TLSIdentityStore {
                     let leaf = chain.first else { return complete(false) }
                 complete(SecCertificateCopyData(leaf) as Data == certificate)
             }, .global())
-            let connection = NWConnection(host: "127.0.0.1", port: endpoint, using: .init(tls: tls))
+            let parameters = NWParameters(tls: tls)
+            parameters.requiredInterfaceType = .loopback
+            parameters.preferNoProxies = true
+            let connection = NWConnection(host: "127.0.0.1", port: endpoint, using: parameters)
             let (ready, result) = AsyncStream<Void>.makeStream()
             connection.stateUpdateHandler = { state in
                 switch state {
@@ -162,7 +165,7 @@ public enum SigningProbe: String {
     case authorize = "--authorize-signing"
     case unattended = "--verify-unattended-signing"
 
-    public static func prepareListenerProcess() -> Bool {
+    static func prepareListenerProcess() -> Bool {
         disableKeychainPrompts()
     }
 

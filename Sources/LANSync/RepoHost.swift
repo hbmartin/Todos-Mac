@@ -76,11 +76,19 @@ import TodoModel
         let port: UInt16
 
         @concurrent func loadIdentity() async throws -> sending TLSIdentityStore {
-            try TLSIdentityStore(directory: directory, ephemeral: ephemeral, tag: tag)
+            // Only the cancellable authorization child may wait for a prompt.
+            if !ephemeral, Bundle.main.bundleIdentifier == "com.hbmartin.TodosSync",
+                !SigningProbe.prepareListenerProcess()
+            {
+                throw SigningFailure.denied
+            }
+            return try TLSIdentityStore(directory: directory, ephemeral: ephemeral, tag: tag)
         }
     }
     private var startupError: Error?
     private var pendingAuthorization: TLSIdentityStore.SigningCheck?
+    private var listenerRetry: SigningFailure?
+    private var lastBoundPort: UInt16?
     private var listenerSetup: Task<Void, Never>?
     private var canRetryListener: Bool {
         pendingAuthorization != nil || listener != nil || startupError is SigningFailure || listenerSetup != nil
@@ -146,11 +154,11 @@ import TodoModel
                 return
             }
         }
-        if canRetryListener && (listenerSetup != nil || failure != nil || port == nil) {
+        if canRetryListener && (listenerSetup != nil || listenerRetry != nil || failure != nil || port == nil) {
             await startListener()
         }
         guard signingRequest === request else { return }
-        if let failure {
+        if let failure = listenerRetry ?? failure {
             pairingAccess = .failed(failure.localizedDescription)
             return
         }
@@ -170,6 +178,7 @@ import TodoModel
             }
         } catch {
             guard signingRequest === request else { return }
+            if case SigningFailure.listener = error { listenerRetry = .listener }
             pairingAccess = .failed(error.localizedDescription)
             return
         }
@@ -282,14 +291,25 @@ import TodoModel
     }
 
     private func installListener() async {
-        await listener?.disconnect()
+        guard !Task.isCancelled else { return }
         let identity: TLSIdentityStore
         do {
             identity = try await configuration.loadIdentity()
         } catch {
-            startupError = SigningFailure.denied
+            guard !Task.isCancelled else { return }
+            if listener == nil {
+                startupError = SigningFailure.denied
+            } else {
+                // Report the failed replacement to Pair without disabling the live host.
+                listenerRetry = .denied
+            }
             return
         }
+        guard !Task.isCancelled else { return }
+        if let port { lastBoundPort = port }
+        await listener?.disconnect()
+        guard !Task.isCancelled else { return }
+        listenerRetry = nil
         pendingAuthorization = nil
         startupError = nil
         if !configuration.ephemeral && identity.generatedIdentity && !pairing.devices.isEmpty {
@@ -304,8 +324,12 @@ import TodoModel
             guard let self else { throw LANError.disconnected }
             return try self.issue(name: name)
         }
-        do { try await listener.connect(to: configuration.port) }
-        catch { startupError = error }
+        do {
+            try await listener.connect(to: lastBoundPort ?? configuration.port, preferredPort: configuration.port)
+            if let port = listener.port { lastBoundPort = port }
+        } catch {
+            if !Task.isCancelled { startupError = error }
+        }
     }
 
     @discardableResult public func edit(
@@ -353,7 +377,9 @@ import TodoModel
 
     public func stop() async {
         closePairing()
-        await listenerSetup?.value
+        // A synchronous Security call can outlive cancellation. Quit must not
+        // wait for it, and installListener checks cancellation before binding.
+        listenerSetup?.cancel()
         await listener?.disconnect()
     }
 }

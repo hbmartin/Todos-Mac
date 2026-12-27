@@ -81,10 +81,10 @@ final class WebSocketListenerProvider {
     let pairing: PairingStore
     let identity: TLSIdentityStore
     var port: UInt16? { listener?.port?.rawValue }
-    private var fallbackFrom: UInt16?
+    private var preferredPort: UInt16 = 0
     var warning: String? {
-        guard let fallbackFrom, let port else { return nil }
-        return "Port \(fallbackFrom) unavailable. Use port \(port) for VPN sync."
+        guard let port, preferredPort != 0, preferredPort != port else { return nil }
+        return "Port \(preferredPort) unavailable. Use port \(port) for VPN sync."
     }
     private(set) var failure: Error?
     let window = PairingWindow()
@@ -103,10 +103,10 @@ final class WebSocketListenerProvider {
         local = peerID
     }
 
-    func connect(to port: UInt16) async throws {
+    func connect(to port: UInt16, preferredPort: UInt16) async throws {
+        self.preferredPort = preferredPort
         do { try start(port) }
         catch NWError.posix(.EADDRINUSE) where port != 0 {
-            fallbackFrom = port
             try start(0)
         }
         // Don't block local startup on a permission prompt. All transitions,
@@ -158,7 +158,6 @@ final class WebSocketListenerProvider {
                 switch listener.state {
                 case .failed(.posix(.EADDRINUSE)) where port != 0:
                     listener.cancel()
-                    self.fallbackFrom = port
                     do { try self.start(0) }
                     catch { self.failure = error }
                 case .ready: self.failure = nil

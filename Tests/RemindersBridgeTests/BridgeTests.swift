@@ -1524,7 +1524,8 @@ import TodoModel
         #expect(fake.lists.first?.name == "Updated")
     }
 
-    @Test func refreshKeepsGroupsExcludedByOpenReview() async throws {
+    @Test(arguments: [false, true])
+    func refreshKeepsGroupsExcludedByOpenReview(rejectEdit: Bool) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
         fake.lists.append(AppleList(id: "home", name: "Home"))
@@ -1535,6 +1536,8 @@ import TodoModel
                 fake.rows.append(AppleItem(identifier: calendar + String(index), item: item))
             }
         }
+        let reviewed = TodoItem(title: "Reviewed", listId: "inbox")
+        if rejectEdit { fake.rows.append(AppleItem(identifier: "reviewed", item: reviewed)) }
         let document = try TodoDocument()
         let bridge = try BridgeCoordinator(gateway: fake, document: document, store: .init(url: file))
         let start = ContinuousClock.now
@@ -1544,14 +1547,18 @@ import TodoModel
         for (offset, calendar) in ["inbox", "work"].enumerated() {
             bridge.now = { start.advanced(by: .seconds(offset)) }
             let id = try #require(bridge.documentList(for: calendar))
-            try document.edit { $0.todos = $0.todos.filter { $0.value.listId != id } }
+            try document.edit { state in
+                state.todos = state.todos.filter { $0.value.listId != id || $0.key == reviewed.id }
+                if rejectEdit && calendar == "inbox" { state.lists[id]?.name = "Renamed" }
+            }
+            if rejectEdit { fake.rejected.insert("inbox") }
             bridge.toggles[calendar] = false
             try await bridge.pass()
         }
         try document.edit { $0.todos.removeAll() }
         try await bridge.pass()
-        #expect(bridge.status.held == 6)
-        fake.rejected = []
+        #expect(bridge.status.held == (rejectEdit ? 7 : 6))
+        fake.rejected = rejectEdit ? ["inbox"] : []
         bridge.watcher.directory = file
         bridge.start(refresh: true)
         bridge.resolve(apply: true)
