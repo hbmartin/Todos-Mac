@@ -72,52 +72,58 @@ public struct AppStorageDirectory: Sendable {
 
     private static let marker = Data("Migrated to Riso Todos\n".utf8)
 
-    private func importFiles(into destination: URL, repairing: Bool) throws {
-        let files = FileManager.default
-        var folder: ObjCBool = false
-        if files.fileExists(atPath: legacy.path, isDirectory: &folder), !folder.boolValue {
-            guard try Data(contentsOf: legacy) == Self.marker else { throw CocoaError(.fileWriteFileExists) }
-            return
-        }
-        let entries: [URL]
+    private var pending: URL { directory.appending(path: ".upgrade-pending") }
+    private var ready: URL { directory.appending(path: ".upgrade-ready") }
+    private var files: FileManager { .default }
+
+    private func legacyEntries() throws -> [URL]? {
         do {
-            entries = try files.contentsOfDirectory(at: legacy, includingPropertiesForKeys: [.isSymbolicLinkKey])
-        } catch CocoaError.fileReadNoSuchFile {
-            return
-        }
-        // Earlier builds could skip every linked file and create a new
-        // document. Never attach the old shadow or devices to that document.
-        let oldID = try entries.first { $0.lastPathComponent == "document-id" }.map {
-            try String(contentsOf: $0, encoding: .utf8)
-        }
-        if repairing {
-            let current = try files.contentsOfDirectory(atPath: destination.path)
-            if current.contains("document-id") {
-                let currentID = try String(contentsOf: destination.appending(path: "document-id"), encoding: .utf8)
-                guard currentID == oldID else { return }
-            } else if current.contains("checkpoint") {
-                // A copied checkpoint can prove which skipped linked ID
-                // belongs here. A newly initialized checkpoint cannot.
-                guard oldID != nil, let original = entries.first(where: { $0.lastPathComponent == "checkpoint" }),
-                    try Data(contentsOf: original) == Data(contentsOf: destination.appending(path: "checkpoint"))
-                else { return }
+            let attributes = try files.attributesOfItem(atPath: legacy.path)
+            if attributes[.type] as? FileAttributeType == .typeRegular {
+                guard try Data(contentsOf: legacy) == Self.marker else { throw CocoaError(.fileWriteFileExists) }
+                return nil
             }
+            return try files.contentsOfDirectory(at: legacy, includingPropertiesForKeys: [.isSymbolicLinkKey])
+        } catch CocoaError.fileReadNoSuchFile {
+            return nil
         }
-        let dataFiles: Set<String> = ["checkpoint", "document-id", "shadow.json", "devices.json",
+    }
+
+    private func documentID(in folder: URL) throws -> String? {
+        guard try files.contentsOfDirectory(atPath: folder.path).contains("document-id") else { return nil }
+        return try String(contentsOf: folder.appending(path: "document-id"), encoding: .utf8)
+    }
+
+    private func isDataFile(_ name: String, id: String?) -> Bool {
+        let fixed: Set<String> = ["checkpoint", "document-id", "shadow.json", "devices.json",
             "certificate.der", "menu-drafts.json"]
-        for entry in entries where entry.lastPathComponent != "instance.lock" && entry.lastPathComponent != ".upgrade-pending" {
-            let target = destination.appending(path: entry.lastPathComponent)
-            let linked = try entry.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == true
-            if repairing && !linked { continue }
-            let source = entry.resolvingSymlinksInPath()
+        return fixed.contains(name) || id.map { name == $0 || name.hasPrefix($0 + ".") } == true
+    }
+
+    private enum CopyMode { case initial, refresh, repair }
+
+    private func copyFiles(_ entries: [URL], into destination: URL, id: String?, mode: CopyMode) throws {
+        for entry in entries {
             let name = entry.lastPathComponent
-            let required = dataFiles.contains(name) || oldID.map { name == $0 || name.hasPrefix($0 + ".") } == true
-            if linked && !required && !files.fileExists(atPath: source.path) { continue }
+            guard name != "instance.lock", !name.hasPrefix(".upgrade-") else { continue }
+            let target = destination.appending(path: name)
+            if mode == .repair && files.fileExists(atPath: target.path) { continue }
+            let required = isDataFile(name, id: id)
+            if mode == .refresh && !required { continue }
+            let linked = try entry.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == true
+            if mode == .repair && !linked && name != "document-id" { continue }
+            var source = entry.resolvingSymlinksInPath()
+            if linked && !files.fileExists(atPath: source.path) {
+                guard required else { continue }
+                // A previously copied file can outlive the link it came from.
+                guard mode == .refresh else { throw CocoaError(.fileReadNoSuchFile) }
+                if name == "devices.json" { continue }
+                source = directory.appending(path: name)
+            }
             guard try files.attributesOfItem(atPath: source.path)[.type] as? FileAttributeType == .typeRegular else {
                 if required { throw CocoaError(.fileReadUnknown) }
                 continue
             }
-            if repairing && files.fileExists(atPath: target.path) { continue }
             let temporary = destination.appending(path: ".import-\(UUID().uuidString)")
             defer { try? files.removeItem(at: temporary) }
             try files.copyItem(at: source, to: temporary)
@@ -127,7 +133,6 @@ public struct AppStorageDirectory: Sendable {
 
     // Publish only a complete copy. Interrupted upgrades retry before sync.
     public func prepare(legacyRunning: () -> Bool) throws {
-        let files = FileManager.default
         let permissions: [FileAttributeKey: Any] = [.posixPermissions: 0o700]
         if files.fileExists(atPath: directory.path) {
             guard try directory.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else {
@@ -139,8 +144,8 @@ public struct AppStorageDirectory: Sendable {
         let staging = directory.deletingLastPathComponent().appending(path: ".riso-\(UUID().uuidString)")
         try files.createDirectory(at: staging, withIntermediateDirectories: true, attributes: permissions)
         defer { try? files.removeItem(at: staging) }
-        try importFiles(into: staging, repairing: false)
-        if files.fileExists(atPath: staging.appending(path: "devices.json").path) {
+        if let entries = try legacyEntries(), !entries.isEmpty {
+            try copyFiles(entries, into: staging, id: documentID(in: legacy), mode: .initial)
             try Data().write(to: staging.appending(path: ".upgrade-pending"))
         }
         guard !legacyRunning() else { throw MigrationError.anotherCopyRunning }
@@ -151,44 +156,128 @@ public struct AppStorageDirectory: Sendable {
         try files.moveItem(at: staging, to: directory)
     }
 
-    // Run with both locks held. A regular file at the old path prevents
-    // previous builds from opening stale pairings or starting a fresh repo.
+    private func retireDevices() throws {
+        let devices = directory.appending(path: "devices.json")
+        if files.fileExists(atPath: devices.path) {
+            try files.moveItem(at: devices, to: directory.appending(path: "Unverified-\(UUID().uuidString).json"))
+        }
+    }
+
+    private func snapshotMatches(_ entries: [URL], id: String?) throws -> Bool {
+        let current = try files.contentsOfDirectory(atPath: directory.path).filter { isDataFile($0, id: id) }
+        let sources = entries.filter { isDataFile($0.lastPathComponent, id: id) }
+        guard Set(current) == Set(sources.map(\.lastPathComponent)) else { return false }
+        return sources.allSatisfy { entry in
+            let source = entry.resolvingSymlinksInPath()
+            let target = directory.appending(path: entry.lastPathComponent)
+            return files.contentsEqual(atPath: source.path, andPath: target.path)
+        }
+    }
+
+    private func stageUpgrade(_ entries: [URL], fresh: Bool) throws {
+        let currentID = try documentID(in: directory)
+        let oldID: String?
+        do {
+            oldID = try documentID(in: legacy)
+        } catch CocoaError.fileReadNoSuchFile where currentID != nil &&
+            files.fileExists(atPath: directory.appending(path: "checkpoint").path) {
+            // No reliable source identity. Keep the complete local document.
+            try retireDevices()
+            return
+        }
+        if let currentID, currentID != oldID {
+            if fresh || oldID == nil { try retireDevices() }
+            return
+        }
+
+        let checkpoint = directory.appending(path: "checkpoint")
+        let missingID = currentID == nil && files.fileExists(atPath: checkpoint.path)
+        if missingID && !entries.contains(where: { $0.lastPathComponent == "checkpoint" }) {
+            try retireDevices()
+            return
+        }
+        if fresh || (missingID && oldID != nil) {
+            if try snapshotMatches(entries, id: oldID) { return }
+            // Rebuild the entire unpublished snapshot. A later legacy edit
+            // can change every file, including the document's range files.
+            let staging = directory.appending(path: ".upgrade-\(UUID().uuidString)")
+            try files.createDirectory(at: staging, withIntermediateDirectories: false)
+            defer { try? files.removeItem(at: staging) }
+            try copyFiles(entries, into: staging, id: oldID, mode: .refresh)
+            if currentID != nil && files.fileExists(atPath: checkpoint.path)
+                && !files.fileExists(atPath: staging.appending(path: "checkpoint").path) {
+                throw CocoaError(.fileReadNoSuchFile)
+            }
+            try files.moveItem(at: staging, to: ready)
+        } else {
+            let hadDevices = files.fileExists(atPath: directory.appending(path: "devices.json").path)
+            try copyFiles(entries, into: directory, id: oldID, mode: .repair)
+            if hadDevices && files.fileExists(atPath: legacy.appending(path: "devices.json").path) {
+                try PairingStore.honorRevocations(in: directory, from: legacy)
+            } else if hadDevices {
+                try retireDevices()
+            }
+        }
+    }
+
+    // The directory and instance.lock must keep their inodes throughout.
+    // Once legacy is retired, finish an interrupted install before opening
+    // the listener. Save the prior files before replacing any of them.
+    private func installUpgrade() throws {
+        if files.fileExists(atPath: ready.path) {
+            let installing = ready.appending(path: ".installing")
+            if !files.fileExists(atPath: installing.path) {
+                let id = try documentID(in: ready)
+                let backup = directory.appending(path: "Previous-\(UUID().uuidString)")
+                try files.createDirectory(at: backup, withIntermediateDirectories: false)
+                for name in try files.contentsOfDirectory(atPath: directory.path) where isDataFile(name, id: id) {
+                    try files.moveItem(at: directory.appending(path: name), to: backup.appending(path: name))
+                }
+                try Data().write(to: installing)
+            }
+            for name in try files.contentsOfDirectory(atPath: ready.path) where name != ".installing" {
+                try files.moveItem(at: ready.appending(path: name), to: directory.appending(path: name))
+            }
+            try files.removeItem(at: ready)
+        }
+        if files.fileExists(atPath: pending.path) { try files.removeItem(at: pending) }
+    }
+
     public func retireLegacy(legacyRunning: () -> Bool) throws {
-        let files = FileManager.default
-        let pending = directory.appending(path: ".upgrade-pending")
-        let freshUpgrade = files.fileExists(atPath: pending.path)
-        var isDirectory: ObjCBool = false
-        guard files.fileExists(atPath: legacy.path, isDirectory: &isDirectory) else {
-            if freshUpgrade {
-                let name = try String(contentsOf: pending, encoding: .utf8)
-                guard name.hasPrefix("Legacy-"), UUID(uuidString: String(name.dropFirst(7))) != nil,
-                    files.fileExists(atPath: directory.appending(path: name).path, isDirectory: &isDirectory),
-                    isDirectory.boolValue else { throw CocoaError(.fileReadNoSuchFile) }
+        let fresh = files.fileExists(atPath: pending.path)
+        // The fallback rename can finish before the marker is published.
+        // Only the exact recorded archive proves the source was retired.
+        if fresh {
+            let name = try String(contentsOf: pending, encoding: .utf8)
+            var folder: ObjCBool = false
+            if name.hasPrefix("Legacy-"), UUID(uuidString: String(name.dropFirst(7))) != nil,
+                files.fileExists(atPath: directory.appending(path: name).path, isDirectory: &folder),
+                folder.boolValue {
+                guard !legacyRunning() else { throw MigrationError.anotherCopyRunning }
+                if files.fileExists(atPath: legacy.path, isDirectory: &folder), folder.boolValue {
+                    try files.moveItem(at: legacy, to: directory.appending(path: "Legacy-\(UUID().uuidString)"))
+                }
+                if !files.fileExists(atPath: legacy.path) {
+                    try Self.marker.write(to: legacy, options: .withoutOverwriting)
+                }
+                guard try Data(contentsOf: legacy) == Self.marker else { throw CocoaError(.fileWriteFileExists) }
+                try installUpgrade()
+                return
             }
-            try Self.marker.write(to: legacy, options: .withoutOverwriting)
-            if freshUpgrade { try files.removeItem(at: pending) }
+        }
+        guard let entries = try legacyEntries() else {
+            if !files.fileExists(atPath: legacy.path) {
+                if fresh { try retireDevices() }
+                let stagedDevices = ready.appending(path: "devices.json")
+                if files.fileExists(atPath: stagedDevices.path) { try files.removeItem(at: stagedDevices) }
+                try Self.marker.write(to: legacy, options: .withoutOverwriting)
+            }
+            try installUpgrade()
             return
         }
-        guard isDirectory.boolValue else {
-            guard try Data(contentsOf: legacy) == Self.marker else { throw CocoaError(.fileWriteFileExists) }
-            if freshUpgrade { try files.removeItem(at: pending) }
-            return
-        }
-        let hadDevices = files.fileExists(atPath: directory.appending(path: "devices.json").path)
-        try importFiles(into: directory, repairing: true)
-        // A failed startup can leave a published copy while the old app
-        // still accepts revocations. Refresh it under the volume lock.
-        if freshUpgrade {
-            let target = directory.appending(path: "devices.json")
-            if try files.contentsOfDirectory(atPath: legacy.path).contains("devices.json") {
-                try Data(contentsOf: legacy.appending(path: "devices.json")).write(to: target, options: .atomic)
-            } else if files.fileExists(atPath: target.path) {
-                try files.removeItem(at: target)
-            }
-        } else if hadDevices,
-            files.fileExists(atPath: legacy.appending(path: "devices.json").path) {
-            try PairingStore.honorRevocations(in: directory, from: legacy)
-        }
+        guard !legacyRunning() else { throw MigrationError.anotherCopyRunning }
+        if files.fileExists(atPath: ready.path) { try files.removeItem(at: ready) }
+        try stageUpgrade(entries, fresh: fresh)
         guard !legacyRunning() else { throw MigrationError.anotherCopyRunning }
         let archive = directory.appending(path: "Legacy-\(UUID().uuidString)")
         try Self.marker.write(to: archive, options: .withoutOverwriting)
@@ -198,11 +287,11 @@ public struct AppStorageDirectory: Sendable {
             guard [ENOTSUP, EOPNOTSUPP, ENOSYS, EINVAL].contains(failure) else {
                 throw POSIXError(POSIXErrorCode(rawValue: failure) ?? .EIO)
             }
-            if freshUpgrade { try Data(archive.lastPathComponent.utf8).write(to: pending, options: .atomic) }
+            try Data(archive.lastPathComponent.utf8).write(to: pending, options: .atomic)
             try files.moveItem(at: legacy, to: archive)
             try Self.marker.write(to: legacy, options: .withoutOverwriting)
         }
-        if freshUpgrade { try files.removeItem(at: pending) }
+        try installUpgrade()
         guard !legacyRunning() else { throw MigrationError.anotherCopyRunning }
     }
 }

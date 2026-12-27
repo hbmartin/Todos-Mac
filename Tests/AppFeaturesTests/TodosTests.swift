@@ -76,11 +76,12 @@ import TodoModel
         for lock in first { try lock.close() }
         #expect(try storage.claimVolume() != nil)
         if upgrade { #expect(try Data(contentsOf: newFile) == Data([1])) }
+        if upgrade { #expect(try Data(contentsOf: oldFile) == Data([1])) }
+        try storage.retireLegacy { false }
+        #expect(try !files.contentsOfDirectory(atPath: storage.directory.path).contains { $0.hasPrefix("Previous-") })
         try Data([2]).write(to: newFile)
         try storage.prepare { false }
         #expect(try Data(contentsOf: newFile) == Data([2]))
-        if upgrade { #expect(try Data(contentsOf: oldFile) == Data([1])) }
-        try storage.retireLegacy { false }
         try storage.retireLegacy { false }
         #expect(!files.fileExists(atPath: oldFile.path))
         #expect(throws: CocoaError.self) { try files.createDirectory(at: legacy, withIntermediateDirectories: true) }
@@ -165,7 +166,26 @@ import TodoModel
         #expect(try Data(contentsOf: current) == Data([1]))
     }
 
-    @Test func resumeAfterArchiveMove() throws {
+    @Test func brokenLegacyIdentityRetiresUnverifiedPairings() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let storage = AppStorageDirectory(root: root)
+        try storage.prepare { false }
+        let legacy = root.appending(path: "com.hbmartin.TodosSync")
+        try files.createDirectory(at: legacy, withIntermediateDirectories: true)
+        try files.createSymbolicLink(at: legacy.appending(path: "document-id"), withDestinationURL: root.appending(path: "missing"))
+        try Data("doc".utf8).write(to: storage.directory.appending(path: "document-id"))
+        let checkpoint = storage.directory.appending(path: "checkpoint")
+        try Data([1]).write(to: checkpoint)
+        let devices = storage.directory.appending(path: "devices.json")
+        try Data("{}".utf8).write(to: devices)
+        try storage.retireLegacy { false }
+        #expect(!files.fileExists(atPath: devices.path))
+        #expect(try Data(contentsOf: checkpoint) == Data([1]))
+    }
+
+    @Test(arguments: [false, true]) func resumeAfterArchiveMove(recreated: Bool) throws {
         let files = FileManager.default
         let root = files.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? files.removeItem(at: root) }
@@ -174,14 +194,22 @@ import TodoModel
         let archive = storage.directory.appending(path: "Legacy-\(UUID().uuidString)")
         let pending = storage.directory.appending(path: ".upgrade-pending")
         try Data(archive.lastPathComponent.utf8).write(to: pending)
-        #expect(throws: CocoaError.self) { try storage.retireLegacy { false } }
         try files.createDirectory(at: archive, withIntermediateDirectories: false)
+        let ready = storage.directory.appending(path: ".upgrade-ready")
+        try files.createDirectory(at: ready, withIntermediateDirectories: false)
+        for name in ["devices.json", "checkpoint"] { try Data([2]).write(to: ready.appending(path: name)) }
+        if recreated {
+            try files.createDirectory(at: root.appending(path: "com.hbmartin.TodosSync"), withIntermediateDirectories: false)
+        }
         try storage.retireLegacy { false }
         try storage.retireLegacy { false }
         #expect(!files.fileExists(atPath: pending.path))
+        for name in ["devices.json", "checkpoint"] {
+            #expect(try Data(contentsOf: storage.directory.appending(path: name)) == Data([2]))
+        }
     }
 
-    @Test func repairSkippedIDForCopiedCheckpoint() throws {
+    @Test(arguments: [true, false]) func repairSkippedIDForCopiedCheckpoint(changed: Bool) throws {
         let files = FileManager.default
         let root = files.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? files.removeItem(at: root) }
@@ -193,8 +221,72 @@ import TodoModel
         try Data("doc".utf8).write(to: source)
         try files.createSymbolicLink(at: legacy.appending(path: "document-id"), withDestinationURL: source)
         for folder in [legacy, storage.directory] { try Data([1]).write(to: folder.appending(path: "checkpoint")) }
+        if changed { try Data([2]).write(to: legacy.appending(path: "checkpoint")) }
         try storage.retireLegacy { false }
         #expect(try Data(contentsOf: storage.directory.appending(path: "document-id")) == Data("doc".utf8))
+        #expect(try Data(contentsOf: storage.directory.appending(path: "checkpoint")) == Data([changed ? 2 : 1]))
+    }
+
+    @Test(arguments: ["edit", "remove", "replace", "broken"]) func retryUpgrade(change: String) throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let storage = AppStorageDirectory(root: root)
+        let legacy = root.appending(path: "com.hbmartin.TodosSync")
+        try files.createDirectory(at: legacy, withIntermediateDirectories: true)
+        let names = ["checkpoint", "doc", "doc.changes", "shadow.json", "menu-drafts.json", "certificate.der"]
+        try Data("doc".utf8).write(to: legacy.appending(path: "document-id"))
+        try Data("{}".utf8).write(to: legacy.appending(path: "devices.json"))
+        for name in names { try Data([1]).write(to: legacy.appending(path: name)) }
+        try storage.prepare { false }
+        #expect(throws: AppStorageDirectory.MigrationError.self) { try storage.retireLegacy { true } }
+        switch change {
+        case "edit":
+            for name in names { try Data([2]).write(to: legacy.appending(path: name)) }
+        case "remove":
+            try files.removeItem(at: legacy)
+        case "replace":
+            try Data("other".utf8).write(to: legacy.appending(path: "document-id"))
+            try Data([3]).write(to: legacy.appending(path: "devices.json"))
+        default:
+            let doc = legacy.appending(path: "doc")
+            try files.removeItem(at: doc)
+            try files.createSymbolicLink(at: doc, withDestinationURL: root.appending(path: "missing"))
+        }
+        try storage.prepare { false }
+        try storage.retireLegacy { false }
+        try storage.retireLegacy { false }
+        for name in names {
+            #expect(try Data(contentsOf: storage.directory.appending(path: name)) == Data([change == "edit" ? 2 : 1]))
+        }
+        #expect(try Data(contentsOf: storage.directory.appending(path: "document-id")) == Data("doc".utf8))
+        if change == "replace" || change == "remove" {
+            #expect(!files.fileExists(atPath: storage.directory.appending(path: "devices.json").path))
+        }
+    }
+
+    @Test(arguments: [true, false]) func olderUpgradeRevocation(malformed: Bool) throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let storage = AppStorageDirectory(root: root)
+        let legacy = root.appending(path: "com.hbmartin.TodosSync")
+        try files.createDirectory(at: legacy, withIntermediateDirectories: true)
+        let devices = legacy.appending(path: "devices.json")
+        let digest = String(repeating: "a", count: 64)
+        try JSONEncoder().encode(["phone": digest]).write(to: devices)
+        try storage.prepare { false }
+        try files.removeItem(at: storage.directory.appending(path: ".upgrade-pending"))
+        try (malformed ? Data([1]) : Data("{}".utf8)).write(to: devices)
+        try storage.retireLegacy { false }
+        let data = try Data(contentsOf: storage.directory.appending(path: "devices.json"))
+        if malformed {
+            #expect(data == Data([1]))
+        } else {
+            let saved = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+            #expect(saved["active"] as? [String: String] == [:])
+            #expect(saved["revoked"] as? [String] == [digest])
+        }
     }
 
     @Test(arguments: ["document-id", "doc", "doc.changes"]) func missingDocumentLink(name: String) throws {

@@ -282,16 +282,21 @@ public final class PairingStore: Sendable {
         let file = directory.appendingPathComponent("devices.json")
         self.file = file
         guard FileManager.default.fileExists(atPath: file.path) else { return }
-        let bytes = try Data(contentsOf: file)
+        let loaded = try Self.decode(Data(contentsOf: file)).records
+        records.withLock { $0 = loaded }
+    }
+
+    private static func decode(_ bytes: Data) throws -> (records: Records, legacy: Bool) {
         let decoder = JSONDecoder()
         var loaded = Records()
         if let legacy = try? decoder.decode([String: String].self, from: bytes) {
             loaded.active = legacy
-        } else {
-            loaded = try decoder.decode(Records.self, from: bytes)
+            try loaded.validate()
+            return (loaded, true)
         }
+        loaded = try decoder.decode(Records.self, from: bytes)
         try loaded.validate()
-        records.withLock { $0 = loaded }
+        return (loaded, false)
     }
 
     // An older, interrupted migration may have copied active credentials
@@ -306,10 +311,33 @@ public final class PairingStore: Sendable {
         } catch LANError.storage {
             return
         }
-        let legacy = try PairingStore(directory: previous)
-        let revoked = legacy.records.withLock { $0.revoked }
-        let retired = current.records.withLock { $0.active.filter { revoked.contains($0.value) } }
+        let file = previous.appendingPathComponent("devices.json")
+        let bytes = try Data(contentsOf: file)
+        let previousStore: (records: Records, legacy: Bool)
+        do {
+            previousStore = try decode(bytes)
+        } catch {
+            try quarantinePairings(in: directory, malformed: bytes)
+            return
+        }
+        // Version 1 only recorded active credentials. A removed entry
+        // is the only evidence that a previously copied token was revoked.
+        let retired = current.records.withLock { records in
+            records.active.filter { id, digest in
+                if previousStore.legacy { return previousStore.records.active[id] != digest }
+                return previousStore.records.revoked.contains(digest)
+            }
+        }
         for id in retired.keys { try current.update(id, nil) }
+    }
+
+    private static func quarantinePairings(in directory: URL, malformed: Data) throws {
+        // Preserve both records. RepoHost will keep LAN disabled until
+        // the invalid store has been repaired.
+        let current = directory.appendingPathComponent("devices.json")
+        let backup = directory.appendingPathComponent("Unverified-\(UUID().uuidString).json")
+        try FileManager.default.copyItem(at: current, to: backup)
+        try malformed.write(to: current, options: .atomic)
     }
 
     func devices(connected: Set<String>) -> [PairedDevice] {
