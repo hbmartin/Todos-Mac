@@ -5,7 +5,7 @@ import TodoModel
 struct ReminderList: View {
     @Bindable var store: StoreOf<Todos>
     @State private var filling: Set<String> = []
-    @State private var clearIDs: [String] = []
+    @State private var clearItems: [TodoItem] = []
     @FocusState private var adding: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -29,7 +29,7 @@ struct ReminderList: View {
                 HStack(spacing: 7) {
                     Text("\(completed.count) Completed").foregroundStyle(Color.secondary)
                     Text("·").foregroundStyle(Color.secondary)
-                    Button("Clear") { clearIDs = Array(completed.ids) }
+                    Button("Clear") { clearItems = completed.map(\.item) }
                         .disabled(completed.contains { !$0.drafts.isEmpty })
                     Spacer()
                     Button(store.filter == .active ? "Show" : "Hide") {
@@ -37,14 +37,14 @@ struct ReminderList: View {
                     }
                 }.buttonStyle(.plain).foregroundStyle(theme).font(.system(size: 13, weight: .medium))
                     .padding(.bottom, 10)
-                    .confirmationDialog("Delete \(clearIDs.count) completed reminders from this list and Apple Reminders?",
-                        isPresented: Binding(get: { !clearIDs.isEmpty }, set: { if !$0 { clearIDs = [] } }),
-                        presenting: clearIDs) { ids in
+                    .confirmationDialog("Delete \(clearItems.count) completed reminders from this list and Apple Reminders?",
+                        isPresented: Binding(get: { !clearItems.isEmpty }, set: { if !$0 { clearItems = [] } }),
+                        presenting: clearItems) { items in
                         Button("Delete completed", role: .destructive) {
-                            for id in ids {
-                                guard let row = store.todos[id: id], row.item.listId == store.selection,
-                                    row.item.completed, row.drafts.isEmpty else { continue }
-                                store.send(.todos(.element(id: id, action: .clearCompleted)))
+                            for item in items {
+                                guard let row = store.todos[id: item.id], row.item.listId == store.selection,
+                                    row.item.sameFields(as: item), row.drafts.isEmpty else { continue }
+                                store.send(.todos(.element(id: item.id, action: .clearCompleted)))
                             }
                         }
                     }

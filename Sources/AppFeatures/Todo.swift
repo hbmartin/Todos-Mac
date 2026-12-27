@@ -238,7 +238,11 @@ struct TodoView: View {
                     }
                 }
             Picker("List", selection: Binding(
-                get: { store.item.listId }, set: { store.send(.move($0)) }
+                get: { store.item.listId },
+                set: { destination in
+                    if dateEdited { saveDate() }
+                    store.send(.move(destination))
+                }
             )) {
                 ForEach(lists) { Text($0.name).tag($0.id) }
             }.disabled(!store.drafts.isEmpty)
