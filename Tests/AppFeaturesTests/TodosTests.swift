@@ -9,6 +9,37 @@ import TodoModel
     let clock = TestClock()
     let list = TodoList(name: "Work")
 
+    @Test(arguments: [ENOSPC, EDQUOT]) func directoryLockAtQuota(failure: Int32) throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let storage = AppStorageDirectory(root: root)
+        try storage.prepare { false }
+        let locks = try storage.claimVolume(
+            openFile: { _ in errno = failure; return -1 },
+            lock: { flock($0, LOCK_EX | LOCK_NB) })
+        let held = try #require(locks)
+        #expect(held.count == 1)
+        #expect(try storage.claimVolume() == nil)
+        for lock in held { try lock.close() }
+        #expect(try storage.claimVolume() != nil)
+    }
+
+    @Test func missingLockServiceFallsBackButContentionDoesNot() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let storage = AppStorageDirectory(root: root)
+        try storage.prepare { false }
+        let locks = try storage.claimVolume(
+            openFile: { open($0, O_CREAT | O_RDWR, 0o600) },
+            lock: { _ in errno = ENOLCK; return -1 })
+        #expect(locks?.isEmpty == true)
+        let path = storage.directory.appending(path: "instance.lock").path
+        let old = open(path, O_RDWR | O_EXLOCK | O_NONBLOCK)
+        try #require(old >= 0)
+        defer { close(old) }
+        #expect(try storage.claimVolume() == nil)
+    }
+
     @Test(arguments: [true, false]) func privateStorageCopiesOnce(upgrade: Bool) throws {
         let files = FileManager.default
         let root = files.temporaryDirectory.appending(path: UUID().uuidString)
@@ -28,7 +59,7 @@ import TodoModel
         #expect(attributes[.posixPermissions] as? Int == 0o700)
         let first = try #require(try storage.claimVolume())
         #expect(try storage.claimVolume() == nil)
-        try first.close()
+        for lock in first { try lock.close() }
         #expect(try storage.claimVolume() != nil)
         if upgrade { #expect(try Data(contentsOf: newFile) == Data([1])) }
         try Data([2]).write(to: newFile)

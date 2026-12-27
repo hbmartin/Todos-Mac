@@ -1,6 +1,6 @@
 import Foundation
 
-public struct AppStorageDirectory {
+public struct AppStorageDirectory: Sendable {
     public let directory: URL
     private let legacy: URL
 
@@ -33,18 +33,36 @@ public struct AppStorageDirectory {
         return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     }
 
-    // Coordinate Macs sharing one home when the volume implements flock.
-    // Only unsupported locking can fall back to the per-user local lock.
-    public func claimVolume() throws -> FileHandle? {
-        let path = directory.appending(path: "instance.lock").path
-        let fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
-        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        if flock(fd, LOCK_EX | LOCK_NB) == 0 { return handle }
-        let failure = errno
-        if failure == EWOULDBLOCK { return nil }
-        if [ENOTSUP, EOPNOTSUPP, ENOSYS, EINVAL].contains(failure) { return handle }
-        throw POSIXError(POSIXErrorCode(rawValue: failure) ?? .EIO)
+    // Every new writer also locks the directory so a writer starting at
+    // quota still excludes later launches after disk space becomes available.
+    public func claimVolume() throws -> [FileHandle]? {
+        try claimVolume(
+            openFile: { open($0, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600) },
+            lock: { flock($0, LOCK_EX | LOCK_NB) })
+    }
+
+    func claimVolume(openFile: (String) -> Int32, lock: (Int32) -> Int32) throws -> [FileHandle]? {
+        var locks = [FileHandle]()
+        func acquire(_ fd: Int32) throws -> Bool {
+            guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            if lock(fd) == 0 {
+                locks.append(handle)
+                return true
+            }
+            let failure = errno
+            if failure == EWOULDBLOCK { return false }
+            if [ENOTSUP, EOPNOTSUPP, ENOSYS, EINVAL, ENOLCK].contains(failure) { return true }
+            throw POSIXError(POSIXErrorCode(rawValue: failure) ?? .EIO)
+        }
+        guard try acquire(open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)) else {
+            return nil
+        }
+        // Keep honoring the file lock used by earlier Riso releases.
+        let fd = openFile(directory.appending(path: "instance.lock").path)
+        if fd < 0 && (errno == ENOSPC || errno == EDQUOT) { return locks }
+        guard try acquire(fd) else { return nil }
+        return locks
     }
 
     private static let marker = Data("Migrated to Riso Todos\n".utf8)

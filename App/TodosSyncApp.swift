@@ -183,10 +183,10 @@ private struct MenuContent: View {
     }
 
     private var instanceLock: FileHandle?
-    private var volumeLock: FileHandle?
+    private var volumeLocks = [FileHandle]()
     private var compatibilityLock: FileHandle?
 
-    private var legacyCopyRunning: Bool {
+    nonisolated private static var legacyCopyRunning: Bool {
         guard let identifier = Bundle.main.bundleIdentifier else { return false }
         return NSRunningApplication.runningApplications(withBundleIdentifier: identifier).contains { app in
             // The bundle on disk may already have been replaced in place.
@@ -204,6 +204,16 @@ private struct MenuContent: View {
         item.button?.target = self
         item.button?.action = #selector(clicked(_:))
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        // AppKit can consume Control-click as a contextual mouse-down before
+        // the status button receives its normal mouse-up action.
+        NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+            guard let self, event.modifierFlags.contains(.control),
+                let button = self.item.button, let window = button.window,
+                window.convertToScreen(button.convert(button.bounds, to: nil)).contains(NSEvent.mouseLocation)
+            else { return event }
+            self.clicked(button)
+            return nil
+        }
         popover.behavior = .transient
         popover.delegate = self
         // AppKit positions the popover using its initial size, before SwiftUI
@@ -233,7 +243,7 @@ private struct MenuContent: View {
             do {
                 instanceLock = try AppStorageDirectory.claimInstance()
                 compatibilityLock = try AppStorageDirectory.claimCompatibilityLock()
-                guard instanceLock != nil, compatibilityLock != nil, !legacyCopyRunning else {
+                guard instanceLock != nil, compatibilityLock != nil, !Self.legacyCopyRunning else {
                     if instanceLock != nil, compatibilityLock != nil {
                         let alert = NSAlert()
                         alert.messageText = "An older copy of Todos is running"
@@ -243,15 +253,31 @@ private struct MenuContent: View {
                     NSApp.terminate(nil)
                     return
                 }
-                try storage.prepare { legacyCopyRunning }
-                volumeLock = try storage.claimVolume()
-                guard volumeLock != nil else {
+                message = "Opening the data folder…"
+                let claim = try await Task.detached(priority: .userInitiated) { [storage] in
+                    try storage.prepare { Self.legacyCopyRunning }
+                    guard let locks = try storage.claimVolume() else { return [FileHandle]?.none }
+                    try storage.retireLegacy { Self.legacyCopyRunning }
+                    return locks
+                }.value
+                guard let claim else {
+                    startupLog.error("Another instance holds the shared Riso Todos data lock")
+                    let alert = NSAlert()
+                    alert.messageText = "Riso Todos is already using this data folder"
+                    alert.informativeText = "Quit Riso Todos on the other Mac sharing this home folder, then reopen it here."
+                    alert.runModal()
                     NSApp.terminate(nil)
                     return
                 }
-                try storage.retireLegacy { legacyCopyRunning }
+                volumeLocks = claim
+                if claim.isEmpty { startupLog.warning("Shared locking unavailable. Using local instance locks.") }
                 try await start()
             } catch {
+                if controller == nil {
+                    await host?.stop()
+                    host = nil
+                    volumeLocks.removeAll()
+                }
                 let failure = error as NSError
                 startupLog.error("Startup failed: \(failure.domain, privacy: .public) code \(failure.code)")
                 message = "Riso Todos couldn’t start. " + String(describing: error)
