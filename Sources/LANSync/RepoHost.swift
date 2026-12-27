@@ -80,9 +80,10 @@ import TodoModel
         }
     }
     private var startupError: Error?
+    private var pendingAuthorization: TLSIdentityStore.SigningCheck?
     private var listenerSetup: Task<Void, Never>?
     private var canRetryListener: Bool {
-        listener != nil || startupError is SigningFailure || listenerSetup != nil
+        pendingAuthorization != nil || listener != nil || startupError is SigningFailure || listenerSetup != nil
     }
     private nonisolated let live: TodoDocument
     public nonisolated var document: TodoDocument.Reader { live.reader }
@@ -110,7 +111,8 @@ import TodoModel
         let current = pairingStatus
         return NetworkStatus(port: port, devices: pairing.devices(connected: listener?.connectedDevices ?? []),
             canRetryIdentity: canRetryListener, pairingAccess: pairingAccess,
-            pin: current?.pin, seconds: current?.seconds ?? 0, message: failure?.localizedDescription ?? warning,
+            pin: current?.pin, seconds: current?.seconds ?? 0, message: pendingAuthorization == nil ? (failure?.localizedDescription ?? warning)
+                : "Choose Pair Android device to authorize the Mac’s signing key and resume LAN sync.",
             storageFailure: storageFailure)
     }
 
@@ -133,6 +135,17 @@ import TodoModel
         defer {
             if signingRequest === request { signingRequest = nil }
         }
+        let pending = pendingAuthorization
+        if let pending {
+            do {
+                try await check(request, pending)
+                guard signingRequest === request else { return }
+                try Task.checkCancellation()
+            } catch {
+                if signingRequest === request { pairingAccess = .failed(error.localizedDescription) }
+                return
+            }
+        }
         if canRetryListener && (listenerSetup != nil || failure != nil || port == nil) {
             await startListener()
         }
@@ -146,7 +159,11 @@ import TodoModel
             return
         }
         do {
-            try await check(request, listener.identity.signingCheck)
+            if pending == nil {
+                try await check(request, listener.identity.signingCheck)
+            } else if pending?.certificate != listener.identity.signingCheck?.certificate {
+                throw SigningFailure.missing
+            }
             guard signingRequest === request else { return }
             if let check = listener.identity.signingCheck {
                 try await check.verifyListener(port: port)
@@ -230,6 +247,20 @@ import TodoModel
             try id.id.write(to: file, atomically: true, encoding: .utf8)
         }
         if startupError == nil {
+            // The login Keychain can cache a denied ACL for the lifetime of the
+            // process that first loaded the key. Probe in a child before loading it.
+            if !ephemeral, Bundle.main.bundleIdentifier == "com.hbmartin.TodosSync",
+                let certificate = try? Data(contentsOf: directory.appendingPathComponent("certificate.der"))
+            {
+                do {
+                    try await SigningProbe.unattended.run(Process(), certificate: certificate)
+                } catch SigningFailure.missing {
+                    // Preserve identity replacement and the warning for existing peers.
+                } catch {
+                    pendingAuthorization = .init(certificate: certificate, tag: identityTag)
+                    return
+                }
+            }
             await startListener()
             if let error = startupError as? SigningFailure { pairingAccess = .failed(error.localizedDescription) }
         }
@@ -259,6 +290,7 @@ import TodoModel
             startupError = SigningFailure.denied
             return
         }
+        pendingAuthorization = nil
         startupError = nil
         if !configuration.ephemeral && identity.generatedIdentity && !pairing.devices.isEmpty {
             identityWarning = "The Mac’s TLS identity changed. Revoke previous pairings and pair devices again."

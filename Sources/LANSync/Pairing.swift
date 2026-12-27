@@ -156,11 +156,15 @@ enum SigningFailure: LocalizedError {
     }
 }
 
-// Separate invocations let Cancel stop an interactive Security call and
-// keep the process-wide prompt setting isolated to the unattended check.
+// Only the cancellable authorization child should display Keychain UI.
+// A TLS connection cannot wait on a dialog, even during a local probe.
 public enum SigningProbe: String {
     case authorize = "--authorize-signing"
     case unattended = "--verify-unattended-signing"
+
+    public static func prepareListenerProcess() -> Bool {
+        disableKeychainPrompts()
+    }
 
     public func exitCode(certificate: String) -> Int32 {
         guard self == .authorize || disableKeychainPrompts(),
