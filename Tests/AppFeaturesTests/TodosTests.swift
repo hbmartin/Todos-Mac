@@ -167,7 +167,7 @@ import TodoModel
         #expect(try Data(contentsOf: current) == Data([1]))
     }
 
-    @Test func brokenLegacyIdentityPreservesLocalOnlyPairings() throws {
+    @Test(arguments: [true, false]) func brokenLegacyIdentityPreservesLocalOnlyPairings(unrelated: Bool) throws {
         let files = FileManager.default
         let root = files.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? files.removeItem(at: root) }
@@ -179,6 +179,7 @@ import TodoModel
         try Data("doc".utf8).write(to: storage.directory.appending(path: "document-id"))
         let checkpoint = storage.directory.appending(path: "checkpoint")
         try Data([1]).write(to: checkpoint)
+        if unrelated { try Data([2]).write(to: legacy.appending(path: "checkpoint")) }
         let devices = storage.directory.appending(path: "devices.json")
         try Data("{}".utf8).write(to: devices)
         try storage.retireLegacy { false }

@@ -191,7 +191,8 @@ public struct AppStorageDirectory: Sendable {
             }
             let history = CheckpointHistory.compare(checkpoint, sourceCheckpoint)
             guard entries.contains(where: { $0.lastPathComponent == currentID }) || history != .unrelated else {
-                throw CocoaError(.fileReadNoSuchFile)
+                try reconcileDevices(entries)
+                return
             }
             sourceAhead = history == .sourceAhead
             oldID = currentID
