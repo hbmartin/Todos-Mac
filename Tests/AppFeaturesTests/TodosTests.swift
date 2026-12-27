@@ -78,6 +78,7 @@ import TodoModel
         if upgrade { #expect(try Data(contentsOf: newFile) == Data([1])) }
         if upgrade { #expect(try Data(contentsOf: oldFile) == Data([1])) }
         try storage.retireLegacy { false }
+        #expect(try !files.contentsOfDirectory(atPath: storage.directory.path).contains { $0.hasPrefix("Previous-") })
         try Data([2]).write(to: newFile)
         try storage.prepare { false }
         #expect(try Data(contentsOf: newFile) == Data([2]))

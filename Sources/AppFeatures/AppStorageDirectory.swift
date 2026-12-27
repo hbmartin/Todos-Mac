@@ -163,6 +163,17 @@ public struct AppStorageDirectory: Sendable {
         }
     }
 
+    private func snapshotMatches(_ entries: [URL], id: String?) throws -> Bool {
+        let current = try files.contentsOfDirectory(atPath: directory.path).filter { isDataFile($0, id: id) }
+        let sources = entries.filter { isDataFile($0.lastPathComponent, id: id) }
+        guard Set(current) == Set(sources.map(\.lastPathComponent)) else { return false }
+        return sources.allSatisfy { entry in
+            let source = entry.resolvingSymlinksInPath()
+            let target = directory.appending(path: entry.lastPathComponent)
+            return files.contentsEqual(atPath: source.path, andPath: target.path)
+        }
+    }
+
     private func stageUpgrade(_ entries: [URL], fresh: Bool) throws {
         let currentID = try documentID(in: directory)
         let oldID: String?
@@ -186,6 +197,7 @@ public struct AppStorageDirectory: Sendable {
             return
         }
         if fresh || (missingID && oldID != nil) {
+            if try snapshotMatches(entries, id: oldID) { return }
             // Rebuild the entire unpublished snapshot. A later legacy edit
             // can change every file, including the document's range files.
             let staging = directory.appending(path: ".upgrade-\(UUID().uuidString)")
