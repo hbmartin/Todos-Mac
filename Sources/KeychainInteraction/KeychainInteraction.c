@@ -7,5 +7,15 @@ bool disableKeychainPrompts(void) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     return SecKeychainSetUserInteractionAllowed(false) == errSecSuccess;
-#pragma clang diagnostic pop
 }
+
+bool defaultKeychainUnlocked(void) {
+    SecKeychainStatus status;
+    return SecKeychainGetStatus(NULL, &status) == errSecSuccess &&
+        (status & kSecUnlockStateStatus) != 0;
+}
+
+bool promptToUnlockKeychain(void) {
+    return SecKeychainUnlock(NULL, 0, NULL, false) == errSecSuccess;
+}
+#pragma clang diagnostic pop

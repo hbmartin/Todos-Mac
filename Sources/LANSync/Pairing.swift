@@ -162,6 +162,7 @@ enum SigningFailure: LocalizedError {
 // Only the cancellable authorization child should display Keychain UI.
 // A TLS connection cannot wait on a dialog, even during a local probe.
 public enum SigningProbe: String {
+    case unlock = "--unlock-keychain"
     case authorize = "--authorize-signing"
     case unattended = "--verify-unattended-signing"
 
@@ -170,6 +171,9 @@ public enum SigningProbe: String {
     }
 
     public func exitCode(certificate: String) -> Int32 {
+        if self == .unlock { return promptToUnlockKeychain() ? 0 : 1 }
+        if self == .authorize && !promptToUnlockKeychain() { return 1 }
+        if self == .unattended && !defaultKeychainUnlocked() { return 1 }
         guard self == .authorize || disableKeychainPrompts(),
             let data = Data(base64Encoded: certificate) else { return 1 }
         let check = TLSIdentityStore.SigningCheck(certificate: data, tag: Data("com.hbmartin.TodosSync.tls".utf8))
