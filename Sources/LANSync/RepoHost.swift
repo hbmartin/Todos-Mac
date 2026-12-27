@@ -2,6 +2,7 @@ import Network
 import Automerge
 import AutomergeRepo
 import Foundation
+import KeychainInteraction
 import TodoDocument
 import TodoModel
 
@@ -62,6 +63,17 @@ import TodoModel
     }
 }
 
+// Security delivers callbacks on the registering run loop. Register once on
+// the app's main thread, then handle the events on the repository actor.
+enum KeychainEvent: Sendable {
+    case lock, unlock, deletion
+    static let changed = Notification.Name("TodosSyncKeychainChanged")
+    @MainActor static let registered = observeKeychainEvents { unlocked, deleted in
+        let event: KeychainEvent = deleted ? .deletion : (unlocked ? .unlock : .lock)
+        NotificationCenter.default.post(name: changed, object: event)
+    }
+}
+
 @AutomergeRepo public final class RepoHost {
     private let repo: Repo
     private var listener: WebSocketListenerProvider?
@@ -79,12 +91,13 @@ import TodoModel
             !ephemeral && Bundle.main.bundleIdentifier == "com.hbmartin.TodosSync"
         }
 
-        @concurrent func loadIdentity() async throws -> sending TLSIdentityStore {
+        @concurrent func loadIdentity(allowCreation: Bool) async throws -> sending TLSIdentityStore {
             // Only the cancellable authorization child may wait for a prompt.
             if usesLoginKeychain && !SigningProbe.prepareListenerProcess() {
                 throw SigningFailure.denied
             }
-            return try TLSIdentityStore(directory: directory, ephemeral: ephemeral, tag: tag)
+            return try TLSIdentityStore(directory: directory, ephemeral: ephemeral, tag: tag,
+                allowCreation: allowCreation)
         }
     }
     private var startupError: Error?
@@ -93,6 +106,8 @@ import TodoModel
     private var lastBoundPort: UInt16?
     private var listenerSetup: Task<Void, Never>?
     private var keychainMonitor: Task<Void, Never>?
+    private var startupRetry: Task<Void, Never>?
+    private var keychainIssue: SigningFailure?
     private var keychainLocked = false
     private let verifyStartup: (@AutomergeRepo @Sendable (Data) async throws -> Void)?
     private var canRetryListener: Bool {
@@ -109,7 +124,7 @@ import TodoModel
     private var identityWarning: String?
     public var warning: String? {
         let lockWarning = keychainLocked ? "Unlock the Todos Sync signing keychain to resume LAN connections." : nil
-        let warnings = [lockWarning, identityWarning, listener?.warning].compactMap { $0 }
+        let warnings = [lockWarning, keychainIssue?.localizedDescription, identityWarning, listener?.warning].compactMap { $0 }
         return warnings.isEmpty ? nil : warnings.joined(separator: " ")
     }
     public var storageFailure: String? { storage.failure }
@@ -174,7 +189,7 @@ import TodoModel
         }
         let authorized = pendingAuthorization
         if canRetryListener && (listenerSetup != nil || listenerRetry != nil || failure != nil || port == nil) {
-            await startListener()
+            await startListener(allowCreation: true)
         }
         guard signingRequest === request else { return }
         if let failure = listenerRetry ?? failure {
@@ -200,6 +215,7 @@ import TodoModel
         } catch {
             guard signingRequest === request else { return }
             if case SigningFailure.listener = error { listenerRetry = .listener }
+            if case SigningFailure.missing = error { listenerRetry = .missing }
             pairingAccess = .failed(error.localizedDescription)
             return
         }
@@ -211,6 +227,7 @@ import TodoModel
             return
         }
         keychainLocked = false
+        keychainIssue = nil
         listener.window.open()
     }
 
@@ -287,54 +304,83 @@ import TodoModel
             try id.id.write(to: file, atomically: true, encoding: .utf8)
         }
         if startupError == nil {
-            await startListener()
+            let firstIdentity = pairing.devices.isEmpty &&
+                !FileManager.default.fileExists(atPath: directory.appendingPathComponent("certificate.der").path)
+            await startListener(allowCreation: firstIdentity)
             if pendingAuthorization == nil, let error = startupError as? SigningFailure {
                 pairingAccess = .failed(error.localizedDescription)
             }
             if configuration.usesLoginKeychain {
-                keychainMonitor = Task { [weak self] in
-                    while !Task.isCancelled {
+                // A single delayed retry covers a transient signing timeout.
+                // Further recovery is driven by unlock events, never a polling loop.
+                if pendingAuthorization != nil {
+                    startupRetry = Task { [weak self] in
                         do { try await Task.sleep(for: .seconds(10)) } catch { return }
-                        guard let self else { return }
-                        let current = self.listener
-                        let unlocked = await current?.identity.signingCheck?.isUnlocked() ?? true
-                        guard !Task.isCancelled, current === self.listener else { continue }
-                        await self.refreshKeychain(unlocked: unlocked)
+                        guard let self, self.listener == nil else { return }
+                        await self.refreshKeychain(unlocked: true)
+                    }
+                }
+                let events = NotificationCenter.default.notifications(named: KeychainEvent.changed)
+                    .compactMap { $0.object as? KeychainEvent }
+                if !(await KeychainEvent.registered) { keychainIssue = .lookup }
+                keychainMonitor = Task { [weak self] in
+                    for await event in events {
+                        guard let self, !Task.isCancelled else { return }
+                        await self.keychainChanged(event)
                     }
                 }
             }
         }
     }
 
+    func keychainChanged(_ event: KeychainEvent) async {
+        guard let listener else {
+            if event == .unlock { await refreshKeychain(unlocked: true) }
+            return
+        }
+        do {
+            if event == .deletion || keychainIssue != nil {
+                try await listener.identity.signingCheck?.checkPresence()
+                guard self.listener === listener else { return }
+            }
+            let unlocked = try listener.identity.isUnlocked()
+            keychainIssue = nil
+            await refreshKeychain(unlocked: unlocked)
+        } catch {
+            guard self.listener === listener else { return }
+            keychainLocked = false
+            keychainIssue = error as? SigningFailure ?? .lookup
+        }
+    }
+
     func refreshKeychain(unlocked: Bool) async {
-        guard signingRequest == nil, listenerSetup == nil else { return }
         keychainLocked = !unlocked
         guard unlocked else {
             listener?.closePairing()
             return
         }
-        if listener == nil, startupError is SigningFailure {
-            await startListener()
+        if listener == nil, startupError is SigningFailure, signingRequest == nil, listenerSetup == nil {
+            await startListener(allowCreation: false)
             if failure == nil, signingRequest == nil { pairingAccess = .idle }
         }
     }
 
     // Identity creation persists a certificate even if the pairing UI closes.
     // Finish installing it once and let any subsequent Pair join the same task.
-    private func startListener() async {
+    private func startListener(allowCreation: Bool) async {
         if let listenerSetup {
             await listenerSetup.value
             return
         }
         let setup = Task {
             defer { listenerSetup = nil }
-            await installListener()
+            await installListener(allowCreation: allowCreation)
         }
         listenerSetup = setup
         await setup.value
     }
 
-    private func installListener() async {
+    private func installListener(allowCreation: Bool) async {
         guard !Task.isCancelled else { return }
         // A denied ACL can be cached for the lifetime of the process that
         // loaded the key. Repeat the child probe on every startup retry.
@@ -344,7 +390,12 @@ import TodoModel
             do {
                 try await verifyStartup(certificate)
             } catch SigningFailure.missing {
-                // Allow the normal replacement path to warn existing peers.
+                guard allowCreation else {
+                    pendingAuthorization = nil
+                    startupError = SigningFailure.missing
+                    pairingAccess = .failed(SigningFailure.missing.localizedDescription)
+                    return
+                }
             } catch {
                 guard !Task.isCancelled else { return }
                 pendingAuthorization = .init(certificate: certificate, tag: configuration.tag)
@@ -355,11 +406,16 @@ import TodoModel
         }
         let identity: TLSIdentityStore
         do {
-            identity = try await configuration.loadIdentity()
+            identity = try await configuration.loadIdentity(allowCreation: allowCreation)
         } catch {
             guard !Task.isCancelled else { return }
             if listener == nil {
-                startupError = SigningFailure.denied
+                startupError = error as? SigningFailure ?? SigningFailure.denied
+                if case SigningFailure.missing = error {
+                    pendingAuthorization = nil
+                    pairingAccess = .failed(error.localizedDescription)
+                    return
+                }
                 if configuration.usesLoginKeychain,
                     let saved = try? Data(contentsOf: configuration.directory.appendingPathComponent("certificate.der"))
                 {
@@ -442,6 +498,7 @@ import TodoModel
     }
 
     public func stop() async {
+        startupRetry?.cancel()
         keychainMonitor?.cancel()
         closePairing()
         // A synchronous Security call can outlive cancellation. Quit must not

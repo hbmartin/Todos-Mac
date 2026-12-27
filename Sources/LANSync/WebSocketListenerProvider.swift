@@ -107,7 +107,7 @@ final class WebSocketListenerProvider {
         self.preferredPort = preferredPort
         do { try start(port) }
         catch NWError.posix(.EADDRINUSE) where port != 0 {
-            try start(0)
+            try fallback(after: port)
         }
         // Don't block local startup on a permission prompt. All transitions,
         // including a late bind failure, are handled by the state callback.
@@ -121,6 +121,14 @@ final class WebSocketListenerProvider {
     }
 
     private var stopped: AsyncStream<Void>?
+
+    private func fallback(after busyPort: UInt16) throws {
+        if preferredPort != 0, busyPort != preferredPort {
+            do { return try start(preferredPort) }
+            catch NWError.posix(.EADDRINUSE) { /* Both fixed ports are busy. */ }
+        }
+        try start(0)
+    }
 
     private func start(_ port: UInt16) throws {
         let tls = NWProtocolTLS.Options()
@@ -158,7 +166,7 @@ final class WebSocketListenerProvider {
                 switch listener.state {
                 case .failed(.posix(.EADDRINUSE)) where port != 0:
                     listener.cancel()
-                    do { try self.start(0) }
+                    do { try self.fallback(after: port) }
                     catch { self.failure = error }
                 case .ready: self.failure = nil
                 case .waiting(let error), .failed(let error): self.failure = error
