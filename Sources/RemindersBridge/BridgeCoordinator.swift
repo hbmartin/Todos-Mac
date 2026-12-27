@@ -23,14 +23,20 @@ public struct Shadow: Codable {
     var confirmedClears: [String: TodoItem]?
     var rejectedClears: Set<String>?
     var recoveredItems: Set<String>?
+    var requiresRelinking: Bool?
 
     // A missing list may have been disconnected in the older app. Its
     // calendar and reminders must stay outside deletion reconciliation.
     public static func recover(from file: URL, checkpoint: URL, into destination: URL) throws {
+        let document = try TodoDocument(.init(Data(contentsOf: checkpoint)))
+        let current = try document.snapshot()
         guard var shadow = try? ShadowStore(url: file).load(),
-            let document = try? TodoDocument(.init(Data(contentsOf: checkpoint))),
-            document.reader.containsRevision(shadow.heads),
-            let current = try? document.snapshot() else { return }
+            document.reader.containsRevision(shadow.heads) else {
+            if !current.lists.isEmpty {
+                try ShadowStore(url: destination).save(Shadow(requiresRelinking: true))
+            }
+            return
+        }
         let lists = Set(current.lists.keys)
         for id in Set(shadow.snapshot.lists.keys).union(shadow.calendars.keys).subtracting(lists) {
             shadow.snapshot.unlink(id)
@@ -75,6 +81,28 @@ public struct UnlinkReview: Equatable, Sendable {
     }
 }
 
+public enum ListDestination: Hashable, Sendable {
+    case existing(String)
+    case create
+}
+
+public struct RelinkReview: Equatable, Sendable {
+    public let lists: [TodoList]
+    public let calendars: [AppleList]
+
+    init(snapshot: DocumentSnapshot, calendars: [AppleList]) {
+        lists = snapshot.lists.values.sorted { ($0.name, $0.id) < ($1.name, $1.id) }
+        self.calendars = calendars.filter(\.writable).sorted { ($0.name, $0.id) < ($1.name, $1.id) }
+    }
+
+    public func accepts(_ choices: [String: ListDestination]) -> Bool {
+        guard Set(choices.keys) == Set(lists.map(\.id)) else { return false }
+        var available = Set(calendars.map(\.id))
+        for case .existing(let id) in choices.values where available.remove(id) == nil { return false }
+        return true
+    }
+}
+
 public struct BridgeStatus: Equatable, Sendable {
     public fileprivate(set) var healthy = false
     public fileprivate(set) var remindersAuthorized = false
@@ -92,6 +120,7 @@ public struct BridgeStatus: Equatable, Sendable {
     public fileprivate(set) var listColors: [String: CGColor] = [:]
     public var enabled: Set<String> = []
     public var disconnecting: [String: String] = [:]
+    public fileprivate(set) var relinkReview: RelinkReview?
     public var unlinkReview: UnlinkReview?
     public var held = 0
     public var hasDeletionReview: Bool { held > 0 || !deletionPreview.isEmpty }
@@ -194,6 +223,15 @@ public struct BridgeStatus: Equatable, Sendable {
         self.store = store
         self.publish = publish
         shadow = try store.load()
+        // Earlier upgrades archived the rejected record without leaving a
+        // review flag. Catch these before the first sync can create calendars.
+        if !FileManager.default.fileExists(atPath: store.url.path),
+            try !document.snapshot().lists.isEmpty,
+            try FileManager.default.contentsOfDirectory(atPath: store.url.deletingLastPathComponent().path)
+                .contains(where: { $0.hasPrefix("Previous-") && UUID(uuidString: String($0.dropFirst(9))) != nil }) {
+            shadow.requiresRelinking = true
+            try store.save(shadow)
+        }
         // A shadow from a different document makes every missing list look
         // like a peer deletion. Refuse it before enabling any EventKit writes.
         incompatibleShadow = (!shadow.snapshot.lists.isEmpty || !shadow.snapshot.todos.isEmpty)
@@ -260,8 +298,34 @@ public struct BridgeStatus: Equatable, Sendable {
         shadow.calendars.first { $0.value == identifier }?.key
     }
 
+    public func relink(_ review: RelinkReview, choices: [String: ListDestination]) throws {
+        guard shadow.requiresRelinking == true, status.relinkReview == review,
+            gateway.authorized, review.accepts(choices) else { return }
+        let snapshot = try document.snapshot()
+        guard try RelinkReview(snapshot: snapshot, calendars: gateway.calendars()) == review else {
+            schedule()
+            return
+        }
+        // Commit all choices before allowing any writes. An empty merge
+        // base prevents absent items from being interpreted as deletions.
+        var next = Shadow()
+        for (id, choice) in choices {
+            if case .existing(let calendar) = choice {
+                next.calendars[id] = calendar
+                next.linked[id] = Date()
+            }
+        }
+        next.recoveredItems = Set(snapshot.todos.keys)
+        try store.save(next)
+        shadow = next
+        status.relinkReview = nil
+        updateSharing()
+        notify()
+        schedule()
+    }
+
     public func toggle(_ id: String, enabled: Bool) {
-        guard !incompatibleShadow else { return }
+        guard !incompatibleShadow, shadow.requiresRelinking != true else { return }
         toggles[id] = enabled
         // Persist both directions before the debounced pass, even without EventKit access.
         if let list = documentList(for: id) {
@@ -302,7 +366,7 @@ public struct BridgeStatus: Equatable, Sendable {
     // A document revision may wake reconciliation before its edit returns.
     // Register consent only after the edit commits, including during Quit.
     public func clear(_ item: TodoItem, edit: () async throws -> Data) async throws -> Data {
-        if incompatibleShadow { return try await edit() }
+        if incompatibleShadow || shadow.requiresRelinking == true { return try await edit() }
         clearing += 1
         defer { clearing -= 1 }
         let heads = try await edit()
@@ -526,6 +590,19 @@ public struct BridgeStatus: Equatable, Sendable {
         if historyOnly && !recovering && !hasHistory { return }
         let calendars = try gateway.calendars()
         status.lists = calendars
+        if shadow.requiresRelinking == true {
+            let review = try RelinkReview(snapshot: document.snapshot(), calendars: calendars)
+            if !review.lists.isEmpty {
+                status.relinkReview = review
+                status.healthy = false
+                status.error = nil
+                notify()
+                return
+            }
+            try store.save(Shadow())
+            shadow = Shadow()
+            status.relinkReview = nil
+        }
         let requests = toggles
         for (identifier, enabled) in requests {
             if let id = shadow.calendars.first(where: { $0.value == identifier })?.key {

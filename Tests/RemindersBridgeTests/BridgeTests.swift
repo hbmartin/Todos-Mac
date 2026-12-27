@@ -390,7 +390,7 @@ import TodoModel
         #expect(fake.rows.first?.item.listId == "inbox")
     }
 
-    @Test(arguments: ["disconnect", "import", "mismatch", "journal"])
+    @Test(arguments: ["disconnect", "import", "mismatch", "journal", "truncated", "missing"])
     func recoverOlderShadow(action: String) async throws {
         let checkpoint = file.appendingPathExtension("checkpoint")
         defer {
@@ -423,19 +423,67 @@ import TodoModel
         defer { try? FileManager.default.removeItem(at: older) }
         var saved = original
         if action == "mismatch" { saved.heads = try TodoDocument().heads }
-        try ShadowStore(url: older).save(saved)
-        try Shadow.recover(from: older, checkpoint: checkpoint, into: file)
-        if action == "mismatch" {
-            #expect(!FileManager.default.fileExists(atPath: file.path))
-            return
+        if action == "truncated" {
+            try Data([4]).write(to: older)
+        } else if action != "missing" {
+            try ShadowStore(url: older).save(saved)
         }
+        try Shadow.recover(from: older, checkpoint: checkpoint, into: file)
         let reopened = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        let writes = fake.writes
         try await reopened.pass()
-        try await reopened.pass()
+        if ["mismatch", "truncated", "missing"].contains(action) {
+            let review = try #require(reopened.status.relinkReview)
+            #expect(fake.lists.count == 1)
+            #expect(fake.writes == writes)
+            #expect(try store.load().calendars.isEmpty)
+            let list = try #require(before.lists.keys.first)
+            try reopened.relink(review, choices: [list: .existing("inbox")])
+            #expect(try store.load().calendars[list] == "inbox")
+        }
+        let restarted = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        try await restarted.pass()
+        #expect(restarted.status.relinkReview == nil)
+        try await restarted.pass()
         #expect(fake.calendarDeleteAttempts == 0)
         #expect(fake.lists.count == 1)
         #expect(fake.rows.count == (action == "disconnect" ? 1 : 2))
         #expect(try document.snapshot().todos.keys == before.todos.keys)
+    }
+
+    @Test func reviewAfterEarlierUpgrade() async throws {
+        let files = FileManager.default
+        defer { try? files.removeItem(at: file) }
+        let backup = file.appending(path: "Previous-" + UUID().uuidString)
+        try files.createDirectory(at: backup, withIntermediateDirectories: true)
+        try Data([4]).write(to: backup.appending(path: "shadow.json"))
+        let store = ShadowStore(url: file.appending(path: "shadow.json"))
+        let fake = Fake()
+        let document = try TodoDocument()
+        let inbox = TodoList(name: "Inbox")
+        let work = TodoList(name: "Work")
+        try document.edit {
+            $0.lists[inbox.id] = inbox
+            $0.lists[work.id] = work
+        }
+        let first = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        try await first.pass()
+        let stale = try #require(first.status.relinkReview)
+        #expect(!stale.accepts([inbox.id: .create]))
+        #expect(!stale.accepts([inbox.id: .existing("inbox"), work.id: .existing("inbox")]))
+        let choices: [String: ListDestination] = [inbox.id: .existing("inbox"), work.id: .create]
+        fake.lists.append(AppleList(id: "new", name: "Personal"))
+        try first.relink(stale, choices: choices)
+        #expect(try store.load().requiresRelinking == true)
+        let second = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        try await second.pass()
+        #expect(fake.lists.count == 2)
+        let current = try #require(second.status.relinkReview)
+        try second.relink(current, choices: choices)
+        try await second.pass()
+        try await second.pass()
+        #expect(fake.lists.map(\.name).sorted() == ["Inbox", "Personal", "Work"])
+        #expect(fake.calendarDeleteAttempts == 0)
     }
 
     @Test func crashRecovery() async throws {
