@@ -119,13 +119,23 @@ private struct MenuContent: View {
         DispatchQueue.main.async { self.show(settings: true) }
     }
 
+    private func overStatusItem() -> Bool {
+        guard let button = item.button, let window = button.window else { return false }
+        var frame = window.convertToScreen(button.convert(button.bounds, to: nil))
+        if let screen = window.screen {
+            // AppKit extends menu bar hit targets to the display edge.
+            frame.size.height = max(frame.height, screen.frame.maxY - frame.minY + 1)
+        }
+        return frame.contains(NSEvent.mouseLocation)
+    }
+
     func popoverShouldClose(_ popover: NSPopover) -> Bool {
         // A right-click needs the button's mouse-up to open the menu.
         // For a left-click AppKit consumes the click while dismissing.
-        guard let button = item.button, let event = NSApp.currentEvent,
-            event.type == .rightMouseDown || (event.type == .leftMouseDown && event.modifierFlags.contains(.control)),
-            let window = button.window else { return true }
-        return !window.convertToScreen(button.convert(button.bounds, to: nil)).contains(NSEvent.mouseLocation)
+        guard let event = NSApp.currentEvent,
+            event.type == .rightMouseDown || (event.type == .leftMouseDown && event.modifierFlags.contains(.control))
+        else { return true }
+        return !overStatusItem()
     }
 
     func popoverWillClose(_ notification: Notification) {
@@ -183,14 +193,36 @@ private struct MenuContent: View {
     }
 
     private var instanceLock: FileHandle?
-    private var volumeLock: FileHandle?
+    private var volumeLocks = [FileHandle]()
     private var compatibilityLock: FileHandle?
 
-    private var legacyCopyRunning: Bool {
+    nonisolated private static var legacyCopyRunning: Bool {
         guard let identifier = Bundle.main.bundleIdentifier else { return false }
         return NSRunningApplication.runningApplications(withBundleIdentifier: identifier).contains { app in
             // The bundle on disk may already have been replaced in place.
             app.processIdentifier != ProcessInfo.processInfo.processIdentifier && !app.isTerminated
+        }
+    }
+
+    private func openStorage() async throws -> [FileHandle]? {
+        // A simultaneous launch remains visible until the losing process
+        // finishes its lock check. It can also appear during migration.
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while true {
+            if !Self.legacyCopyRunning {
+                do {
+                    return try await Task.detached(priority: .userInitiated) { [storage] in
+                        try storage.prepare { Self.legacyCopyRunning }
+                        guard let locks = try storage.claimVolume() else { return [FileHandle]?.none }
+                        try storage.retireLegacy { Self.legacyCopyRunning }
+                        return locks
+                    }.value
+                } catch AppStorageDirectory.MigrationError.anotherCopyRunning {
+                    // Retry the interrupted copy with a fresh snapshot.
+                }
+            }
+            guard ContinuousClock.now < deadline else { throw AppStorageDirectory.MigrationError.anotherCopyRunning }
+            try await Task.sleep(for: .milliseconds(50))
         }
     }
 
@@ -204,6 +236,15 @@ private struct MenuContent: View {
         item.button?.target = self
         item.button?.action = #selector(clicked(_:))
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        // AppKit can consume Control-click as a contextual mouse-down before
+        // the status button receives its normal mouse-up action.
+        NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+            guard let self, event.modifierFlags.contains(.control),
+                let button = self.item.button, self.overStatusItem()
+            else { return event }
+            self.clicked(button)
+            return nil
+        }
         popover.behavior = .transient
         popover.delegate = self
         // AppKit positions the popover using its initial size, before SwiftUI
@@ -232,26 +273,45 @@ private struct MenuContent: View {
         Task {
             do {
                 instanceLock = try AppStorageDirectory.claimInstance()
+                guard instanceLock != nil else {
+                    NSApp.terminate(nil)
+                    return
+                }
                 compatibilityLock = try AppStorageDirectory.claimCompatibilityLock()
-                guard instanceLock != nil, compatibilityLock != nil, !legacyCopyRunning else {
-                    if instanceLock != nil, compatibilityLock != nil {
-                        let alert = NSAlert()
-                        alert.messageText = "An older copy of Todos is running"
-                        alert.informativeText = "Quit the previous version before opening Riso Todos."
-                        alert.runModal()
-                    }
+                guard compatibilityLock != nil else {
                     NSApp.terminate(nil)
                     return
                 }
-                try storage.prepare { legacyCopyRunning }
-                volumeLock = try storage.claimVolume()
-                guard volumeLock != nil else {
+                message = "Opening the data folder…"
+                let claim: [FileHandle]?
+                do {
+                    claim = try await openStorage()
+                } catch AppStorageDirectory.MigrationError.anotherCopyRunning {
+                    let alert = NSAlert()
+                    alert.messageText = "An older copy of Todos is running"
+                    alert.informativeText = "Quit the previous version before opening Riso Todos."
+                    alert.runModal()
                     NSApp.terminate(nil)
                     return
                 }
-                try storage.retireLegacy { legacyCopyRunning }
+                guard let claim else {
+                    startupLog.error("Another instance holds the shared Riso Todos data lock")
+                    let alert = NSAlert()
+                    alert.messageText = "Riso Todos is already using this data folder"
+                    alert.informativeText = "Quit Riso Todos on the other Mac sharing this home folder, then reopen it here."
+                    alert.runModal()
+                    NSApp.terminate(nil)
+                    return
+                }
+                volumeLocks = claim
+                if claim.isEmpty { startupLog.warning("Shared locking unavailable. Using local instance locks.") }
                 try await start()
             } catch {
+                if controller == nil {
+                    await host?.stop()
+                    host = nil
+                    volumeLocks.removeAll()
+                }
                 let failure = error as NSError
                 startupLog.error("Startup failed: \(failure.domain, privacy: .public) code \(failure.code)")
                 message = "Riso Todos couldn’t start. " + String(describing: error)

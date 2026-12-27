@@ -36,6 +36,10 @@ public final class TodoDocument: Sendable {
     public struct Reader: Sendable {
         fileprivate let source: TodoDocument
         public func isCurrent(_ heads: Data) -> Bool { source.raw.heads() == heads.heads() }
+        public func containsRevision(_ heads: Data) -> Bool {
+            guard let hashes = heads.heads(), !hashes.isEmpty else { return false }
+            return hashes.allSatisfy { source.raw.change(hash: $0) != nil }
+        }
         public func snapshot() throws -> DocumentSnapshot { try source.snapshot() }
         public func snapshots() -> AsyncThrowingStream<DocumentSnapshot, Error> { source.snapshots() }
         public func revisions() -> AsyncThrowingStream<(DocumentSnapshot, Data), Error> {

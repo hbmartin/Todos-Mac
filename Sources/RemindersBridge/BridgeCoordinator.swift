@@ -165,6 +165,11 @@ public struct BridgeStatus: Equatable, Sendable {
         self.store = store
         self.publish = publish
         shadow = try store.load()
+        // A shadow from a different document makes every missing list look
+        // like a peer deletion. Refuse it before enabling any EventKit writes.
+        if !shadow.snapshot.lists.isEmpty || !shadow.snapshot.todos.isEmpty {
+            guard document.containsRevision(shadow.heads) else { throw BridgeError.incompleteSnapshot }
+        }
         status.lastSync = shadow.lastSuccess
     }
 
@@ -752,8 +757,12 @@ public struct BridgeStatus: Equatable, Sendable {
         // Keep independent small deletes and newly confirmed Clears out of
         // the failed batch's preview. They follow their normal write path.
         var independentDeletes = Set<String>()
-        if !failedClears.isEmpty, plan.deleteLists.isEmpty,
+        var independentLists = Set<String>()
+        if !failedClears.isEmpty, !needsListReview,
             !Plan.needsApproval(for: unapprovedCount - failedClears.count) {
+            independentLists = plan.deleteLists.subtracting(heldPlan?.deleteLists ?? [])
+            plan.deleteLists.subtract(independentLists)
+            for id in independentLists { plan.deletionCount -= sizes[id] ?? 0 }
             independentDeletes = plan.deleteTodos.subtracting(failedClears)
             if let heldPlan { independentDeletes.subtract(heldPlan.deleteTodos) }
             plan.deleteTodos.subtract(independentDeletes)
@@ -777,12 +786,13 @@ public struct BridgeStatus: Equatable, Sendable {
                 return (listNames[item.listId] ?? "List") + " · " + (item.title.isEmpty ? "Untitled" : item.title)
             }.sorted()
             let preview = lists + rows
-            let matches = contents == previewLists && affected == heldItems &&
+            let reviewedContents = contents.filter { plan.deleteLists.contains($0.key) }
+            let matches = reviewedContents == previewLists && affected == heldItems &&
                 status.deletionPreview == preview && heldPlan?.deleteLists == plan.deleteLists &&
                 heldPlan?.deleteTodos == plan.deleteTodos && heldPlan?.deletionCount == plan.deletionCount
             if response == nil || !matches {
                 if !matches || !status.hasDeletionReview { status.deletionRevision += 1 }
-                previewLists = contents
+                previewLists = reviewedContents
                 heldItems = affected
                 heldPlan = plan
                 status.healthy = false
@@ -814,6 +824,7 @@ public struct BridgeStatus: Equatable, Sendable {
             }
         }
         plan.deleteTodos.formUnion(independentDeletes)
+        plan.deleteLists.formUnion(independentLists)
         if !plan.mergeTitles.isEmpty || !plan.mergeNotes.isEmpty {
             let historical = try document.fork(at: shadow.heads)
             let base = try historical.snapshot()
@@ -926,7 +937,8 @@ public struct BridgeStatus: Equatable, Sendable {
         // an open preview and must not exclude individual rejected deletes.
         approvedLists = approvedLists.filter { survivingLists.contains($0.key) }
         for id in survivingLists {
-            guard approved || approvedLists[id] != nil, var remaining = contents[id] else { continue }
+            guard (approved && !independentLists.contains(id)) || approvedLists[id] != nil,
+                var remaining = contents[id] else { continue }
             // Remove only rows the bridge successfully moved. A fresh fetch
             // here could accidentally approve concurrent edits made in Apple.
             for key in retry.movedFromLists[id] ?? [] { remaining.rows[key] = nil }
@@ -978,7 +990,12 @@ public struct BridgeStatus: Equatable, Sendable {
         var sharedDeletes = 0
         var deletesByDelay = [Duration: Int]()
         var deletingLists = Set<String>()
-        for key in requestedDeletes.intersection(retry.items) {
+        // Rows waiting for Restore or Apply won't run on a retry timer.
+        let heldDeletes = holdingClear ? heldPlan?.deleteTodos ?? [] : []
+        let newlyRejected = retry.rejectedDeletes.filter { shadow.confirmedClears?[$0] != nil }
+        var retryingDeletes = requestedDeletes.intersection(retry.items).subtracting(heldDeletes)
+        if Plan.needsApproval(for: newlyRejected.count) { retryingDeletes.subtract(newlyRejected) }
+        for key in retryingDeletes {
             guard let list = apple.todos[key]?.listId else { continue }
             // Shared calendars retry on every pass alongside each timer group.
             if !shadow.unlinking.contains(list) {
@@ -1024,7 +1041,6 @@ public struct BridgeStatus: Equatable, Sendable {
         }
         let healthy = retry.errors.isEmpty && pending == 0 && shadow.unlinking.isEmpty
         var committed = shadow
-        let newlyRejected = retry.rejectedDeletes.filter { shadow.confirmedClears?[$0] != nil }
         var remaining = failedClears.intersection(retry.items)
         if Plan.needsApproval(for: newlyRejected.count) {
             remaining.formUnion(newlyRejected)

@@ -1337,6 +1337,64 @@ import TodoModel
         #expect(fake.rows.count == 6)
     }
 
+    @Test func rejectUnrelatedShadowBeforeWriting() async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        let store = ShadowStore(url: file)
+        let bridge = try BridgeCoordinator(gateway: fake, document: TodoDocument(), store: store)
+        bridge.toggles["inbox"] = true
+        try await bridge.pass()
+        #expect(throws: BridgeError.self) {
+            _ = try BridgeCoordinator(gateway: fake, document: TodoDocument(), store: store)
+        }
+        #expect(fake.calendarDeleteAttempts == 0)
+    }
+
+    @Test(arguments: [0, 1]) func failedClearAllowsIndependentListChanges(size: Int) async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        fake.lists += [AppleList(id: "home", name: "Home"), AppleList(id: "extra", name: "Extra")]
+        fake.rows = (0..<(7 + size)).map { index in
+            let list = index < 6 ? "inbox" : (index == 6 ? "home" : "extra")
+            return AppleItem(identifier: String(index), item: TodoItem(title: "Task", listId: list))
+        }
+        let document = try TodoDocument()
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: .init(url: file))
+        let start = ContinuousClock.now
+        bridge.now = { start }
+        bridge.toggles = ["inbox": true, "home": true, "extra": true]
+        try await bridge.pass()
+        let inbox = try #require(bridge.documentList(for: "inbox"))
+        let home = try #require(bridge.documentList(for: "home"))
+        let extra = try #require(bridge.documentList(for: "extra"))
+        for index in 0..<6 { fake.rows[index].item.completed = true }
+        try await bridge.pass()
+        for item in try document.snapshot().todos.values where item.listId == inbox {
+            _ = try await bridge.clear(item) {
+                try document.edit { $0.todos[item.id] = nil }
+                return document.heads
+            }
+        }
+        fake.rejected = Set((0...6).map(String.init))
+        try await bridge.pass()
+        try await bridge.pass()
+        #expect(bridge.status.reviewingFailedClear)
+        try document.edit {
+            $0.lists[extra] = nil
+            $0.todos = $0.todos.filter { ![home, extra].contains($0.value.listId) }
+        }
+        bridge.toggles["home"] = false
+        try await bridge.pass()
+        #expect(!fake.lists.contains { $0.id == "extra" })
+        #expect(bridge.status.held == 6)
+        fake.rejected.remove("6")
+        bridge.now = { start.advanced(by: .seconds(10)) }
+        try await bridge.pass()
+        #expect(bridge.status.unlinkReview == nil)
+        #expect(!fake.rows.contains { $0.identifier == "6" })
+        #expect(bridge.status.held == 6)
+    }
+
     @Test func sharedRejectionsCountAlongsideDisconnectRetry() async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
