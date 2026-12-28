@@ -76,9 +76,10 @@ public enum Reconciler {
                         merged.listId = d.listId
                     } else if plan.target.lists[d.listId] == nil {
                         merged.listId = a.listId
-                    } else if let attempted = saving[id] {
-                        if attempted.listId == a.listId { merged.listId = d.listId }
-                        if attempted.listId == d.listId { merged.listId = a.listId }
+                    } else if saving[id]?.listId == a.listId {
+                        // The attempted destination alone cannot prove that
+                        // Apple received a move. Its old list may still be current.
+                        merged.listId = d.listId
                     } else if exported == nil, let saved {
                         // When both moved, keep the timestamp winner from choose.
                         if saved.listId == d.listId { merged.listId = a.listId }

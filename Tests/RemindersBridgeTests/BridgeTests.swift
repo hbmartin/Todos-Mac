@@ -3068,7 +3068,7 @@ extension BridgeTests {
 }
 
 extension BridgeTests {
-    @Test(arguments: ["legacy", "interrupted", "paired", "deleteApple", "deletePeer", "checkpoint", "gate", "moveChoice", "deferredMove", "deleteList"])
+    @Test(arguments: ["legacy", "interrupted", "paired", "deleteApple", "deletePeer", "checkpoint", "gate", "moveChoice", "uncommitted", "deferredMove", "deleteList"])
     func recoveryChoices(_ scenario: String) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
@@ -3080,7 +3080,7 @@ extension BridgeTests {
         var saved = Shadow(calendars: [list.id: "inbox"], identifiers: [id: "apple"])
         saved.journal = [id: original]
         if scenario == "paired" { saved.appleJournal = [id: original] }
-        if ["moveChoice", "deferredMove", "deleteList"].contains(scenario) {
+        if ["moveChoice", "uncommitted", "deferredMove", "deleteList"].contains(scenario) {
             saved.saving = [id: original]
             saved.journal = nil
             let work = TodoList(name: "Work")
@@ -3117,6 +3117,10 @@ extension BridgeTests {
         var apple = original
         apple.listId = "inbox"
         apple.updatedAt = Date().addingTimeInterval(90)
+        if scenario == "uncommitted" {
+            saved.journal = [id: original]
+            saved.saving = try document.snapshot().todos
+        }
         if scenario == "deferredMove" {
             apple.listId = "work"
             saved.saving?[id]?.listId = try #require(saved.calendars.first { $0.value == "work" }?.key)
@@ -3165,7 +3169,7 @@ extension BridgeTests {
             #expect(!bridge.status.healthy)
         }
         bridge.resolveRecovery(review, useApple: [.priority])
-        if ["gate", "deleteList", "moveChoice", "deferredMove"].contains(scenario) {
+        if ["gate", "deleteList", "moveChoice", "uncommitted", "deferredMove"].contains(scenario) {
             try await bridge.pass()
             if scenario == "gate" {
                 #expect(bridge.status.hasDeletionReview)
