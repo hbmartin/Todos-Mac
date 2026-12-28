@@ -3149,7 +3149,7 @@ extension BridgeTests {
 }
 
 extension BridgeTests {
-    @Test(arguments: ["newID", "badList", "peerOnly", "restore", "older", "unlink", "legacy", "interrupted", "paired", "deleteApple", "deletePeer", "checkpoint", "gate", "moveChoice", "uncommitted", "deferredMove", "deleteList"])
+    @Test(arguments: ["legacyDelete", "newID", "badList", "peerOnly", "restore", "older", "unlink", "legacy", "interrupted", "paired", "deleteApple", "deletePeer", "checkpoint", "gate", "moveChoice", "uncommitted", "deferredMove", "deleteList"])
     func recoveryChoices(_ scenario: String) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
@@ -3307,10 +3307,16 @@ extension BridgeTests {
         #expect(review.fields == [.priority, .due, .completion])
         #expect(bridge.status.deletionBlocked(id))
         #expect(fake.writes == 0)
-        if ["deleteApple", "deletePeer"].contains(scenario) {
+        if ["deleteApple", "deletePeer", "legacyDelete"].contains(scenario) {
+            if scenario == "legacyDelete" {
+                var early = try store.load()
+                early.heads = older.heads
+                early.choiceHeads = nil
+                try store.save(early)
+            }
             let restarted = try BridgeCoordinator(gateway: fake, document: document, store: store)
             #expect(restarted.status.deletionBlocked(id))
-            if scenario == "deleteApple" { fake.rows.removeAll() }
+            if scenario != "deletePeer" { fake.rows.removeAll() }
             else { try document.edit { $0.todos[id] = nil } }
             try await restarted.pass()
             #expect(restarted.status.recoveryReview == nil)

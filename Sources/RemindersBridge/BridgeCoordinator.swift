@@ -38,11 +38,16 @@ public struct Shadow: Codable {
     fileprivate mutating func validateChoices(in document: TodoDocument.Reader) throws {
         guard let awaitingChoice, !awaitingChoice.isEmpty else { return }
         var legacy: DocumentSnapshot?
+        var live: DocumentSnapshot?
         for id in awaitingChoice.keys {
             if let revision = choiceHeads?[id] {
                 if document.containsRevision(revision) { continue }
-            } else if document.containsRevision(heads) {
-                if legacy == nil { legacy = try document.fork(at: heads).snapshot() }
+            } else {
+                // A legacy review may have been saved before the checkpoint.
+                // The live row still establishes the document side.
+                if live == nil { live = try document.snapshot() }
+                if live?.todos[id] != nil { continue }
+                if legacy == nil, document.containsRevision(heads) { legacy = try document.fork(at: heads).snapshot() }
                 if legacy?.todos[id] != nil { continue }
             }
             self.awaitingChoice?[id] = nil
