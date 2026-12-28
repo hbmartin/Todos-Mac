@@ -67,15 +67,17 @@ if [ -f Config/Release.env ]; then . Config/Release.env; fi
 # Package macros and build tools run during the build. Keep secrets out of
 # their environment.
 sentry_token=${SENTRY_AUTH_TOKEN:-}
-github_token=${GH_TOKEN:-}
+github_token=${GH_TOKEN:-${GITHUB_TOKEN:-}}
 notary_key=${NOTARY_KEY:-}
-unset SENTRY_AUTH_TOKEN GH_TOKEN NOTARY_KEY
+export -n sentry_token github_token notary_key
+unset SENTRY_AUTH_TOKEN GH_TOKEN GITHUB_TOKEN NOTARY_KEY
 
 tag="v$version"
 commit=$(git rev-parse HEAD)
 build=$(git rev-list --count HEAD)
 out=build/release
 archive="$out/TodosSync.xcarchive"
+archive_commit="$archive/source-commit"
 app_name="Riso Todos.app"
 app="$out/signed/$app_name"
 entitlements=App/TodosSync.entitlements
@@ -115,6 +117,12 @@ else
     [ -z "$remote_tag" ] || die "$tag already exists"
 fi
 
+if ! $building; then
+    [ -d "$archive" ] || die "run with --build first"
+    # Different branches and amended commits can have the same build number.
+    cmp -s "$archive_commit" - <<<"$commit" || die "archive does not match HEAD. Run --build again"
+fi
+
 if $signing && ! $dry_run; then
     require APPLE_TEAM_ID SENTRY_ORG SENTRY_PROJECT
     [ -n "$sentry_token" ] || die "SENTRY_AUTH_TOKEN is not set"
@@ -127,7 +135,6 @@ if $signing && ! $dry_run; then
     identity=$(security find-identity -v -p codesigning |
         awk -v team="($APPLE_TEAM_ID)" '/"Developer ID Application: / && index($0, team) && !found { print $2; found = 1 }')
     [ -n "$identity" ] || die "no Developer ID Application certificate for team $APPLE_TEAM_ID in the keychain"
-    if ! $building; then [ -d "$archive" ] || die "run with --build first"; fi
 fi
 
 if $draft; then
@@ -161,6 +168,7 @@ if $building; then
         -archivePath "$archive" -derivedDataPath "$out/DerivedData" \
         -skipMacroValidation CODE_SIGNING_ALLOWED=NO \
         "MARKETING_VERSION=$version" "CURRENT_PROJECT_VERSION=$build" "SENTRY_DSN=$SENTRY_DSN"
+    printf '%s\n' "$commit" > "$archive_commit"
 fi
 
 step "Checking the archive"

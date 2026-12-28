@@ -20,10 +20,10 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: hbmartin/github-action-spm_version_updates@v3
+      - uses: hbmartin/github-action-spm_version_updates@bb7831b4a36f3d3f506e5798968fbd08de03df87 # v3.0.1
         with:
           package-manifest-paths: Package.swift
           # OpenSSL and automerge-repo-swift are pinned with exact:, which is skipped by default.
