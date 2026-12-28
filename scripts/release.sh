@@ -71,7 +71,7 @@ fi
 cd "$(dirname "$0")/.."
 
 load_env() {
-    local _env_file=$1 _env_line _env_key _env_value
+    local _env_file=$1 _env_line _env_key _env_value _env_quote _env_rest _env_cont
     local _env_re='^[A-Za-z_][A-Za-z0-9_]*$'
     while IFS= read -r _env_line || [ -n "$_env_line" ]; do
         _env_line=${_env_line%$'\r'}
@@ -92,15 +92,29 @@ load_env() {
         _env_key=${_env_key%"${_env_key##*[![:space:]]}"}
         [[ $_env_key =~ $_env_re ]] || die "invalid variable name in $_env_file: $_env_key"
         _env_value=${_env_value#"${_env_value%%[![:space:]]*}"}
-        _env_value=${_env_value%"${_env_value##*[![:space:]]}"}
         case "$_env_value" in
-            \"*\")
-                _env_value=${_env_value#\"}
-                _env_value=${_env_value%\"}
+            \"* | \'*)
+                _env_quote=${_env_value:0:1}
+                _env_value=${_env_value#?}
+                while [[ "$_env_value" != *"$_env_quote"* ]]; do
+                    IFS= read -r _env_cont || die "unterminated quote for $_env_key in $_env_file"
+                    _env_cont=${_env_cont%$'\r'}
+                    _env_value="${_env_value}"$'\n'"${_env_cont}"
+                done
+                _env_rest=${_env_value#*"$_env_quote"}
+                _env_value=${_env_value%%"$_env_quote"*}
+                _env_rest=${_env_rest#"${_env_rest%%[![:space:]]*}"}
+                case "$_env_rest" in
+                    "" | \#*) ;;
+                    *) die "unexpected trailing text for $_env_key in $_env_file" ;;
+                esac
                 ;;
-            \'*\')
-                _env_value=${_env_value#\'}
-                _env_value=${_env_value%\'}
+            *)
+                case "$_env_value" in
+                    \#*) _env_value="" ;;
+                    *) _env_value=${_env_value%%[[:space:]]\#*} ;;
+                esac
+                _env_value=${_env_value%"${_env_value##*[![:space:]]}"}
                 ;;
         esac
         # Never clobber an explicit environment setting with Config/Release.env.

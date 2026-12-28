@@ -351,6 +351,9 @@ private struct MenuContent: View {
             } ?? true
             if saved {
                 await host.stop()
+                if !ReportingPreference.allowed {
+                    try? FileManager.default.removeItem(at: ReportingPreference.storage)
+                }
             } else if !promptedForDrafts {
                 NSApp.activate()
                 let alert = NSAlert()

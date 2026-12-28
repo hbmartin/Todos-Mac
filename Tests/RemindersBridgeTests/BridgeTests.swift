@@ -3447,6 +3447,7 @@ extension BridgeTests {
             var moved = fake.rows[1].item
             moved.listId = "home"
             moved.externalID = "sib-ext"
+            moved.updatedAt = .distantPast
             fake.rows[1] = AppleItem(identifier: "sib-moved", item: moved)
         }
         bridge.toggles["inbox"] = false
@@ -3474,6 +3475,94 @@ extension BridgeTests {
             #expect(fake.rows.count == 2)
             #expect(fake.rows.contains { $0.identifier == "sib-moved" && $0.item.listId == "home" })
         }
+    }
+
+    @Test func discardUnavailableSourceDoesNotResurrectDeletedSibling() async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        fake.lists.append(AppleList(id: "work", name: "Work"))
+        let item = TodoItem(title: "Keep", listId: "work")
+        let deletedSibling = TodoItem(title: "Deleted before outage", listId: "work")
+        fake.rows = [
+            AppleItem(identifier: "a", item: item),
+            AppleItem(identifier: "sib", item: deletedSibling),
+        ]
+        let document = try TodoDocument()
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: .init(url: file))
+        bridge.toggles = ["inbox": true, "work": true]
+        try await bridge.pass()
+        let work = try #require(bridge.documentList(for: "work"))
+        let inbox = try #require(bridge.documentList(for: "inbox"))
+        bridge.shadow.recoveredItems = Set(bridge.shadow.snapshot.todos.keys)
+        bridge.shadow.recoveryHeads = document.heads
+        bridge.shadow.snapshot = DocumentSnapshot()
+        fake.lists[0].writable = false
+        fake.rejected = [item.id]
+        try document.edit {
+            $0.todos[item.id]?.listId = inbox
+            $0.unlink(work)
+        }
+        // Delete the sibling in Apple Reminders before the source calendar goes unavailable.
+        fake.rows.removeAll { $0.identifier == "sib" }
+        fake.lists.removeAll { $0.id == "work" }
+        bridge.toggles["inbox"] = false
+        try await bridge.pass()
+        let approval = try #require(bridge.status.unlinkReview)
+        bridge.approvedUnlink = approval
+        await #expect(throws: BridgeError.self) { try await bridge.pass() }
+        #expect(bridge.shadow.unlinking.isEmpty)
+        // When Work returns, the deleted sibling must stay absent instead of being recreated.
+        fake.lists.append(AppleList(id: "work", name: "Work"))
+        try await bridge.pass()
+        #expect(fake.rows.map(\.identifier) == ["a"])
+        #expect(try document.snapshot().todos[deletedSibling.id] == nil)
+        #expect(try document.snapshot().todos[item.id]?.listId == work)
+    }
+
+    @Test func ambiguousKeptMovePreservesDocumentRowUntilResolved() async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        fake.lists = [AppleList(id: "work", name: "Work")]
+        let document = try TodoDocument()
+        let store = ShadowStore(url: file)
+        let work = TodoList(name: "Work")
+        var item = TodoItem(title: "Keep me", listId: work.id)
+        item.externalID = "dup-ext"
+        try document.edit {
+            $0.lists[work.id] = work
+            $0.todos[item.id] = item
+        }
+        var saved = Shadow(calendars: [work.id: "work"], identifiers: [item.id: "gone"])
+        saved.heads = document.heads
+        saved.snapshot.lists[work.id] = work
+        saved.keptMoves = [item.id]
+        saved.awaitingChoice = [item.id: item]
+        saved.choiceHeads = [item.id: document.heads]
+        try store.save(saved)
+        var first = item
+        first.listId = "work"
+        first.id = newID()
+        var second = item
+        second.listId = "work"
+        second.id = newID()
+        fake.rows = [
+            AppleItem(identifier: "dup-1", item: first),
+            AppleItem(identifier: "dup-2", item: second),
+        ]
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        try await bridge.pass()
+        #expect(!bridge.status.healthy)
+        #expect(try document.snapshot().todos[item.id]?.title == "Keep me")
+        #expect(fake.rows.count == 2)
+        #expect(bridge.shadow.keptMoves?.contains(item.id) == true)
+        #expect(bridge.shadow.awaitingChoice?[item.id] != nil)
+        // Once the duplicate is removed in Apple, the kept row matches uniquely.
+        fake.rows.removeLast()
+        try await bridge.pass()
+        #expect(bridge.status.healthy)
+        #expect(bridge.shadow.keptMoves == nil)
+        #expect(try document.snapshot().todos[item.id]?.title == "Keep me")
+        #expect(fake.rows.map(\.identifier) == ["dup-1"])
     }
 
     @Test func restoreListPreservesCompletedJournalItemWithoutChoice() async throws {

@@ -796,9 +796,17 @@ public struct BridgeStatus: Equatable, Sendable {
             where siblings[row.id] == nil && restoredSources.contains(row.listId) {
                 sourceCandidates[row.id] = row
             }
+            var unavailableBaselines = [String: TodoItem]()
             for row in sourceCandidates.values where unavailableSources.contains(row.listId) {
                 siblings[row.id] = row
+                if shadow.snapshot.todos[row.id] == nil,
+                    shadow.journal?[row.id] == nil,
+                    shadow.awaitingChoice?[row.id] == nil
+                {
+                    unavailableBaselines[row.id] = row
+                }
             }
+            var restoredListOverrides = [String: String]()
             if !availableSources.isEmpty {
                 let survivingCalendars = Set(shadow.calendars.compactMap { listID, calendar in
                     listID != id && availableCalendars.contains(calendar) ? calendar : nil
@@ -808,7 +816,8 @@ public struct BridgeStatus: Equatable, Sendable {
                     schedule()
                     continue
                 }
-                let liveIDs = Set(live.map(\.identifier))
+                let liveByID = Dictionary(live.map { ($0.identifier, $0) }, uniquingKeysWith: { first, _ in first })
+                let listForCalendar = Dictionary(shadow.calendars.map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
                 let occurrences = Dictionary(grouping: live, by: { $0.item.externalID })
                 let candidateRows = sourceCandidates.values.filter { availableSources.contains($0.listId) }
                 func knownExternalID(for row: TodoItem) -> String? {
@@ -825,12 +834,22 @@ public struct BridgeStatus: Equatable, Sendable {
                     }
                 }
                 for row in candidateRows {
-                    if let identifier = shadow.identifiers[row.id], liveIDs.contains(identifier) {
-                        siblings[row.id] = row
+                    let matched: AppleItem?
+                    if let identifier = shadow.identifiers[row.id], let found = liveByID[identifier] {
+                        matched = found
                     } else if let external = knownExternalID(for: row),
                         externalCounts[external] == 1, occurrences[external]?.count == 1
                     {
-                        siblings[row.id] = row
+                        matched = occurrences[external]?.first
+                    } else {
+                        matched = nil
+                    }
+                    guard let matched else { continue }
+                    siblings[row.id] = row
+                    if let liveList = listForCalendar[matched.item.listId],
+                        liveList != row.listId, remote.lists[liveList] != nil
+                    {
+                        restoredListOverrides[row.id] = liveList
                     }
                 }
             }
@@ -852,7 +871,11 @@ public struct BridgeStatus: Equatable, Sendable {
                                 // would turn it into individual Apple reminder deletions.
                                 for sibling in siblings.values
                                 where sibling.listId == original && snapshot.todos[sibling.id] == nil {
-                                    snapshot.todos[sibling.id] = sibling
+                                    var restored = sibling
+                                    if let liveList = restoredListOverrides[sibling.id], snapshot.lists[liveList] != nil {
+                                        restored.listId = liveList
+                                    }
+                                    snapshot.todos[sibling.id] = restored
                                 }
                             }
                             snapshot.todos[key]?.listId = original
@@ -879,9 +902,15 @@ public struct BridgeStatus: Equatable, Sendable {
                 shadow.forgetRecovery(key)
                 shadow.identifiers[key] = nil
             }
+            // Record a merge baseline for unavailable-source checkpoint rows so
+            // any reminder already deleted in Apple isn't recreated on return.
+            for (key, baseline) in unavailableBaselines where remaining.todos[key] != nil {
+                shadow.snapshot.todos[key] = baseline
+                shadow.recoveredItems?.remove(key)
+            }
             if shadow.recoveryHeads != nil {
                 let restoredRecovery = siblings.values.compactMap { sibling -> String? in
-                    guard restoredSources.contains(sibling.listId),
+                    guard availableSources.contains(sibling.listId),
                         remaining.todos[sibling.id] != nil,
                         shadow.snapshot.todos[sibling.id] == nil,
                         shadow.journal?[sibling.id] == nil else { return nil }
@@ -1154,7 +1183,6 @@ public struct BridgeStatus: Equatable, Sendable {
             return (shadow.journal?[id] ?? recoveryBase.todos[id])?.listId == list
         }
         var disconnectExports = [String: TodoItem]()
-        var ambiguousExternal = Set<String>()
         for value in reminders {
             guard let list = shadow.calendars.first(where: { $0.value == value.item.listId })?.key else {
                 throw BridgeError.incompleteSnapshot
@@ -1174,8 +1202,10 @@ public struct BridgeStatus: Equatable, Sendable {
             } else if key == nil, let external = item.externalID, let candidates = externalIDs[external],
                 candidates.count > 1 || (occurrences[external]?.count ?? 0) > 1
             {
-                for (_, candidate) in candidates where shadow.keptMoves?.contains(candidate) == true {
-                    ambiguousExternal.insert(candidate)
+                let keptMatches = candidates.map(\.1).filter { shadow.keptMoves?.contains($0) == true }
+                if !keptMatches.isEmpty {
+                    ambiguous.formUnion(keptMatches)
+                    continue
                 }
             }
             if let match = key, recoveringIDs.contains(match), !canMatch(match, in: list) {
@@ -1235,15 +1265,19 @@ public struct BridgeStatus: Equatable, Sendable {
         }
         // A kept reminder can already be in its shared destination, even
         // under a new identifier. Only release it after both matches failed.
-        for id in shadow.keptMoves ?? []
-        where apple.todos[id] == nil && !ambiguous.contains(id) && !ambiguousExternal.contains(id) {
+        var remainingKept = Set<String>()
+        for id in shadow.keptMoves ?? [] where apple.todos[id] == nil {
+            if ambiguous.contains(id) {
+                remainingKept.insert(id)
+                continue
+            }
             if let identifier = ids[id], currentIDs.contains(identifier) { continue }
             shadow.forgetRecovery(id)
             shadow.identifiers[id] = nil
             ids[id] = nil
             held[id] = nil
         }
-        shadow.keptMoves = nil
+        shadow.keptMoves = remainingKept.isEmpty ? nil : remainingKept
         shadow.heldMoves = held.isEmpty ? nil : held
         var planningBase = shadow.snapshot
         // Freeze imports for disconnecting lists. If both sides changed a row,
@@ -1279,7 +1313,7 @@ public struct BridgeStatus: Equatable, Sendable {
                 }
             }
         }
-        for (id, row) in shadow.awaitingChoice ?? [:] where held[id] == nil &&
+        for (id, row) in shadow.awaitingChoice ?? [:] where held[id] == nil && !ambiguous.contains(id) &&
             (remote.todos[id] == nil || apple.todos[id] == nil) {
             planningBase.todos[id] = row
         }
@@ -1695,7 +1729,9 @@ public struct BridgeStatus: Equatable, Sendable {
         shadow.linked = shadow.linked.filter { shadow.snapshot.lists[$0.key] != nil }
         // Unconfirmed creates remain document-only. Treating them as synced
         // would turn their absence in EventKit into a deletion on the next pass.
-        shadow.snapshot.todos = shadow.snapshot.todos.filter { imported[$0.key] != nil && held[$0.key] == nil && !deferredFields.contains($0.key) }
+        shadow.snapshot.todos = shadow.snapshot.todos.filter {
+            imported[$0.key] != nil && held[$0.key] == nil && !deferredFields.contains($0.key) && !retry.ambiguous.contains($0.key)
+        }
         shadow.snapshot.lists = shadow.snapshot.lists.filter { shadow.calendars[$0.key] != nil }
         shadow.pending = shadow.pending.filter { plan.target.todos[$0.key] != nil && imported[$0.key] == nil }
         shadow.pendingLists = shadow.pendingLists.filter {
@@ -1782,8 +1818,9 @@ public struct BridgeStatus: Equatable, Sendable {
         let healthy = deferredFields.isEmpty && retry.errors.isEmpty && pending == 0 && shadow.unlinking.isEmpty && held.isEmpty
         var committed = shadow
         committed.publication = nil
-        committed.choiceHeads = shadow.choiceHeads?.filter { deferredFields.contains($0.key) }
-        committed.awaitingChoice = shadow.awaitingChoice?.filter { deferredFields.contains($0.key) }
+        let keepChoice = deferredFields.union(retry.ambiguous)
+        committed.choiceHeads = shadow.choiceHeads?.filter { keepChoice.contains($0.key) }
+        committed.awaitingChoice = shadow.awaitingChoice?.filter { keepChoice.contains($0.key) }
         committed.journal = shadow.journal?.filter { id, _ in
             remote.todos[id] != nil && committed.snapshot.todos[id] == nil
         }

@@ -668,6 +668,7 @@ enum KeychainEvent: Sendable {
                 }
             } catch {
                 guard !Task.isCancelled else { return }
+                if !(error is SigningFailure) { recordFailure(error) }
                 pendingAuthorization = .init(certificate: certificate, tag: configuration.tag)
                 startupError = SigningFailure.denied
                 return
@@ -679,6 +680,7 @@ enum KeychainEvent: Sendable {
             identity = try await configuration.loadIdentity(allowCreation: allowCreation)
         } catch {
             guard !Task.isCancelled else { return }
+            if !(error is SigningFailure) { recordFailure(error) }
             if listener == nil {
                 startupError = error as? SigningFailure ?? SigningFailure.denied
                 if case SigningFailure.missing = error {

@@ -558,6 +558,18 @@ extension LoopbackTests {
         #expect(await denied.drainFailures().isEmpty)
         await denied.stop()
 
+        // Unexpected startup errors are still queued even when UI maps them to SigningFailure.denied.
+        let unexpected = try await RepoHost(
+            directory: directory, ephemeral: true, preferredPort: 0,
+            identityTag: Data("test".utf8),
+            verifyStartup: { _ in throw LANError.identity }
+        )
+        #expect(await unexpected.failure as? SigningFailure == .denied)
+        let unexpectedErrors = await unexpected.drainFailures()
+        #expect(unexpectedErrors.count == 1)
+        #expect(unexpectedErrors.first as? LANError == .identity)
+        await unexpected.stop()
+
         // A broken pairing store set during init still queues once for reporting.
         try Data("{".utf8).write(to: directory.appendingPathComponent("devices.json"))
         let broken = try await RepoHost(directory: directory, ephemeral: true, preferredPort: 0)
