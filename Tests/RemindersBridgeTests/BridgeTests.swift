@@ -2648,7 +2648,7 @@ extension BridgeTests {
 }
 
 extension BridgeTests {
-    @Test(arguments: ["return", "external", "unlink", "discard", "deleted", "publish", "export", "repeat", "recover", "relink"])
+    @Test(arguments: ["return", "external", "unlink", "discard", "deleted", "privateReturn", "blocked", "publish", "export", "repeat", "recover", "relink"])
     func interruptedJournal(scenario: String) async throws {
         let checkpoint = file.appendingPathExtension("checkpoint")
         defer {
@@ -2708,10 +2708,27 @@ extension BridgeTests {
             fake.rows[0].item.listId = "private"
             try await bridge.pass()
             #expect(try store.load().ambiguousCreates == nil)
-            if scenario == "discard" || scenario == "deleted" {
+            if scenario == "blocked" {
+                try document.edit { $0.todos[item.id]?.title = "Unsaved" }
+                bridge.shadow.calendars[newID()] = "unavailable"
+                bridge.toggle("inbox", enabled: false)
+                await #expect(throws: BridgeError.self) { try await bridge.pass() }
+                let review = try #require(bridge.status.unlinkReview)
+                #expect(review.edits == ["Edit · Unsaved"])
+                bridge.discardAndUnlink(review)
+                await #expect(throws: BridgeError.self) { try await bridge.pass() }
+                #expect(bridge.status.disconnecting.isEmpty)
+                #expect(fake.rows[0].item.title == "Original")
+                return
+            }
+            if ["discard", "deleted", "privateReturn"].contains(scenario) {
                 let other = TodoItem(title: "Ordinary", listId: list.id)
                 try document.edit {
                     $0.todos[item.id]?.title = "Unsaved"
+                    $0.todos[item.id]?.priority = .high
+                    $0.todos[item.id]?.due = DueDate(rawValue: "2027-03-10")
+                    $0.todos[item.id]?.completed = true
+                    $0.todos[item.id]?.completedAt = Date(timeIntervalSince1970: 1000)
                     $0.todos[other.id] = other
                 }
                 bridge.toggle("inbox", enabled: false)
@@ -2737,13 +2754,30 @@ extension BridgeTests {
                     return
                 }
                 fake.rows[0].item.listId = "inbox"
+                fake.rows[0].item.updatedAt = Date().addingTimeInterval(60)
+                if scenario == "privateReturn" {
+                    fake.rows[0].item.notes = "Private"
+                    bridge.toggle("inbox", enabled: false)
+                    try await bridge.pass()
+                    try await bridge.pass()
+                    #expect(bridge.status.unlinkReview?.edits == ["Edit · Unsaved"])
+                    #expect(fake.rows[0].item.title == "Original")
+                    #expect(fake.rows[0].item.notes == "Private")
+                    #expect(try document.snapshot().todos[item.id]?.notes == "")
+                    return
+                }
                 bridge.toggle("inbox", enabled: false)
                 try await bridge.pass()
                 try await bridge.pass()
                 #expect(bridge.status.unlinkReview == nil)
                 #expect(bridge.status.disconnecting.isEmpty)
                 #expect(fake.rows.count == 2)
-                #expect(fake.rows.first { $0.identifier == "apple" }?.item.title == "Unsaved")
+                let returned = try #require(fake.rows.first { $0.identifier == "apple" }?.item)
+                #expect(returned.title == "Unsaved")
+                #expect(returned.priority == .high)
+                #expect(returned.due?.rawValue == "2027-03-10")
+                #expect(returned.completed)
+                #expect(returned.completedAt == Date(timeIntervalSince1970: 1000))
                 #expect(try document.snapshot().lists.isEmpty)
                 return
             }
