@@ -102,7 +102,8 @@ public enum CheckpointHistory {
 
     public static func restoredCheckpoint(in directory: URL, id: String, legacy: URL?) throws -> Data? {
         guard parsedID(id) != nil, let stored = try? repository(id, in: directory),
-            !stored.keys(obj: .ROOT).isEmpty else { return nil }
+            !stored.keys(obj: .ROOT).isEmpty,
+            (try? TodoDocument(stored).snapshot()) != nil else { return nil }
         // Neither side wins a divergent history. Keep strict descendants
         // on the normal refresh path, which also restores their side files.
         if let legacy, let source = try? Document(Data(contentsOf: legacy)),

@@ -241,7 +241,7 @@ import TodoModel
         #expect(files.fileExists(atPath: local.appending(path: "menu-drafts.json").path) == (scenario != "submitted"))
     }
 
-    @Test(arguments: ["local", "dangling", "diverged", "missingSource", "badShadow", "interrupted"]) func preferNewerRepository(scenario: String) throws {
+    @Test(arguments: ["local", "dangling", "diverged", "missingSource", "badShadow", "interrupted", "badSchema"]) func preferNewerRepository(scenario: String) throws {
         let files = FileManager.default
         let root = files.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? files.removeItem(at: root) }
@@ -271,6 +271,11 @@ import TodoModel
         case "diverged":
             try other.edit { $0.lists[additional.id] = additional }
             try other.raw.save().write(to: source)
+        case "badSchema":
+            try document.raw.save().write(to: source)
+            try Data(id.utf8).write(to: legacy.appending(path: "document-id"))
+            try document.raw.put(obj: .ROOT, key: "schemaVersion", value: .Int(999))
+            try document.raw.save().write(to: local.appending(path: id))
         case "missingSource": try files.removeItem(at: source)
         case "badShadow": try Data([1]).write(to: mapping)
         case "interrupted": try files.createDirectory(at: mapping, withIntermediateDirectories: false)

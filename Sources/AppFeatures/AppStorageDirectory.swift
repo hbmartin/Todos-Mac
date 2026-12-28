@@ -306,7 +306,7 @@ public struct AppStorageDirectory: Sendable {
             // A strict descendant shares the local document's history. A
             // missing legacy shadow must not turn linked lists into new ones.
             let shadow = directory.appending(path: "shadow.json")
-            if sourceAhead {
+            if sourceAhead || (!hasLocal && currentID != nil && CheckpointHistory.isEmpty(sourceCheckpoint) == false) {
                 let mapping = sourceEntries.first { $0.lastPathComponent == shadow.lastPathComponent } ?? shadow
                 sourceEntries.removeAll { $0.lastPathComponent == shadow.lastPathComponent }
                 try Shadow.recover(from: mapping, checkpoint: sourceCheckpoint, into: staging.appending(path: "shadow.json"))
