@@ -744,17 +744,8 @@ public struct BridgeStatus: Equatable, Sendable {
             defer { publishingUnlink = nil }
             try await publish(branch, heads)
             unlinkRetries[id] = nil
-            // The shared copy now has an independent lifetime. An identifier
-            // from the private source must never move that Apple row back.
-            for key in affected where keepsSharedCopy(key) {
-                shadow.identifiers[key] = nil
-                shadow.heldMoves?[key] = nil
-                shadow.journal?[key] = nil
-                shadow.appleJournal?[key] = nil
-                shadow.saving?[key] = nil
-                shadow.awaitingChoice?[key] = nil
-                shadow.recoveredItems?.remove(key)
-            }
+            // Keep unsnapshotted identifiers until the next fetch. Apple
+            // may already have committed the move to the surviving list.
             for item in shadow.snapshot.todos.values where item.listId == id {
                 shadow.identifiers[item.id] = nil
             }

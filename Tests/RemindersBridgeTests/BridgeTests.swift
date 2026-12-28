@@ -2896,7 +2896,7 @@ extension BridgeTests {
 }
 
 extension BridgeTests {
-    @Test(arguments: ["savedPrivateMove", "pendingRetry", "savingRetry", "deleteRetry", "outage", "ordinary", "move", "privateMove", "returnedMove", "deletedMove", "deletedRecoveredMove", "recovered", "private", "normalized", "retryNormalized", "restart", "neverHeld", "invalidDue"])
+    @Test(arguments: ["committedMove", "savedPrivateMove", "pendingRetry", "savingRetry", "deleteRetry", "outage", "ordinary", "move", "privateMove", "returnedMove", "deletedMove", "deletedRecoveredMove", "recovered", "private", "normalized", "retryNormalized", "restart", "neverHeld", "invalidDue"])
     func disconnectRecovery(_ scenario: String) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
@@ -2964,7 +2964,22 @@ extension BridgeTests {
             } else {
                 $0.todos[id]?.priority = .high
             }
-            if ["move", "privateMove", "savedPrivateMove", "returnedMove", "deletedMove", "deletedRecoveredMove"].contains(scenario) { $0.todos[id]?.listId = work.id }
+            if ["committedMove", "move", "privateMove", "savedPrivateMove", "returnedMove", "deletedMove", "deletedRecoveredMove"].contains(scenario) { $0.todos[id]?.listId = work.id }
+        }
+        if scenario == "committedMove" {
+            fake.lists[0].writable = false
+            fake.lists.append(AppleList(id: "work", name: "Work"))
+            fake.rows[0].item.listId = "work"
+            fake.rows[0].item.id = newID()
+            bridge.toggle("inbox", enabled: false)
+            try await bridge.pass()
+            let review = try #require(bridge.status.unlinkReview)
+            bridge.discardAndUnlink(review)
+            try await bridge.pass()
+            try await bridge.pass()
+            #expect(fake.rows.map(\.identifier) == ["apple"])
+            #expect(try document.snapshot().todos.keys.sorted() == [id])
+            return
         }
         if scenario == "returnedMove" {
             fake.lists.append(AppleList(id: "work", name: "Work"))
