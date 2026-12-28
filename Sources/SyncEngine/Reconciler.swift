@@ -16,7 +16,8 @@ public enum Reconciler {
     public static func plan(
         shadow: DocumentSnapshot, apple: DocumentSnapshot,
         document: DocumentSnapshot, linked: [String: Date],
-        listSizes: [String: Int] = [:]
+        listSizes: [String: Int] = [:], recoveredItems: Set<String> = [],
+        recoveryBase: DocumentSnapshot? = nil
     ) -> Plan {
         var plan = Plan()
         for id in Set(apple.lists.keys).union(document.lists.keys) {
@@ -69,11 +70,21 @@ public enum Reconciler {
                     } else if a.notes != base.notes && a.notes != d.notes {
                         plan.mergeNotes.insert(id)
                     }
-                } else {
-                    // A recovered external ID can identify the same reminder
-                    // without a common text revision for a three-way merge.
-                    merged.title = choose(\.title)
-                    merged.notes = choose(\.notes)
+                } else if recoveredItems.contains(id) {
+                    // A change to another field must not undo a move. The
+                    // review revision is evidence of local edits only.
+                    let original = recoveryBase?.todos[id]
+                    let moved = original.map { $0.listId != d.listId } ?? false
+                    // Compare against the saved revision so edits made
+                    // during review cannot change the winner for other fields.
+                    let appleNewer = a.updatedAt > (original?.updatedAt ?? d.updatedAt)
+                    if a.listId != d.listId {
+                        merged.listId = moved || (original != nil && !appleNewer) ? d.listId : a.listId
+                    }
+                    if appleNewer {
+                        if original == nil || original?.title == d.title { merged.title = a.title }
+                        if original == nil || original?.notes == d.notes { merged.notes = a.notes }
+                    }
                 }
                 if !merged.sameFields(as: d) || plan.mergeTitles.contains(id) || plan.mergeNotes.contains(id) {
                     merged.updatedAt = max(a.updatedAt, d.updatedAt)

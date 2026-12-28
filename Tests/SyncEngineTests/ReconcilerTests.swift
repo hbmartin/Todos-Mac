@@ -45,6 +45,17 @@ struct ReconcilerTests {
         #expect(!edited.todos["a"]!.sameFields(as: original.todos["a"]!))
     }
 
+    @Test func interruptedCreateKeepsPhoneText() {
+        var apple = base
+        apple.todos["a"]?.updatedAt = list.createdAt.addingTimeInterval(60)
+        var phone = base
+        phone.todos["a"]?.title = "Soy milk"
+        phone.todos["a"]?.notes = "1L"
+        let plan = Reconciler.plan(shadow: .init(), apple: apple, document: phone, linked: [:])
+        #expect(plan.target.todos["a"]?.title == "Soy milk")
+        #expect(plan.target.todos["a"]?.notes == "1L")
+    }
+
     @Test func conflicts() {
         var apple = base
         var doc = base

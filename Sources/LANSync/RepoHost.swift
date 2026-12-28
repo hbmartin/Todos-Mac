@@ -100,14 +100,22 @@ public enum CheckpointHistory {
         return try Document(data)
     }
 
-    public static func restoreCheckpoint(in directory: URL, id: String) throws {
-        guard parsedID(id) != nil else { return }
-        let checkpoint = directory.appending(path: "checkpoint")
-        guard !FileManager.default.fileExists(atPath: checkpoint.path),
-            let stored = try? repository(id, in: directory),
+    public static func restoredCheckpoint(in directory: URL, id: String, legacy: URL?) throws -> Data? {
+        guard parsedID(id) != nil, let stored = try? repository(id, in: directory),
             !stored.keys(obj: .ROOT).isEmpty,
-            (try? TodoDocument(stored).snapshot()) != nil else { return }
-        try stored.save().write(to: checkpoint, options: .atomic)
+            (try? TodoDocument(stored).snapshot()) != nil else { return nil }
+        // Neither side wins a divergent history. Keep strict descendants
+        // on the normal refresh path, which also restores their side files.
+        if let legacy, let source = try? Document(Data(contentsOf: legacy)),
+            (try? TodoDocument(source).snapshot()) != nil {
+            let local = Set(stored.getHistory())
+            let previous = Set(source.getHistory())
+            if !local.isDisjoint(with: previous), !local.isSubset(of: previous), !previous.isSubset(of: local) {
+                try stored.merge(other: source)
+            }
+        }
+        _ = try TodoDocument(stored).snapshot()
+        return stored.save()
     }
 
     public static func repositoryID(in directory: URL) throws -> String? {

@@ -23,12 +23,17 @@ public struct Shadow: Codable {
     var confirmedClears: [String: TodoItem]?
     var rejectedClears: Set<String>?
     var recoveredItems: Set<String>?
+    var recoveryHeads: Data?
     var requiresRelinking: Bool?
 
     private var hasSnapshot: Bool { !snapshot.lists.isEmpty || !snapshot.todos.isEmpty }
 
+    fileprivate var hasMappings: Bool {
+        hasSnapshot || !calendars.isEmpty || !pendingLists.isEmpty || !identifiers.isEmpty || !pending.isEmpty
+    }
+
     fileprivate func isCompatible(with document: TodoDocument.Reader) -> Bool {
-        (!hasSnapshot && heads.isEmpty) || document.containsRevision(heads)
+        !hasMappings || (!hasSnapshot && heads.isEmpty) || document.containsRevision(heads)
     }
 
     // A missing list may have been disconnected in the older app. Its
@@ -38,10 +43,11 @@ public struct Shadow: Codable {
         let current = try document.snapshot()
         guard var shadow = try? ShadowStore(url: file).load(),
             shadow.isCompatible(with: document.reader),
-            shadow.hasSnapshot || current.lists.keys.allSatisfy({ shadow.calendars[$0] != nil || shadow.pendingLists[$0] != nil }) else {
-            if !current.lists.isEmpty {
-                try ShadowStore(url: destination).save(Shadow(requiresRelinking: true))
-            }
+            current.lists.keys.allSatisfy({ shadow.calendars[$0] != nil || shadow.pendingLists[$0] != nil }) else {
+            if current.lists.isEmpty && file != destination { return }
+            let replacement = current.lists.isEmpty
+                ? Shadow() : Shadow(recoveryHeads: document.heads, requiresRelinking: true)
+            try ShadowStore(url: destination).save(replacement)
             return
         }
         let lists = Set(current.lists.keys)
@@ -61,6 +67,7 @@ public struct Shadow: Codable {
         shadow.confirmedClears = shadow.confirmedClears?.filter { lists.contains($0.value.listId) }
         shadow.rejectedClears = shadow.rejectedClears?.filter { shadow.snapshot.todos[$0] != nil }
         shadow.recoveredItems = Set(current.todos.keys).subtracting(shadow.snapshot.todos.keys)
+        shadow.recoveryHeads = document.heads
         try ShadowStore(url: destination).save(shadow)
     }
 }
@@ -96,16 +103,26 @@ public enum ListDestination: Hashable, Sendable {
 public struct RelinkReview: Equatable, Sendable {
     public let lists: [TodoList]
     public let calendars: [AppleList]
+    private let populated: Set<String>
 
     init(snapshot: DocumentSnapshot, calendars: [AppleList]) {
         lists = snapshot.lists.values.sorted { ($0.name, $0.id) < ($1.name, $1.id) }
+        populated = Set(snapshot.todos.values.map(\.listId))
         self.calendars = calendars.sorted { ($0.name, $0.id) < ($1.name, $1.id) }
+    }
+
+    public func canLink(_ list: TodoList, to calendar: AppleList) -> Bool {
+        calendar.writable || (calendar.name == list.name && !populated.contains(list.id))
     }
 
     public func accepts(_ choices: [String: ListDestination]) -> Bool {
         guard Set(choices.keys) == Set(lists.map(\.id)) else { return false }
         var available = Set(calendars.map(\.id))
-        for case .existing(let id) in choices.values where available.remove(id) == nil { return false }
+        for list in lists {
+            guard case .existing(let id) = choices[list.id] else { continue }
+            guard available.remove(id) != nil, let calendar = calendars.first(where: { $0.id == id }),
+                canLink(list, to: calendar) else { return false }
+        }
         return true
     }
 }
@@ -128,6 +145,8 @@ public struct BridgeStatus: Equatable, Sendable {
     public var enabled: Set<String> = []
     public var disconnecting: [String: String] = [:]
     public var requiresRelinking = false
+    public fileprivate(set) var recoveringItems = false
+    public var deletionBlocked: Bool { requiresRelinking || recoveringItems }
     public fileprivate(set) var relinkReview: RelinkReview?
     public var unlinkReview: UnlinkReview?
     public var held = 0
@@ -231,6 +250,7 @@ public struct BridgeStatus: Equatable, Sendable {
         self.store = store
         self.publish = publish
         shadow = try store.load()
+        if !shadow.hasMappings { shadow.heads = Data() }
         // Earlier upgrades archived the rejected record without leaving a
         // review flag. Catch these before the first sync can create calendars.
         if !FileManager.default.fileExists(atPath: store.url.path),
@@ -238,10 +258,14 @@ public struct BridgeStatus: Equatable, Sendable {
             try FileManager.default.contentsOfDirectory(atPath: store.url.deletingLastPathComponent().path)
                 .contains(where: { $0.hasPrefix("Previous-") && UUID(uuidString: String($0.dropFirst(9))) != nil }) {
             shadow.requiresRelinking = true
+        }
+        if shadow.requiresRelinking == true && shadow.recoveryHeads == nil {
+            shadow.recoveryHeads = try document.fork().heads
             // A missing marker triggers this check again on the next launch.
             try? store.save(shadow)
         }
         status.requiresRelinking = shadow.requiresRelinking == true
+        status.recoveringItems = shadow.recoveredItems != nil
         // A shadow from a different document makes every missing list look
         // like a peer deletion. Refuse it before enabling any EventKit writes.
         incompatibleShadow = !shadow.isCompatible(with: document)
@@ -311,7 +335,8 @@ public struct BridgeStatus: Equatable, Sendable {
         guard shadow.requiresRelinking == true, status.relinkReview == review,
             gateway.authorized, review.accepts(choices) else { return }
         let snapshot = try document.snapshot()
-        guard try RelinkReview(snapshot: snapshot, calendars: gateway.calendars()) == review else {
+        let current = try RelinkReview(snapshot: snapshot, calendars: gateway.calendars())
+        guard current.lists == review.lists, current.calendars == review.calendars, current.accepts(choices) else {
             schedule()
             return
         }
@@ -325,8 +350,10 @@ public struct BridgeStatus: Equatable, Sendable {
             }
         }
         next.recoveredItems = Set(snapshot.todos.keys)
+        next.recoveryHeads = shadow.recoveryHeads
         try store.save(next)
         shadow = next
+        status.recoveringItems = true
         status.requiresRelinking = false
         status.relinkReview = nil
         updateSharing()
@@ -376,7 +403,7 @@ public struct BridgeStatus: Equatable, Sendable {
     // A document revision may wake reconciliation before its edit returns.
     // Register consent only after the edit commits, including during Quit.
     public func clear(_ item: TodoItem, edit: () async throws -> Data) async throws -> Data {
-        guard shadow.requiresRelinking != true else { throw CocoaError(.userCancelled) }
+        guard !status.deletionBlocked else { throw CocoaError(.userCancelled) }
         if incompatibleShadow { return try await edit() }
         clearing += 1
         defer { clearing -= 1 }
@@ -706,7 +733,10 @@ public struct BridgeStatus: Equatable, Sendable {
             return
         }
         var sizes = [String: Int]()
-        var ids = shadow.identifiers
+        let currentIDs = Set(reminders.map(\.identifier))
+        var ids = shadow.identifiers.filter { id, identifier in
+            shadow.snapshot.todos[id] != nil || currentIDs.contains(identifier)
+        }
         let inverse = Dictionary(grouping: ids.keys, by: { ids[$0]! })
         // Quarantine ambiguous interrupted creates without blocking other rows.
         var ambiguous = Set<String>()
@@ -736,7 +766,10 @@ public struct BridgeStatus: Equatable, Sendable {
             grouping: knownItems.values.compactMap { item in
                 item.externalID.map { ($0, item.id) }
             }, by: { $0.0 })
-        let currentIDs = Set(reminders.map(\.identifier))
+        func canMatch(_ id: String, in list: String) -> Bool {
+            guard let original = knownItems[id]?.listId, original != list else { return true }
+            return !shadow.unlinking.contains(original) && !shadow.unlinking.contains(list)
+        }
         for value in reminders {
             guard let list = shadow.calendars.first(where: { $0.value == value.item.listId })?.key else {
                 throw BridgeError.incompleteSnapshot
@@ -746,9 +779,14 @@ public struct BridgeStatus: Equatable, Sendable {
             var item = value.item
             item.listId = list
             var key = inverse[value.identifier]?.first ?? recovered[value.identifier]
+            if let match = key, shadow.recoveredItems?.contains(match) == true, !canMatch(match, in: list) {
+                ids[match] = nil
+                key = nil
+            }
             if key == nil, let external = item.externalID, let candidates = externalIDs[external],
                 candidates.count == 1, let previous = candidates.first?.1,
-                (shadow.recoveredItems?.contains(previous) != true || occurrences[external]?.count == 1),
+                (shadow.recoveredItems?.contains(previous) != true ||
+                    (occurrences[external]?.count == 1 && canMatch(previous, in: list))),
                 !currentIDs.contains(ids[previous] ?? ""), apple.todos[previous] == nil
             {
                 key = previous
@@ -786,9 +824,13 @@ public struct BridgeStatus: Equatable, Sendable {
                 }
             }
         }
+        let recoveryBase = try shadow.recoveryHeads.flatMap { heads in
+            document.containsRevision(heads) ? try document.fork(at: heads).snapshot() : nil
+        }
         var plan = Reconciler.plan(
             shadow: shadow.snapshot, apple: apple, document: remote,
-            linked: shadow.linked, listSizes: sizes)
+            linked: shadow.linked, listSizes: sizes,
+            recoveredItems: shadow.recoveredItems ?? [], recoveryBase: recoveryBase)
         var contents = [String: ListContents]()
         var unapprovedCount = plan.deletionCount
         // A calendar delete subsumes its rows, so the planner no longer
@@ -1106,7 +1148,6 @@ public struct BridgeStatus: Equatable, Sendable {
         // The document retains the peer's intent, including absent (deleted) rows.
         for id in retry.items { shadow.snapshot.todos[id] = apple.todos[id] }
         for id in retry.lists { shadow.snapshot.lists[id] = apple.lists[id] }
-        shadow.recoveredItems = nil
         shadow.identifiers = imported
         shadow.calendars = shadow.calendars.filter { shadow.snapshot.lists[$0.key] != nil }
         shadow.linked = shadow.linked.filter { shadow.snapshot.lists[$0.key] != nil }
@@ -1186,6 +1227,15 @@ public struct BridgeStatus: Equatable, Sendable {
         }
         let healthy = retry.errors.isEmpty && pending == 0 && shadow.unlinking.isEmpty
         var committed = shadow
+        if let recovered = shadow.recoveredItems {
+            let unresolved = recovered.filter { remote.todos[$0] != nil && committed.snapshot.todos[$0] == nil }
+            if unresolved.isEmpty && pending == 0 {
+                committed.recoveredItems = nil
+                committed.recoveryHeads = nil
+            } else {
+                committed.recoveredItems = unresolved
+            }
+        }
         var remaining = failedClears.intersection(retry.items)
         if Plan.needsApproval(for: newlyRejected.count) {
             remaining.formUnion(newlyRejected)
@@ -1201,6 +1251,7 @@ public struct BridgeStatus: Equatable, Sendable {
         if healthy { committed.lastSuccess = Date() }
         try store.save(committed)
         shadow = committed
+        status.recoveringItems = committed.recoveredItems != nil
         rejectedDeletes = retry.rejectedDeletes
         status.lastSync = shadow.lastSuccess
         // Refresh the menu only after the published revision has a durable merge base.

@@ -390,7 +390,7 @@ import TodoModel
         #expect(fake.rows.first?.item.listId == "inbox")
     }
 
-    @Test(arguments: ["disconnect", "import", "mismatch", "journal", "truncated", "missing", "firstSync", "newText"])
+    @Test(arguments: ["disconnect", "import", "mismatch", "journal", "truncated", "missing", "firstSync", "newText", "deletedJournal", "partial"])
     func recoverOlderShadow(action: String) async throws {
         let checkpoint = file.appendingPathExtension("checkpoint")
         defer {
@@ -422,9 +422,15 @@ import TodoModel
         let older = file.appendingPathExtension("older")
         defer { try? FileManager.default.removeItem(at: older) }
         var saved = original
-        if action == "firstSync" {
+        if action == "partial" {
+            let added = TodoList(name: "Later list")
+            try document.edit { $0.lists[added.id] = added }
+            try document.raw.save().write(to: checkpoint)
+        }
+        if action == "firstSync" || action == "deletedJournal" {
             saved = Shadow(calendars: original.calendars, identifiers: before.todos.compactMapValues(\.externalID))
         }
+        let removed = action == "deletedJournal" ? fake.rows.removeLast().identifier : nil
         if action == "newText" {
             fake.rows[1].item.title = "Buy oat milk"
             fake.rows[1].item.notes = "Unsweetened"
@@ -440,6 +446,12 @@ import TodoModel
         let reopened = try BridgeCoordinator(gateway: fake, document: document, store: store)
         let writes = fake.writes
         try await reopened.pass()
+        if action == "partial" {
+            #expect(reopened.status.requiresRelinking)
+            #expect(fake.lists.count == 1)
+            return
+        }
+        if let removed { #expect(!fake.rows.contains { $0.identifier == removed }) }
         if ["mismatch", "truncated", "missing"].contains(action) {
             let review = try #require(reopened.status.relinkReview)
             #expect(fake.lists.count == 1)
@@ -464,7 +476,7 @@ import TodoModel
         }
     }
 
-    @Test(arguments: ["text", "move", "readOnly"])
+    @Test(arguments: ["text", "move", "readOnly", "appleMove", "disconnect", "mixed", "missing", "priorMove", "priorText"])
     func editsDuringRelink(scenario: String) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
@@ -480,7 +492,11 @@ import TodoModel
             $0.lists[work.id] = work
             var item = row.item
             item.id = id
-            item.listId = inbox.id
+            item.listId = scenario == "priorMove" ? work.id : inbox.id
+            if scenario == "priorText" || scenario == "priorMove" {
+                item.updatedAt = Date().addingTimeInterval(10)
+                item.notes = "Already saved"
+            }
             $0.todos[id] = item
         }
         try store.save(Shadow(requiresRelinking: true))
@@ -491,7 +507,24 @@ import TodoModel
             fake.rows[0].item.title = "Trip to Rome"
             fake.rows[0].item.notes = "Take passport"
             fake.rows[0].item.updatedAt = Date().addingTimeInterval(60)
-        } else if scenario == "move" {
+        } else if scenario == "appleMove" || scenario == "disconnect" {
+            fake.rows[0].item.listId = "work"
+            fake.rows[0].item.updatedAt = Date().addingTimeInterval(30)
+            if scenario == "disconnect" {
+                fake.rows[0].item.notes = "Private"
+                let other = TodoItem(title: "Other", listId: work.id)
+                try document.edit { $0.todos[other.id] = other }
+            } else {
+                try document.edit {
+                    $0.todos[id]?.priority = .high
+                    $0.todos[id]?.updatedAt = Date().addingTimeInterval(60)
+                }
+            }
+        } else if scenario == "move" || scenario == "mixed" || scenario == "priorText" {
+            if scenario == "mixed" {
+                fake.rows[0].item.notes = "Take passport"
+                fake.rows[0].item.updatedAt = Date().addingTimeInterval(30)
+            }
             try document.edit {
                 $0.todos[id]?.listId = work.id
                 $0.todos[id]?.updatedAt = Date().addingTimeInterval(60)
@@ -500,21 +533,71 @@ import TodoModel
         let choices: [String: ListDestination] = [inbox.id: .existing("inbox"), work.id: .existing("work")]
         #expect(review.accepts(choices))
         try bridge.relink(review, choices: choices)
+        #expect(bridge.status.deletionBlocked)
+        let restarted = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        #expect(restarted.status.deletionBlocked)
+        if scenario == "disconnect" {
+            bridge.toggles["work"] = false
+            try await bridge.pass()
+            #expect(try document.snapshot().todos.values.allSatisfy { $0.notes != "Private" })
+            try await bridge.pass()
+            #expect(try document.snapshot().todos[id]?.listId == inbox.id)
+            return
+        }
+        if scenario == "missing" {
+            fake.access = false
+            await #expect(throws: BridgeError.self) { try await bridge.pass() }
+            #expect(bridge.status.deletionBlocked)
+            fake.access = true
+        }
         try await bridge.pass()
         try await bridge.pass()
         let snapshot = try document.snapshot()
+        #expect(!bridge.status.deletionBlocked)
         #expect(bridge.status.relinkReview == nil)
         #expect(fake.lists.count == 2)
         #expect(fake.rows.count == 1)
         #expect(snapshot.todos.count == 1)
         #expect(fake.rows.first?.identifier == row.identifier)
-        #expect(fake.rows.first?.item.listId == (scenario == "move" ? "work" : "inbox"))
-        #expect(snapshot.todos[id]?.listId == (scenario == "move" ? work.id : inbox.id))
+        if scenario == "priorText" || scenario == "priorMove" {
+            #expect(snapshot.todos[id]?.notes == "Already saved")
+        }
+        let moved = ["move", "appleMove", "mixed", "priorMove", "priorText"].contains(scenario)
+        #expect(fake.rows.first?.item.listId == (moved ? "work" : "inbox"))
+        #expect(snapshot.todos[id]?.listId == (moved ? work.id : inbox.id))
+        if scenario == "appleMove" { #expect(fake.rows.first?.item.priority == .high) }
+        if scenario == "mixed" { #expect(snapshot.todos[id]?.notes == "Take passport") }
         if scenario == "text" {
             #expect(snapshot.todos[id]?.title == "Trip to Rome")
             #expect(snapshot.todos[id]?.notes == "Take passport")
             #expect(fake.rows.first?.item.notes == "Take passport")
         }
+    }
+
+    @Test func emptyShadowIgnoresOldHeads() async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let store = ShadowStore(url: file)
+        try store.save(Shadow(heads: TodoDocument().heads))
+        let document = try TodoDocument()
+        let bridge = try BridgeCoordinator(gateway: Fake(), document: document, store: store)
+        #expect(bridge.status.error == nil)
+        try await bridge.pass()
+        #expect(try store.load().heads == document.heads)
+    }
+
+    @Test func readOnlyRecoveryChoices() {
+        let list = TodoList(name: "Family")
+        let calendar = AppleList(id: "shared", name: "Family", writable: false)
+        let choices: [String: ListDestination] = [list.id: .existing(calendar.id)]
+        var snapshot = DocumentSnapshot()
+        snapshot.lists[list.id] = list
+        #expect(RelinkReview(snapshot: snapshot, calendars: [calendar]).accepts(choices))
+        snapshot.lists[list.id]?.name = "Different"
+        #expect(!RelinkReview(snapshot: snapshot, calendars: [calendar]).accepts(choices))
+        snapshot.lists[list.id] = list
+        let item = TodoItem(title: "Phone only", listId: list.id)
+        snapshot.todos[item.id] = item
+        #expect(!RelinkReview(snapshot: snapshot, calendars: [calendar]).accepts(choices))
     }
 
     @Test func relinkingWithoutWriteAccess() async throws {

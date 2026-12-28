@@ -222,7 +222,8 @@ private struct RelinkLists: View {
                     Text("Choose list…").tag(ListDestination?.none)
                     ForEach(review.calendars, id: \.id) { calendar in
                         Text(calendarLabel(calendar)).tag(ListDestination.existing(calendar.id))
-                            .disabled(choices.contains { $0.key != list.id && $0.value == .existing(calendar.id) })
+                            .disabled(!review.canLink(list, to: calendar) ||
+                                choices.contains { $0.key != list.id && $0.value == .existing(calendar.id) })
                     }
                     Text("Create new Apple list").tag(ListDestination.create)
                 }
