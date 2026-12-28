@@ -2648,7 +2648,7 @@ extension BridgeTests {
 }
 
 extension BridgeTests {
-    @Test(arguments: ["return", "external", "unlink", "discard", "publish", "export", "repeat", "recover", "relink"])
+    @Test(arguments: ["return", "external", "unlink", "discard", "deleted", "publish", "export", "repeat", "recover", "relink"])
     func interruptedJournal(scenario: String) async throws {
         let checkpoint = file.appendingPathExtension("checkpoint")
         defer {
@@ -2708,7 +2708,7 @@ extension BridgeTests {
             fake.rows[0].item.listId = "private"
             try await bridge.pass()
             #expect(try store.load().ambiguousCreates == nil)
-            if scenario == "discard" {
+            if scenario == "discard" || scenario == "deleted" {
                 let other = TodoItem(title: "Ordinary", listId: list.id)
                 try document.edit {
                     $0.todos[item.id]?.title = "Unsaved"
@@ -2723,6 +2723,19 @@ extension BridgeTests {
                 #expect(review.edits == ["Edit · Unsaved"])
                 #expect(try document.snapshot().todos[item.id]?.title == "Unsaved")
 
+                if scenario == "deleted" {
+                    fake.rows.removeAll { $0.identifier == "apple" }
+                    bridge.toggle("inbox", enabled: false)
+                    try await bridge.pass()
+                    try await bridge.pass()
+                    let remaining = try #require(bridge.status.unlinkReview)
+                    #expect(remaining.edits == ["Edit · Unsaved"])
+                    bridge.discardAndUnlink(remaining)
+                    try await bridge.pass()
+                    #expect(fake.rows.map { $0.item.title } == ["Ordinary"])
+                    #expect(bridge.status.disconnecting.isEmpty)
+                    return
+                }
                 fake.rows[0].item.listId = "inbox"
                 bridge.toggle("inbox", enabled: false)
                 try await bridge.pass()

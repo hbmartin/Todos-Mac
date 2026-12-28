@@ -856,7 +856,10 @@ public struct BridgeStatus: Equatable, Sendable {
         // A refused cross-list match must stay held after the other
         // calendar leaves the fetch set, including across a restart.
         var held = (shadow.heldMoves ?? [:]).filter { id, identifier in
-            remote.todos[id] != nil && !currentIDs.contains(identifier) && gateway.resolves(identifier, list: false)
+            guard let item = remote.todos[id], !currentIDs.contains(identifier) else { return false }
+            // A missing held reminder during disconnect may have been deleted.
+            // Retry may match a returned row, but must never recreate it.
+            return shadow.unlinking.contains(item.listId) || gateway.resolves(identifier, list: false)
         }
         // A still-resolvable interrupted save outside the fetch set belongs
         // to an unshared calendar. Saving by ID would move it back.
