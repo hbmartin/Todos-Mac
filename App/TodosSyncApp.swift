@@ -13,7 +13,6 @@ import SwiftUI
         if args.count == 3, let probe = SigningProbe(rawValue: args[1]) {
             exit(probe.exitCode(certificate: args[2]))
         }
-        CrashReporting.start()
         TodosSyncApp.main()
     }
 }
@@ -292,6 +291,7 @@ private struct MenuContent: View {
                     NSApp.terminate(nil)
                     return
                 }
+                CrashReporting.start()
                 message = "Opening the data folder…"
                 let claim: [FileHandle]?
                 do {
@@ -322,6 +322,7 @@ private struct MenuContent: View {
                     host = nil
                     volumeLocks.removeAll()
                 }
+                CrashReporting.start()
                 failures.report(error, in: .startup)
                 let failure = error as NSError
                 startupLog.error("Startup failed: \(failure.domain, privacy: .public) code \(failure.code)")
@@ -486,9 +487,10 @@ private struct MenuContent: View {
             }
         }
         while true {
-            menu.update(await host.networkStatus)
-            failures.report(await host.failure, in: .lan)
-            failures.report(await host.lastStorageError, in: .checkpoint)
+            let (status, lanErrors, storageErrors) = await host.pollStatus()
+            menu.update(status)
+            for error in lanErrors { failures.report(error, in: .lan) }
+            for error in storageErrors { failures.report(error, in: .checkpoint) }
             try await Task.sleep(for: .seconds(1))
         }
     }

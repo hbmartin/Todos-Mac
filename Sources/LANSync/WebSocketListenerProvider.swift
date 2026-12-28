@@ -86,7 +86,12 @@ final class WebSocketListenerProvider {
         guard let port, preferredPort != 0, preferredPort != port else { return nil }
         return "Port \(preferredPort) unavailable. Use port \(port) for VPN sync."
     }
-    private(set) var failure: Error?
+    var onFailure: ((Error) -> Void)?
+    private(set) var failure: Error? {
+        didSet {
+            if let failure { onFailure?(failure) }
+        }
+    }
     let window = PairingWindow()
     var issue: ((String) throws -> String)?
     private var challenges = [UUID: PinPairing]()

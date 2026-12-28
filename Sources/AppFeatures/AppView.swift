@@ -534,6 +534,9 @@ public struct AppView: View {
             Toggle("Launch at login", isOn: Binding(get: { store.login }, set: { store.send(.login($0)) }))
             if ReportingPreference.dsn != nil {
                 Toggle("Share crash and error reports", isOn: $sharesReports)
+                    .onChange(of: sharesReports) { _, enabled in
+                        if !enabled { ReportingPreference.purgeQueuedReports() }
+                    }
                 Text("Reports contain error types and stack traces, never reminder text. After turning this on, reopen Riso Todos to start sharing.")
                     .font(.caption).fixedSize(horizontal: false, vertical: true)
             }

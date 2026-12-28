@@ -3,21 +3,27 @@ import Foundation
 import Sentry
 
 enum CrashReporting {
-    // Apps outside the sandbox share the Caches folder, so use a private one.
-    private static let storage = URL.cachesDirectory
-        .appending(path: "com.hbmartin.TodosSync/Reports", directoryHint: .isDirectory)
+    @MainActor private static var started = false
+
+    private static let allowedContextKeys: [String: Set<String>] = [
+        "app": ["app_identifier", "app_name", "app_version", "app_build", "app_start_time", "in_foreground", "is_active"],
+        "device": ["arch", "family", "model", "model_id", "simulator"],
+        "os": ["name", "version", "build"],
+        "trace": ["trace_id", "span_id", "parent_span_id", "op", "status"],
+    ]
 
     @MainActor static func start() {
+        guard !started else { return }
         guard ReportingPreference.allowed else {
             // Discard reports that were still waiting for a connection.
-            try? FileManager.default.removeItem(at: storage)
+            try? FileManager.default.removeItem(at: ReportingPreference.storage)
             return
         }
         guard let dsn = ReportingPreference.dsn else { return }
-        try? FileManager.default.createDirectory(at: storage, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: ReportingPreference.storage, withIntermediateDirectories: true)
         let options = Options()
         options.dsn = dsn
-        options.cacheDirectoryPath = storage.path
+        options.cacheDirectoryPath = ReportingPreference.storage.path
         options.urlSession = session()
         #if DEBUG
         options.environment = "development"
@@ -27,6 +33,7 @@ enum CrashReporting {
         // AppKit otherwise swallows these and continues in an unknown state.
         options.enableUncaughtNSExceptionReporting = true
         options.sendDefaultPii = false
+        options.sendClientReports = false
         options.enableAutoSessionTracking = false
         options.enableAutoPerformanceTracing = false
         options.enableAutoBreadcrumbTracking = false
@@ -36,6 +43,7 @@ enum CrashReporting {
         options.enableMetrics = false
         options.beforeSend = scrub
         SentrySDK.start(options: options)
+        started = true
     }
 
     static func session() -> URLSession {
@@ -45,7 +53,7 @@ enum CrashReporting {
     }
 
     @MainActor static func capture(_ report: FailureReport) {
-        guard SentrySDK.isEnabled else { return }
+        guard ReportingPreference.allowed, SentrySDK.isEnabled else { return }
         let event = Event(level: .error)
         // Sentry lists the root cause first.
         event.exceptions = report.causes.reversed().map { Exception(value: nil, type: $0.description) }
@@ -66,19 +74,32 @@ enum CrashReporting {
         event.request = nil
         event.serverName = nil
         event.transaction = nil
+        event.logger = nil
+        event.modules = nil
         event.tags = event.tags?.filter { $0.key == "area" }
-        event.context = event.context?.filter { ["app", "device", "os", "trace"].contains($0.key) }
-        event.context?["device"]?["name"] = nil
+        if let context = event.context {
+            var filtered = [String: [String: Any]]()
+            for (section, keys) in allowedContextKeys {
+                guard let values = context[section] else { continue }
+                let kept = values.filter { keys.contains($0.key) }
+                if !kept.isEmpty { filtered[section] = kept }
+            }
+            event.context = filtered.isEmpty ? nil : filtered
+        }
         if let id = event.user?.userId {
             // This is a random identifier created by Sentry for the installation.
             let user = User()
             user.userId = id
             event.user = user
+        } else {
+            event.user = nil
         }
         for exception in event.exceptions ?? [] {
             exception.value = nil
+            exception.module = nil
             exception.mechanism?.desc = nil
             exception.mechanism?.data = nil
+            exception.mechanism?.helpLink = nil
             shorten(exception.stacktrace)
         }
         for thread in event.threads ?? [] { shorten(thread.stacktrace) }
@@ -91,6 +112,10 @@ enum CrashReporting {
         for frame in stacktrace?.frames ?? [] {
             frame.package = fileName(frame.package)
             frame.fileName = fileName(frame.fileName)
+            frame.module = nil
+            frame.contextLine = nil
+            frame.preContext = nil
+            frame.postContext = nil
             frame.vars = nil
         }
     }
