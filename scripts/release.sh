@@ -118,7 +118,7 @@ expand_value() {
                 if /bin/bash -n <<<"$_env_command"; then break; fi
                 _env_command+=')'
             done
-            _env_output=$(eval "$_env_command" </dev/null) || return 1
+            _env_output=$(set -e; eval "$_env_command" </dev/null) || return 1
             _env_result+=$_env_output
         elif [[ \$$_env_rest =~ $_env_variable ]]; then
             _env_name=${BASH_REMATCH[1]:-${BASH_REMATCH[2]}}
