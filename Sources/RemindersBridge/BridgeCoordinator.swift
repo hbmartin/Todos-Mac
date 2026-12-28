@@ -919,8 +919,13 @@ public struct BridgeStatus: Equatable, Sendable {
                 }
             }
         }
-        let recoveryBase = try shadow.recoveryHeads.flatMap { heads in
+        var recoveryBase = try shadow.recoveryHeads.flatMap { heads in
             document.containsRevision(heads) ? try document.fork(at: heads).snapshot() : nil
+        } ?? DocumentSnapshot()
+        // An exact interrupted-create match proves what Apple received.
+        // The checkpoint may already include later edits from a peer.
+        for id in recovered.values {
+            recoveryBase.todos[id] = shadow.pending[id]
         }
         var plan = Reconciler.plan(
             shadow: shadow.snapshot, apple: apple, document: remote,

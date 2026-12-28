@@ -64,13 +64,14 @@ struct ReconcilerTests {
         #expect(plan.target.todos["a"]?.notes == "New notes")
     }
 
-    @Test func interruptedCreateKeepsPhoneText() {
+    @Test(arguments: [true, false]) func interruptedCreateKeepsPhoneText(migrated: Bool) {
         var apple = base
         apple.todos["a"]?.updatedAt = list.createdAt.addingTimeInterval(60)
         var phone = base
         phone.todos["a"]?.title = "Soy milk"
         phone.todos["a"]?.notes = "1L"
-        let plan = Reconciler.plan(shadow: .init(), apple: apple, document: phone, linked: [:])
+        let plan = Reconciler.plan(shadow: .init(), apple: apple, document: phone, linked: [:],
+            recoveredItems: migrated ? ["a"] : [], recoveryBase: migrated ? base : nil)
         #expect(plan.target.todos["a"]?.title == "Soy milk")
         #expect(plan.target.todos["a"]?.notes == "1L")
     }
