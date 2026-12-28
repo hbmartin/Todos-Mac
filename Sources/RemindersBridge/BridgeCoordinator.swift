@@ -755,6 +755,31 @@ public struct BridgeStatus: Equatable, Sendable {
                     }
                 }
             }
+            // A checkpoint predates possible Apple deletions. Restore only
+            // siblings still present in the original calendar.
+            let sources = Set(affected.compactMap { key -> String? in
+                guard let source = previous[key]?.listId, source != id,
+                    remote.lists[source] == nil, shadow.snapshot.lists[source] == nil,
+                    recovery.lists[source] != nil else { return nil }
+                return shadow.calendars[source]
+            })
+            var siblings = previous
+            if !sources.isEmpty {
+                let live = try await gateway.fetch(Array(sources))
+                guard shadow.unlinking.contains(id), document.isCurrent(heads) else {
+                    schedule()
+                    continue
+                }
+                for row in recovery.todos.values where siblings[row.id] == nil {
+                    guard let calendar = shadow.calendars[row.listId], sources.contains(calendar) else { continue }
+                    if live.contains(where: { reminder in
+                        reminder.item.listId == calendar && (reminder.identifier == shadow.identifiers[row.id] ||
+                            (row.externalID != nil && reminder.item.externalID == row.externalID))
+                    }) {
+                        siblings[row.id] = row
+                    }
+                }
+            }
             try branch.edit { snapshot in
                 // Undo moves across the boundary so the other list cannot receive
                 // a spurious deletion or a duplicate on the next reconciliation.
@@ -771,8 +796,6 @@ public struct BridgeStatus: Equatable, Sendable {
                                 snapshot.lists[original] = list
                                 // Roll back the whole list deletion. Leaving siblings absent
                                 // would turn it into individual Apple reminder deletions.
-                                let siblings = shadow.snapshot.lists[original] == nil
-                                    ? previous.merging(recovery.todos) { current, _ in current } : previous
                                 for sibling in siblings.values
                                 where sibling.listId == original && snapshot.todos[sibling.id] == nil {
                                     snapshot.todos[sibling.id] = sibling
