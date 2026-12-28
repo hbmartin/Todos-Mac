@@ -55,6 +55,15 @@ struct ReconcilerTests {
         #expect(plan.target.todos["a"]?.listId == work.id)
     }
 
+    @Test func failedRecoveryPublicationKeepsAppleText() {
+        var apple = base
+        apple.todos["a"]?.updatedAt = list.createdAt.addingTimeInterval(60)
+        apple.todos["a"]?.notes = "New notes"
+        let plan = Reconciler.plan(shadow: .init(), apple: apple, document: base, linked: [:],
+            recoveredItems: ["a"], recoveryBase: base, journal: apple.todos)
+        #expect(plan.target.todos["a"]?.notes == "New notes")
+    }
+
     @Test func interruptedCreateKeepsPhoneText() {
         var apple = base
         apple.todos["a"]?.updatedAt = list.createdAt.addingTimeInterval(60)

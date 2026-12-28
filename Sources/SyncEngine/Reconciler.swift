@@ -70,7 +70,7 @@ public enum Reconciler {
                     } else if a.notes != base.notes && a.notes != d.notes {
                         plan.mergeNotes.insert(id)
                     }
-                } else if let saved = journal[id] {
+                } else if !recoveredItems.contains(id), let saved = journal[id] {
                     // Publication can succeed before the merge base reaches disk.
                     if d.title == saved.title { merged.title = a.title }
                     if d.notes == saved.notes { merged.notes = a.notes }
