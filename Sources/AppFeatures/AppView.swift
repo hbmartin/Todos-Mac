@@ -165,7 +165,7 @@ extension MenuDrafts {
 extension Todos.State {
     var needsAttention: Bool {
         !bridge.remindersAuthorized || bridge.error != nil || bridge.hasDeletionReview ||
-            bridge.unlinkReview != nil || bridge.relinkReview != nil || network?.storageFailure != nil ||
+            bridge.unlinkReview != nil || bridge.recoveryReview != nil || bridge.relinkReview != nil || network?.storageFailure != nil ||
             (network?.devices.isEmpty == false && network?.message != nil) ||
             error != nil || !failedWrites.isEmpty || todos.contains { $0.drafts.values.contains(where: \.failed) }
     }
@@ -194,6 +194,29 @@ extension MenuController {
     public func copyDiagnostics() {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(store.state.diagnostics, forType: .string)
+    }
+}
+
+private struct RecoveryChoices: View {
+    let review: RecoveryReview
+    let apply: (Set<RecoveryReview.Field>) -> Void
+    @State private var choices: [RecoveryReview.Field: Bool] = [:]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Recover “\(review.document.title)”").font(.headline)
+            Text("Sync was interrupted. Choose which values to keep on both devices.")
+                .font(.caption).fixedSize(horizontal: false, vertical: true)
+            ForEach(review.fields, id: \.self) { field in
+                Picker(field.rawValue, selection: $choices[field]) {
+                    Text("Riso · " + field.value(in: review.document)).tag(Optional(false))
+                    Text("Reminders · " + field.value(in: review.apple)).tag(Optional(true))
+                }.pickerStyle(.radioGroup)
+            }
+            Button("Apply Choices") { apply(Set(choices.keys.filter { choices[$0] == true })) }
+                .disabled(review.fields.contains { choices[$0] == nil })
+        }
+        .onChange(of: review) { choices.removeAll() }
     }
 }
 
@@ -317,7 +340,7 @@ public struct AppView: View {
 
     private var attentionTitle: String {
         if store.bridge.requiresRelinking { return "Reconnect recovered lists" }
-        if store.bridge.hasDeletionReview || store.bridge.unlinkReview != nil { return "Changes need review" }
+        if store.bridge.hasDeletionReview || store.bridge.unlinkReview != nil || store.bridge.recoveryReview != nil { return "Changes need review" }
         if store.network?.storageFailure != nil { return "Couldn’t save changes" }
         if store.bridge.error != nil { return "Reminders sync needs attention" }
         if store.network?.devices.isEmpty == false, store.network?.message != nil { return "Device sync needs attention" }
@@ -382,6 +405,8 @@ public struct AppView: View {
                 Button("Restore") { store.send(.bridge(.resolve(false, revision: revision))) }
                 Button("Apply", role: .destructive) { store.send(.bridge(.resolve(true, revision: revision))) }
             }
+        } else if let review = store.bridge.recoveryReview {
+            RecoveryChoices(review: review) { store.send(.bridge(.resolveRecovery(review, $0))) }
         }
         ForEach(Array(store.failedWrites.enumerated()), id: \.offset) { _, mutation in
             if case let .text(_, field, value, _) = mutation {

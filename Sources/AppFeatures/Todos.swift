@@ -25,6 +25,7 @@ public enum BridgeCommand: Sendable {
     case relink(RelinkReview, [String: ListDestination])
     case resolve(Bool, revision: UInt64)
     case discardAndUnlink(UnlinkReview)
+    case resolveRecovery(RecoveryReview, Set<RecoveryReview.Field>)
 }
 public typealias BridgeClient = @MainActor @Sendable (BridgeCommand) async throws -> Void
 public enum LANCommand: Sendable {

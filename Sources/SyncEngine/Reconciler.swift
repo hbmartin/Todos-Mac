@@ -17,7 +17,8 @@ public enum Reconciler {
         shadow: DocumentSnapshot, apple: DocumentSnapshot,
         document: DocumentSnapshot, linked: [String: Date],
         listSizes: [String: Int] = [:], recoveredItems: Set<String> = [],
-        recoveryBase: DocumentSnapshot? = nil, journal: [String: TodoItem] = [:]
+        recoveryBase: DocumentSnapshot? = nil, journal: [String: TodoItem] = [:],
+        appleJournal: [String: TodoItem] = [:]
     ) -> Plan {
         var plan = Plan()
         for id in Set(apple.lists.keys).union(document.lists.keys) {
@@ -42,11 +43,29 @@ public enum Reconciler {
             switch (base, local, remote) {
             case (_, let a?, let d?):
                 var merged = d
+                let saved = base == nil ? journal[id] : nil
+                let exported = saved == nil ? nil : appleJournal[id]
+                let original = recoveredItems.contains(id) && base == nil && saved == nil
+                    ? recoveryBase?.todos[id] : nil
+                // An interrupted import may already be in EventKit but not the
+                // document. If neither side changed, finish importing that value.
+                func preferApple(_ matchesApple: Bool, _ matchesDocument: Bool) -> Bool {
+                    if exported != nil {
+                        return matchesDocument || (!matchesApple && a.updatedAt > d.updatedAt)
+                    }
+                    if let original {
+                        return a.updatedAt > original.updatedAt &&
+                            (matchesDocument || (!matchesApple && a.updatedAt > d.updatedAt))
+                    }
+                    return !matchesApple && (matchesDocument || a.updatedAt > d.updatedAt)
+                }
+                let appleBase = base ?? exported ?? original
+                let documentBase = base ?? (exported == nil ? original : saved)
                 func choose<Value: Equatable>(_ field: KeyPath<TodoItem, Value>) -> Value {
                     let left = a[keyPath: field]
                     let right = d[keyPath: field]
-                    let old = base?[keyPath: field]
-                    return left != old && (right == old || a.updatedAt > d.updatedAt) ? left : right
+                    let useApple = preferApple(appleBase?[keyPath: field] == left, documentBase?[keyPath: field] == right)
+                    return useApple ? left : right
                 }
                 merged.priority = choose(\.priority)
                 merged.listId = choose(\.listId)
@@ -57,11 +76,11 @@ public enum Reconciler {
                         merged.listId = d.listId
                     } else if plan.target.lists[d.listId] == nil {
                         merged.listId = a.listId
-                    } else if let saved = journal[id] {
+                    } else if exported == nil, let saved {
                         // When both moved, keep the timestamp winner from choose.
                         if saved.listId == d.listId { merged.listId = a.listId }
                         if saved.listId == a.listId { merged.listId = d.listId }
-                    } else if recoveredItems.contains(id), let original = recoveryBase?.todos[id] {
+                    } else if let original {
                         if original.listId == a.listId || a.updatedAt <= original.updatedAt {
                             merged.listId = d.listId
                         } else if original.listId == d.listId {
@@ -71,9 +90,7 @@ public enum Reconciler {
                 }
                 merged.due = choose(\.due)
                 // Completion and its timestamp describe one action.
-                let appleChanged = base?.sameCompletion(as: a) != true
-                let peerChanged = base?.sameCompletion(as: d) != true
-                if appleChanged && (!peerChanged || a.updatedAt > d.updatedAt) {
+                if preferApple(appleBase?.sameCompletion(as: a) == true, documentBase?.sameCompletion(as: d) == true) {
                     merged.completed = a.completed
                     merged.completedAt = a.completedAt
                 }
@@ -89,7 +106,10 @@ public enum Reconciler {
                     } else if a.notes != base.notes && a.notes != d.notes {
                         plan.mergeNotes.insert(id)
                     }
-                } else if !recoveredItems.contains(id), let saved = journal[id] {
+                } else if exported != nil {
+                    merged.title = choose(\.title)
+                    merged.notes = choose(\.notes)
+                } else if !recoveredItems.contains(id), let saved {
                     // Publication can succeed before the merge base reaches disk.
                     if d.title == saved.title { merged.title = a.title }
                     if d.notes == saved.notes { merged.notes = a.notes }

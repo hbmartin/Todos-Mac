@@ -407,6 +407,9 @@ private struct MenuContent: View {
                     if !enabled, let list = bridge.documentList(for: id),
                         await self?.controller?.finishPendingEdits(in: list) == false { return }
                     bridge.toggle(id, enabled: enabled)
+                case .resolveRecovery(let review, let useApple):
+                    guard await self?.controller?.finishPendingEdits(in: review.document.listId) != false else { return }
+                    bridge.resolveRecovery(review, useApple: useApple)
                 case .discardAndUnlink(let review):
                     guard let list = bridge.documentList(for: review.calendar.id),
                         await self?.controller?.finishPendingEdits(in: list) != false else { return }
