@@ -28,18 +28,19 @@ public struct RecoveryReview: Equatable, Sendable {
     public let fields: [Field]
     private let identifier: String
 
-    init?(document: TodoItem, apple: TodoItem, identifier: String, baseline: TodoItem, interrupted: Bool) {
+    init?(document: TodoItem, apple: TodoItem, identifier: String, baseline: TodoItem,
+        interrupted: Bool, checkpointOnly: Bool) {
         var fields = [Field]()
         // With only a document baseline, a later unrelated edit and an
         // intentional change back to the recorded value look identical.
         func uncertain(_ documentMatches: Bool, _ appleMatches: Bool) -> Bool {
-            if interrupted { return true }
+            if interrupted || checkpointOnly { return true }
             if documentMatches { return document.updatedAt >= apple.updatedAt }
             return !appleMatches || apple.updatedAt > document.updatedAt
         }
-        if document.title != apple.title && (interrupted ||
+        if !checkpointOnly && document.title != apple.title && (interrupted ||
             (document.title != baseline.title && apple.title != baseline.title)) { fields.append(.title) }
-        if document.notes != apple.notes && (interrupted ||
+        if !checkpointOnly && document.notes != apple.notes && (interrupted ||
             (document.notes != baseline.notes && apple.notes != baseline.notes)) { fields.append(.notes) }
         if document.priority != apple.priority,
             uncertain(document.priority == baseline.priority, apple.priority == baseline.priority) {

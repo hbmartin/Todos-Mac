@@ -18,7 +18,7 @@ public enum Reconciler {
         document: DocumentSnapshot, linked: [String: Date],
         listSizes: [String: Int] = [:], recoveredItems: Set<String> = [],
         recoveryBase: DocumentSnapshot? = nil, journal: [String: TodoItem] = [:],
-        appleJournal: [String: TodoItem] = [:]
+        appleJournal: [String: TodoItem] = [:], saving: [String: TodoItem] = [:]
     ) -> Plan {
         var plan = Plan()
         for id in Set(apple.lists.keys).union(document.lists.keys) {
@@ -76,6 +76,9 @@ public enum Reconciler {
                         merged.listId = d.listId
                     } else if plan.target.lists[d.listId] == nil {
                         merged.listId = a.listId
+                    } else if let attempted = saving[id] {
+                        if attempted.listId == a.listId { merged.listId = d.listId }
+                        if attempted.listId == d.listId { merged.listId = a.listId }
                     } else if exported == nil, let saved {
                         // When both moved, keep the timestamp winner from choose.
                         if saved.listId == d.listId { merged.listId = a.listId }
