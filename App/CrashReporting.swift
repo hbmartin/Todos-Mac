@@ -3,10 +3,22 @@ import Foundation
 import Sentry
 
 enum CrashReporting {
+    // Apps outside the sandbox share the Caches folder, so use a private one.
+    private static let storage = URL.cachesDirectory
+        .appending(path: "com.hbmartin.TodosSync/Reports", directoryHint: .isDirectory)
+
     @MainActor static func start() {
-        guard ReportingPreference.allowed, let dsn = ReportingPreference.dsn else { return }
+        guard ReportingPreference.allowed else {
+            // Discard reports that were still waiting for a connection.
+            try? FileManager.default.removeItem(at: storage)
+            return
+        }
+        guard let dsn = ReportingPreference.dsn else { return }
+        try? FileManager.default.createDirectory(at: storage, withIntermediateDirectories: true)
         let options = Options()
         options.dsn = dsn
+        options.cacheDirectoryPath = storage.path
+        options.urlSession = session()
         #if DEBUG
         options.environment = "development"
         #else
@@ -24,6 +36,12 @@ enum CrashReporting {
         options.enableMetrics = false
         options.beforeSend = scrub
         SentrySDK.start(options: options)
+    }
+
+    static func session() -> URLSession {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [SharingGate.self] + (configuration.protocolClasses ?? [])
+        return URLSession(configuration: configuration)
     }
 
     @MainActor static func capture(_ report: FailureReport) {
@@ -80,4 +98,15 @@ enum CrashReporting {
     nonisolated private static func fileName(_ path: String?) -> String? {
         path.map { ($0 as NSString).lastPathComponent }
     }
+}
+
+// Sentry retries stored reports when the Mac reconnects, long after `scrub`
+// has seen them. Refuse each request once sharing is off.
+final class SharingGate: URLProtocol, @unchecked Sendable {
+    override static func canInit(with request: URLRequest) -> Bool { !ReportingPreference.allowed }
+    override static func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        client?.urlProtocol(self, didFailWithError: URLError(.dataNotAllowed))
+    }
+    override func stopLoading() {}
 }

@@ -252,13 +252,13 @@ struct LoopbackTests {
             try await Task.sleep(for: .milliseconds(10))
         }
         #expect(await host.storageFailure != nil)
-        #expect(await host.storageError != nil)
+        #expect(await host.lastStorageError != nil)
         #expect(await host.peers == 0)
         #expect(try host.document.fork().heads == persisted.heads().raw())
         try FileManager.default.removeItem(at: file)
         try await host.checkpoint()
         #expect(await host.storageFailure == nil)
-        #expect(await host.storageError == nil)
+        #expect(await host.lastStorageError != nil)
         await host.stop()
     }
 }

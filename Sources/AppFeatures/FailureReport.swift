@@ -45,7 +45,7 @@ public struct FailureReport: Hashable, Sendable {
 }
 
 public enum ReportingPreference {
-    static let key = "shareFailureReports"
+    public static let key = "shareFailureReports"
 
     // Release builds carry a DSN. The variable lets a local build send reports.
     public static var dsn: String? {

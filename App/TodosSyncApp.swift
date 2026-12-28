@@ -488,7 +488,7 @@ private struct MenuContent: View {
         while true {
             menu.update(await host.networkStatus)
             failures.report(await host.failure, in: .lan)
-            failures.report(await host.storageError, in: .checkpoint)
+            failures.report(await host.lastStorageError, in: .checkpoint)
             try await Task.sleep(for: .seconds(1))
         }
     }

@@ -3,7 +3,8 @@ import Foundation
 import Sentry
 import Testing
 
-struct CrashReportingTests {
+// The tests share the sharing preference.
+@Suite(.serialized) struct CrashReportingTests {
     @Test func scrubsEverythingThatCanQuoteTheUser() throws {
         let frame = Frame()
         frame.function = "BridgeCoordinator.pass"
@@ -45,6 +46,19 @@ struct CrashReportingTests {
         for kept in ["NSRangeException", "BridgeCoordinator.pass", "Riso Todos", "debug-id", "installation",
             "Mac16,1", "macOS", "reminders"] {
             #expect(text.contains(kept), "\(kept) is missing")
+        }
+    }
+
+    @Test func sendsNothingAfterSharingIsTurnedOff() async throws {
+        UserDefaults.standard.set(false, forKey: ReportingPreference.key)
+        defer { UserDefaults.standard.removeObject(forKey: ReportingPreference.key) }
+        #expect(CrashReporting.scrub(Event(level: .error)) == nil)
+        // A stored report no longer passes through `scrub` before a retry.
+        let request = try URLRequest(url: #require(URL(string: "https://example.invalid/1")))
+        await #expect {
+            _ = try await CrashReporting.session().data(for: request)
+        } throws: { error in
+            (error as? URLError)?.code == .dataNotAllowed
         }
     }
 }
