@@ -2890,7 +2890,7 @@ extension BridgeTests {
 }
 
 extension BridgeTests {
-    @Test(arguments: ["outage", "ordinary", "move", "privateMove", "deletedMove", "deletedRecoveredMove", "recovered", "private", "normalized", "retryNormalized", "restart", "neverHeld", "invalidDue"])
+    @Test(arguments: ["outage", "ordinary", "move", "privateMove", "returnedMove", "deletedMove", "deletedRecoveredMove", "recovered", "private", "normalized", "retryNormalized", "restart", "neverHeld", "invalidDue"])
     func disconnectRecovery(_ scenario: String) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
@@ -2945,7 +2945,24 @@ extension BridgeTests {
             } else {
                 $0.todos[id]?.priority = .high
             }
-            if ["move", "privateMove", "deletedMove", "deletedRecoveredMove"].contains(scenario) { $0.todos[id]?.listId = work.id }
+            if ["move", "privateMove", "returnedMove", "deletedMove", "deletedRecoveredMove"].contains(scenario) { $0.todos[id]?.listId = work.id }
+        }
+        if scenario == "returnedMove" {
+            fake.lists.append(AppleList(id: "work", name: "Work"))
+            let row = fake.rows[0]
+            fake.rows.removeAll()
+            bridge.toggle("work", enabled: false)
+            try await bridge.pass()
+            try await bridge.pass()
+            #expect(bridge.status.unlinkReview != nil)
+            fake.rows = [row]
+            bridge.toggle("work", enabled: false)
+            try await bridge.pass()
+            try await bridge.pass()
+            #expect(bridge.status.disconnecting.isEmpty)
+            #expect(fake.rows.map { $0.item.listId } == ["work"])
+            #expect(fake.rows.first?.item.priority == .high)
+            return
         }
         bridge.toggle("inbox", enabled: false)
         if ["outage", "ordinary"].contains(scenario) {

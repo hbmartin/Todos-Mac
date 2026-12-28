@@ -964,11 +964,10 @@ public struct BridgeStatus: Equatable, Sendable {
         }
         func canMatch(_ id: String, in list: String) -> Bool {
             guard let original = knownItems[id]?.listId, original != list else { return true }
-            // A peer move out of the disconnecting source may be exported
-            // once we verify that Apple still has the original fields.
-            if shadow.unlinking.contains(list), !shadow.unlinking.contains(original),
-                (shadow.journal?[id] ?? recoveryBase.todos[id])?.listId == list { return true }
-            return !shadow.unlinking.contains(original) && !shadow.unlinking.contains(list)
+            // A peer move in either direction can retry from its recorded
+            // source. The disconnect freeze below verifies Apple's fields.
+            if !shadow.unlinking.contains(original) && !shadow.unlinking.contains(list) { return true }
+            return (shadow.journal?[id] ?? recoveryBase.todos[id])?.listId == list
         }
         var disconnectExports = [String: TodoItem]()
         for value in reminders {
