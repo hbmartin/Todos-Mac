@@ -269,7 +269,11 @@ import TodoModel
             try Data(id.utf8).write(to: legacy.appending(path: "document-id"))
             if scenario == "legacyImport" {
                 let item = TodoItem(title: "Milk", listId: list.id)
-                try document.edit { $0.todos[item.id] = item }
+                let localOnly = TodoItem(title: "Local only", listId: list.id)
+                try document.edit {
+                    $0.todos[item.id] = item
+                    $0.todos[localOnly.id] = localOnly
+                }
                 var interrupted = mapping
                 interrupted.identifiers[item.id] = "apple"
                 try ShadowStore(url: legacy.appending(path: "shadow.json")).save(interrupted)

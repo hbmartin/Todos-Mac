@@ -56,7 +56,8 @@ public struct Shadow: Codable {
             }
             // Older interrupted imports kept identifiers without a text baseline.
             let missingRows = current.todos.keys.filter {
-                shadow.snapshot.todos[$0] == nil && shadow.journal?[$0] == nil &&
+                (shadow.identifiers[$0] != nil || current.todos[$0]?.externalID != nil) &&
+                    shadow.snapshot.todos[$0] == nil && shadow.journal?[$0] == nil &&
                     shadow.recoveredItems?.contains($0) != true
             }
             guard missingLinks || !missingRows.isEmpty else {
