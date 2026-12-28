@@ -53,7 +53,11 @@ public enum Reconciler {
                 if base == nil, a.listId != d.listId {
                     // A journaled export supersedes the pre-recovery list.
                     // Compare placement directly so unrelated edits cannot undo a move.
-                    if let saved = journal[id] {
+                    if plan.target.lists[a.listId] == nil {
+                        merged.listId = d.listId
+                    } else if plan.target.lists[d.listId] == nil {
+                        merged.listId = a.listId
+                    } else if let saved = journal[id] {
                         merged.listId = saved.listId == d.listId ? a.listId : d.listId
                     } else if recoveredItems.contains(id), let original = recoveryBase?.todos[id] {
                         let moved = original.listId != d.listId

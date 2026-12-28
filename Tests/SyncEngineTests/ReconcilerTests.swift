@@ -66,6 +66,15 @@ struct ReconcilerTests {
         let plan = Reconciler.plan(shadow: .init(), apple: apple, document: exported,
             linked: [:], recoveryBase: base, journal: exported.todos)
         #expect(plan.target.todos["a"]?.listId == base.todos["a"]?.listId)
+
+        var previous = apple
+        previous.todos = [:]
+        var surviving = exported
+        surviving.lists[list.id] = nil
+        let deletion = Reconciler.plan(shadow: previous, apple: apple, document: surviving,
+            linked: [:], recoveryBase: base, journal: exported.todos)
+        #expect(deletion.deleteLists == [list.id])
+        #expect(deletion.target.todos["a"]?.listId == work.id)
     }
 
     @Test func failedRecoveryPublicationKeepsAppleText() {
