@@ -2676,7 +2676,7 @@ extension BridgeTests {
                 bridge.toggles["inbox"] = false
                 try await bridge.pass()
                 let review = try #require(bridge.status.unlinkReview)
-                #expect(!review.hasAmbiguousCreate)
+                #expect(bridge.status.error == nil)
                 #expect(review.edits == ["Edit · Unsaved"])
                 #expect(try document.snapshot().todos[item.id]?.title == "Unsaved")
                 return
