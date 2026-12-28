@@ -476,7 +476,7 @@ import TodoModel
         }
     }
 
-    @Test(arguments: ["text", "move", "readOnly", "appleMove", "disconnect", "mixed", "missing"])
+    @Test(arguments: ["text", "move", "readOnly", "appleMove", "disconnect", "mixed", "missing", "priorMove", "priorText"])
     func editsDuringRelink(scenario: String) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
@@ -492,7 +492,11 @@ import TodoModel
             $0.lists[work.id] = work
             var item = row.item
             item.id = id
-            item.listId = inbox.id
+            item.listId = scenario == "priorMove" ? work.id : inbox.id
+            if scenario == "priorText" || scenario == "priorMove" {
+                item.updatedAt = Date().addingTimeInterval(10)
+                item.notes = "Already saved"
+            }
             $0.todos[id] = item
         }
         try store.save(Shadow(requiresRelinking: true))
@@ -516,7 +520,7 @@ import TodoModel
                     $0.todos[id]?.updatedAt = Date().addingTimeInterval(60)
                 }
             }
-        } else if scenario == "move" || scenario == "mixed" {
+        } else if scenario == "move" || scenario == "mixed" || scenario == "priorText" {
             if scenario == "mixed" {
                 fake.rows[0].item.notes = "Take passport"
                 fake.rows[0].item.updatedAt = Date().addingTimeInterval(30)
@@ -555,7 +559,10 @@ import TodoModel
         #expect(fake.rows.count == 1)
         #expect(snapshot.todos.count == 1)
         #expect(fake.rows.first?.identifier == row.identifier)
-        let moved = ["move", "appleMove", "mixed"].contains(scenario)
+        if scenario == "priorText" || scenario == "priorMove" {
+            #expect(snapshot.todos[id]?.notes == "Already saved")
+        }
+        let moved = ["move", "appleMove", "mixed", "priorMove", "priorText"].contains(scenario)
         #expect(fake.rows.first?.item.listId == (moved ? "work" : "inbox"))
         #expect(snapshot.todos[id]?.listId == (moved ? work.id : inbox.id))
         if scenario == "appleMove" { #expect(fake.rows.first?.item.priority == .high) }

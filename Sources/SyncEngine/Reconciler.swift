@@ -75,8 +75,13 @@ public enum Reconciler {
                     // review revision is evidence of local edits only.
                     let original = recoveryBase?.todos[id]
                     let moved = original.map { $0.listId != d.listId } ?? false
-                    if a.listId != d.listId { merged.listId = moved ? d.listId : a.listId }
-                    if moved || a.updatedAt > d.updatedAt {
+                    // Compare against the saved revision so edits made
+                    // during review cannot change the winner for other fields.
+                    let appleNewer = a.updatedAt > (original?.updatedAt ?? d.updatedAt)
+                    if a.listId != d.listId {
+                        merged.listId = moved || (original != nil && !appleNewer) ? d.listId : a.listId
+                    }
+                    if appleNewer {
                         if original == nil || original?.title == d.title { merged.title = a.title }
                         if original == nil || original?.notes == d.notes { merged.notes = a.notes }
                     }
