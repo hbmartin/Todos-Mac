@@ -60,17 +60,68 @@ $building || $signing || die "--build and --sign can't be combined"
 if $dry_run && { $draft || ! $building || ! $signing; }; then die "--dry-run can't be combined with other options"; fi
 if $draft && ! $signing; then die "--draft-release needs a signed build"; fi
 
+# Resolve a relative caller path before changing to the repository root.
+if [ -n "${NOTARY_KEY_PATH:-}" ]; then
+    case "$NOTARY_KEY_PATH" in
+        /*) ;;
+        *) NOTARY_KEY_PATH="$PWD/$NOTARY_KEY_PATH" ;;
+    esac
+fi
+
 cd "$(dirname "$0")/.."
-# shellcheck source=/dev/null
-if [ -f Config/Release.env ]; then . Config/Release.env; fi
+
+load_env() {
+    local _env_file=$1 _env_line _env_key _env_value
+    local _env_re='^[A-Za-z_][A-Za-z0-9_]*$'
+    while IFS= read -r _env_line || [ -n "$_env_line" ]; do
+        _env_line=${_env_line%$'\r'}
+        _env_line=${_env_line#"${_env_line%%[![:space:]]*}"}
+        case "$_env_line" in
+            "" | \#*) continue ;;
+            export[[:space:]]*)
+                _env_line=${_env_line#export}
+                _env_line=${_env_line#"${_env_line%%[![:space:]]*}"}
+                ;;
+        esac
+        case "$_env_line" in
+            *=*) ;;
+            *) die "invalid line in $_env_file: $_env_line" ;;
+        esac
+        _env_key=${_env_line%%=*}
+        _env_value=${_env_line#*=}
+        _env_key=${_env_key%"${_env_key##*[![:space:]]}"}
+        [[ $_env_key =~ $_env_re ]] || die "invalid variable name in $_env_file: $_env_key"
+        _env_value=${_env_value#"${_env_value%%[![:space:]]*}"}
+        _env_value=${_env_value%"${_env_value##*[![:space:]]}"}
+        case "$_env_value" in
+            \"*\")
+                _env_value=${_env_value#\"}
+                _env_value=${_env_value%\"}
+                ;;
+            \'*\')
+                _env_value=${_env_value#\'}
+                _env_value=${_env_value%\'}
+                ;;
+        esac
+        # Never clobber an explicit environment setting with Config/Release.env.
+        if [ -z "${!_env_key:-}" ]; then
+            printf -v "$_env_key" '%s' "$_env_value"
+        fi
+    done <"$_env_file"
+}
+if [ -f Config/Release.env ]; then load_env Config/Release.env; fi
 
 # Package macros and build tools run during the build. Keep secrets out of
 # their environment.
 sentry_token=${SENTRY_AUTH_TOKEN:-}
 github_token=${GH_TOKEN:-${GITHUB_TOKEN:-}}
+notary_profile=${NOTARY_PROFILE:-}
 notary_key=${NOTARY_KEY:-}
-export -n sentry_token github_token notary_key
-unset SENTRY_AUTH_TOKEN GH_TOKEN GITHUB_TOKEN NOTARY_KEY
+notary_key_path=${NOTARY_KEY_PATH:-}
+notary_key_id=${NOTARY_KEY_ID:-}
+notary_issuer_id=${NOTARY_ISSUER_ID:-}
+export -n sentry_token github_token notary_profile notary_key notary_key_path notary_key_id notary_issuer_id
+unset SENTRY_AUTH_TOKEN GH_TOKEN GITHUB_TOKEN NOTARY_PROFILE NOTARY_KEY NOTARY_KEY_PATH NOTARY_KEY_ID NOTARY_ISSUER_ID
 
 tag="v$version"
 commit=$(git rev-parse HEAD)
@@ -86,7 +137,7 @@ dmg="$out/Riso-Todos-$version.dmg"
 step "Checking the setup"
 tools="plutil"
 if $building; then tools="$tools xcodegen xcodebuild"; fi
-if $signing; then tools="$tools codesign ditto hdiutil"; fi
+if $signing; then tools="$tools codesign ditto hdiutil xattr"; fi
 if $signing && ! $dry_run; then tools="$tools jq security sentry-cli spctl xcrun"; fi
 if $draft; then tools="$tools gh"; fi
 for tool in $tools; do
@@ -126,9 +177,10 @@ fi
 if $signing && ! $dry_run; then
     require APPLE_TEAM_ID SENTRY_ORG SENTRY_PROJECT
     [ -n "$sentry_token" ] || die "SENTRY_AUTH_TOKEN is not set"
-    if [ -z "${NOTARY_PROFILE:-}" ]; then
-        require NOTARY_KEY_ID NOTARY_ISSUER_ID
-        [ -n "$notary_key" ] || [ -f "${NOTARY_KEY_PATH:-}" ] ||
+    if [ -z "$notary_profile" ]; then
+        [ -n "$notary_key_id" ] || die "NOTARY_KEY_ID is not set"
+        [ -n "$notary_issuer_id" ] || die "NOTARY_ISSUER_ID is not set"
+        [ -n "$notary_key" ] || [ -f "$notary_key_path" ] ||
             die "set NOTARY_PROFILE, NOTARY_KEY or NOTARY_KEY_PATH"
     fi
     timestamp=--timestamp
@@ -139,7 +191,7 @@ fi
 
 if $draft; then
     [ -n "$(git branch --remotes --contains "$commit")" ] || die "push this commit before drafting a release"
-    existing=$(GH_TOKEN="$github_token" gh release list --limit 100 --json tagName --jq '.[].tagName') ||
+    existing=$(GH_TOKEN="$github_token" gh api --paginate 'repos/{owner}/{repo}/releases' --jq '.[].tag_name') ||
         die "couldn't list GitHub releases"
     if grep -qxF "$tag" <<<"$existing"; then die "a release or draft for $tag already exists"; fi
 fi
@@ -193,11 +245,17 @@ step "Signing the app"
 rm -rf "$out/signed" "$out/dmg" "$dmg"
 mkdir -p "$out/signed" "$out/dmg"
 ditto "$built" "$app"
+xattr -cr "$app"
 sign() { codesign --force --sign "$identity" "$timestamp" --options runtime "$@"; }
 # Sign nested code first because the app's signature covers it.
-if [ -d "$app/Contents/Frameworks" ]; then
-    for nested in "$app/Contents/Frameworks/"*; do sign "$nested"; done
-fi
+for subdir in Frameworks Helpers PlugIns XPCServices Library/LoginItems; do
+    if [ -d "$app/Contents/$subdir" ]; then
+        for nested in "$app/Contents/$subdir/"*; do
+            [ -e "$nested" ] || continue
+            sign "$nested"
+        done
+    fi
+done
 sign --entitlements "$entitlements" "$app"
 codesign --verify --deep --strict "$app"
 signature=$(codesign --display --verbose=4 "$app" 2>&1)
@@ -210,21 +268,21 @@ if grep -q "com.apple.security.get-task-allow" <<<"$signed_entitlements"; then d
 if ! $dry_run; then
     grep -q "^Authority=Developer ID Application: " <<<"$signature" || die "the app isn't signed with Developer ID"
     grep -q "^TeamIdentifier=$APPLE_TEAM_ID$" <<<"$signature" || die "the app is signed by another team"
+    grep -q "^Timestamp=" <<<"$signature" || die "the app signature has no secure timestamp"
 
-    step "Uploading debug symbols to Sentry"
-    SENTRY_AUTH_TOKEN="$sentry_token" sentry-cli debug-files upload --wait \
-        --org "$SENTRY_ORG" --project "$SENTRY_PROJECT" "$archive/dSYMs"
-
-    if [ -n "${NOTARY_PROFILE:-}" ]; then
-        notary=(--keychain-profile "$NOTARY_PROFILE")
+    if [ -n "$notary_profile" ]; then
+        notary=(--keychain-profile "$notary_profile")
     else
         if [ -n "$notary_key" ]; then
             private=$(mktemp -d)
-            trap 'rm -rf "$private"' EXIT
-            NOTARY_KEY_PATH="$private/AuthKey.p8"
-            (umask 077 && printf '%s\n' "$notary_key" >"$NOTARY_KEY_PATH")
+            cleanup_private() { rm -rf "$private"; }
+            trap cleanup_private EXIT
+            trap 'cleanup_private; exit 130' INT
+            trap 'cleanup_private; exit 143' TERM
+            notary_key_path="$private/AuthKey.p8"
+            (umask 077 && printf '%s\n' "$notary_key" >"$notary_key_path")
         fi
-        notary=(--key "$NOTARY_KEY_PATH" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID")
+        notary=(--key "$notary_key_path" --key-id "$notary_key_id" --issuer "$notary_issuer_id")
     fi
 fi
 
@@ -252,7 +310,16 @@ fi
 step "Creating the disk image"
 ditto "$app" "$out/dmg/$app_name"
 ln -s /Applications "$out/dmg/Applications"
-hdiutil create -quiet -volname "Riso Todos" -srcfolder "$out/dmg" -fs HFS+ -format UDZO "$dmg"
+attempt=1
+while true; do
+    rm -f "$dmg"
+    if hdiutil create -quiet -volname "Riso Todos" -srcfolder "$out/dmg" -fs HFS+ -format UDZO "$dmg"; then
+        break
+    fi
+    [ "$attempt" -lt 3 ] || die "couldn't create the disk image"
+    attempt=$((attempt + 1))
+    sleep 3
+done
 
 if $dry_run; then
     step "Dry run finished"
@@ -265,9 +332,15 @@ notarize "$dmg"
 xcrun stapler staple "$dmg"
 
 step "Checking Gatekeeper"
+xcrun stapler validate "$app"
+xcrun stapler validate "$dmg"
 spctl --assess --type execute --verbose=2 "$app"
 spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
 shasum -a 256 "$dmg"
+
+step "Uploading debug symbols to Sentry"
+SENTRY_AUTH_TOKEN="$sentry_token" sentry-cli debug-files upload --wait \
+    --org "$SENTRY_ORG" --project "$SENTRY_PROJECT" "$archive/dSYMs"
 
 if $draft; then
     step "Drafting the GitHub release"
