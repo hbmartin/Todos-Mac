@@ -383,8 +383,6 @@ public struct AppView: View {
                     store.send(.bridge(.discardAndUnlink(review)))
                 }
             }
-        } else if let review = store.bridge.recoveryReview {
-            RecoveryChoices(review: review) { store.send(.bridge(.resolveRecovery(review, $0))) }
         } else if store.bridge.hasDeletionReview {
             let revision = store.bridge.deletionRevision
             if store.bridge.reviewingFailedClear {
@@ -407,6 +405,8 @@ public struct AppView: View {
                 Button("Restore") { store.send(.bridge(.resolve(false, revision: revision))) }
                 Button("Apply", role: .destructive) { store.send(.bridge(.resolve(true, revision: revision))) }
             }
+        } else if let review = store.bridge.recoveryReview {
+            RecoveryChoices(review: review) { store.send(.bridge(.resolveRecovery(review, $0))) }
         }
         ForEach(Array(store.failedWrites.enumerated()), id: \.offset) { _, mutation in
             if case let .text(_, field, value, _) = mutation {
