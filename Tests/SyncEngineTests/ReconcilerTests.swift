@@ -45,6 +45,25 @@ struct ReconcilerTests {
         #expect(!edited.todos["a"]!.sameFields(as: original.todos["a"]!))
     }
 
+    @Test(arguments: [true, false])
+    func independentRecoveryFields(journaled: Bool) {
+        var phone = base
+        var apple = base
+        apple.todos["a"]?.completed = true
+        apple.todos["a"]?.completedAt = list.createdAt.addingTimeInterval(10)
+        apple.todos["a"]?.priority = .high
+        apple.todos["a"]?.due = DueDate(rawValue: "2027-01-02")
+        apple.todos["a"]?.updatedAt = list.createdAt.addingTimeInterval(20)
+        phone.todos["a"]?.notes = "Phone"
+        phone.todos["a"]?.updatedAt = list.createdAt.addingTimeInterval(30)
+        let plan = Reconciler.plan(shadow: .init(), apple: apple, document: phone, linked: [:],
+            recoveredItems: journaled ? [] : ["a"], recoveryBase: base,
+            journal: journaled ? base.todos : [:], appleJournal: journaled ? base.todos : [:])
+        var expected = apple.todos["a"]!
+        expected.notes = "Phone"
+        #expect(plan.target.todos["a"]?.sameFields(as: expected) == true)
+    }
+
     @Test func missingRecoveryRevisionKeepsNewerMove() {
         let work = TodoList(name: "Work")
         var phone = base

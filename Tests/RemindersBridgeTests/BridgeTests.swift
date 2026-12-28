@@ -2888,3 +2888,164 @@ extension BridgeTests {
         #expect(try document.snapshot().todos.count == 1)
     }
 }
+
+extension BridgeTests {
+    @Test(arguments: ["outage", "ordinary", "move", "privateMove", "recovered", "private", "normalized", "restart", "neverHeld", "invalidDue"])
+    func disconnectRecovery(_ scenario: String) async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        let store = ShadowStore(url: file)
+        let document = try TodoDocument()
+        let inbox = TodoList(name: "Inbox")
+        let work = TodoList(name: "Work")
+        var original = TodoItem(title: "Trip", listId: inbox.id)
+        original.due = DueDate(rawValue: "2027-04-01")
+        try document.edit {
+            $0.lists[inbox.id] = inbox
+            $0.lists[work.id] = work
+            $0.todos[original.id] = original
+        }
+        let id = original.id
+        var saved = Shadow(calendars: [inbox.id: "inbox", work.id: "work"], identifiers: [id: "apple"])
+        saved.snapshot.lists = try document.snapshot().lists
+        saved.heads = document.heads
+        if ["recovered", "private"].contains(scenario) {
+            saved.recoveryHeads = document.heads
+            saved.recoveredItems = [id]
+        } else {
+            saved.journal = [id: original]
+        }
+        if !["neverHeld", "private", "invalidDue"].contains(scenario) { saved.heldMoves = [id: "apple"] }
+        var apple = original
+        if scenario == "normalized" {
+            apple.completed = true
+            apple.completedAt = Date(timeIntervalSince1970: 1000)
+            saved.appleJournal = [id: apple]
+        }
+        if ["private", "privateMove"].contains(scenario) { apple.notes = "Private" }
+        apple.updatedAt = Date().addingTimeInterval(90)
+        apple.listId = "inbox"
+        fake.rows = [AppleItem(identifier: "apple", item: apple)]
+        try store.save(saved)
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        if scenario == "invalidDue" {
+            fake.lists.append(AppleList(id: "work", name: "Work"))
+            guard case .Object(let todos, _) = try document.raw.get(obj: .ROOT, key: "todos"),
+                case .Object(let row, _) = try document.raw.get(obj: todos, key: id)
+            else { throw SchemaError.invalid("todos") }
+            try document.raw.put(obj: row, key: "due", value: .String("broken"))
+            try await bridge.pass()
+            #expect(fake.rows[0].item.due == original.due)
+            return
+        }
+        try document.edit {
+            if scenario == "ordinary" {
+                let task = TodoItem(title: "Ordinary", listId: inbox.id)
+                $0.todos[task.id] = task
+            } else {
+                $0.todos[id]?.priority = .high
+            }
+            if ["move", "privateMove"].contains(scenario) { $0.todos[id]?.listId = work.id }
+        }
+        bridge.toggle("inbox", enabled: false)
+        if ["outage", "ordinary"].contains(scenario) {
+            for _ in 0..<2 {
+                await #expect(throws: BridgeError.self) { try await bridge.pass() }
+                #expect((bridge.status.unlinkReview != nil) == (scenario == "outage"))
+                #expect(bridge.status.lists.contains { $0.id == "work" })
+                #expect(bridge.status.error != nil)
+            }
+        }
+        fake.lists.append(AppleList(id: "work", name: "Work"))
+        if scenario == "restart" {
+            let failed = try BridgeCoordinator(gateway: fake, document: document.reader, store: store) { _, _ in
+                throw BridgeError.access
+            }
+            await #expect(throws: BridgeError.self) { try await failed.pass() }
+        }
+        let active = scenario == "restart"
+            ? try BridgeCoordinator(gateway: fake, document: document, store: store) : bridge
+        try await active.pass()
+        #expect(try document.snapshot().todos[id]?.notes != "Private")
+        try await active.pass()
+        let row = try #require(fake.rows.first { $0.identifier == "apple" })
+        if ["private", "privateMove"].contains(scenario) {
+            #expect(active.status.unlinkReview != nil)
+            #expect(row.item.notes == "Private")
+            #expect(row.item.priority == .none)
+            #expect(try document.snapshot().todos[id]?.notes == "")
+        } else {
+            #expect(active.status.disconnecting.isEmpty)
+            if scenario == "ordinary" {
+                #expect(fake.rows.contains { $0.item.title == "Ordinary" })
+            } else {
+                #expect(row.item.priority == .high)
+            }
+            if scenario == "move" { #expect(row.item.listId == "work") }
+            if scenario == "normalized" { #expect(row.item.completed) }
+        }
+    }
+}
+
+extension BridgeTests {
+    @Test(arguments: ["legacy", "interrupted", "paired"])
+    func recoveryChoices(_ scenario: String) async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        let document = try TodoDocument()
+        let store = ShadowStore(url: file)
+        let list = TodoList(name: "Inbox")
+        let original = TodoItem(title: "Trip", listId: list.id)
+        let id = original.id
+        var saved = Shadow(calendars: [list.id: "inbox"], identifiers: [id: "apple"])
+        saved.journal = [id: original]
+        if scenario == "paired" { saved.appleJournal = [id: original] }
+        if scenario == "interrupted" { saved.saving = [id: original] }
+        try store.save(saved)
+        try document.edit {
+            $0.lists[list.id] = list
+            $0.todos[id] = original
+            $0.todos[id]?.priority = .high
+            $0.todos[id]?.due = DueDate(rawValue: "2027-01-02")
+            $0.todos[id]?.completed = true
+            $0.todos[id]?.completedAt = Date(timeIntervalSince1970: 1000)
+        }
+        var apple = original
+        apple.listId = "inbox"
+        apple.updatedAt = Date().addingTimeInterval(90)
+        if scenario == "paired" { apple.title = "Newer Apple title" }
+        fake.rows = [AppleItem(identifier: "apple", item: apple)]
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        try await bridge.pass()
+        if scenario == "paired" {
+            #expect(bridge.status.recoveryReview == nil)
+            #expect(fake.rows[0].item.priority == .high)
+            #expect(fake.rows[0].item.completed)
+            #expect(fake.rows[0].item.due?.rawValue == "2027-01-02")
+            #expect(try document.snapshot().todos[id]?.title == apple.title)
+            return
+        }
+        let review = try #require(bridge.status.recoveryReview)
+        #expect(review.fields == [.priority, .due, .completion])
+        #expect(bridge.status.deletionBlocked(id))
+        #expect(fake.writes == 0)
+        bridge.resolveRecovery(review, useApple: [.priority])
+        fake.rows[0].item.priority = .medium
+        try await bridge.pass()
+        #expect(fake.writes == 0)
+        let refreshed = try #require(bridge.status.recoveryReview)
+        #expect(refreshed != review)
+        bridge.resolveRecovery(refreshed, useApple: [.priority])
+        try await bridge.pass()
+        try await bridge.pass()
+        let result = try #require(try document.snapshot().todos[id])
+        #expect(result.priority == .medium)
+        #expect(result.completed)
+        #expect(result.due?.rawValue == "2027-01-02")
+        #expect(fake.rows[0].item.priority == .medium)
+        #expect(fake.rows[0].item.completed)
+        #expect(bridge.status.recoveryReview == nil)
+        #expect(!bridge.status.deletionBlocked(id))
+        #expect(try store.load().appleJournal?.isEmpty != false)
+    }
+}
