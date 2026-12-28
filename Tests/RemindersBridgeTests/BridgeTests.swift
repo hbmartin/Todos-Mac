@@ -464,6 +464,81 @@ import TodoModel
         }
     }
 
+    @Test(arguments: ["text", "move", "readOnly"])
+    func editsDuringRelink(scenario: String) async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        fake.lists.append(AppleList(id: "work", name: "Work", writable: scenario != "readOnly"))
+        let document = try TodoDocument()
+        let store = ShadowStore(url: file)
+        let inbox = TodoList(name: "Inbox")
+        let work = TodoList(name: "Work")
+        let row = try fake.save(TodoItem(title: "Trip", listId: "inbox"), calendar: "inbox", identifier: nil)
+        let id = newID()
+        try document.edit {
+            $0.lists[inbox.id] = inbox
+            $0.lists[work.id] = work
+            var item = row.item
+            item.id = id
+            item.listId = inbox.id
+            $0.todos[id] = item
+        }
+        try store.save(Shadow(requiresRelinking: true))
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        try await bridge.pass()
+        let review = try #require(bridge.status.relinkReview)
+        if scenario == "text" {
+            fake.rows[0].item.title = "Trip to Rome"
+            fake.rows[0].item.notes = "Take passport"
+            fake.rows[0].item.updatedAt = Date().addingTimeInterval(60)
+        } else if scenario == "move" {
+            try document.edit {
+                $0.todos[id]?.listId = work.id
+                $0.todos[id]?.updatedAt = Date().addingTimeInterval(60)
+            }
+        }
+        let choices: [String: ListDestination] = [inbox.id: .existing("inbox"), work.id: .existing("work")]
+        #expect(review.accepts(choices))
+        try bridge.relink(review, choices: choices)
+        try await bridge.pass()
+        try await bridge.pass()
+        let snapshot = try document.snapshot()
+        #expect(bridge.status.relinkReview == nil)
+        #expect(fake.lists.count == 2)
+        #expect(fake.rows.count == 1)
+        #expect(snapshot.todos.count == 1)
+        #expect(fake.rows.first?.identifier == row.identifier)
+        #expect(fake.rows.first?.item.listId == (scenario == "move" ? "work" : "inbox"))
+        #expect(snapshot.todos[id]?.listId == (scenario == "move" ? work.id : inbox.id))
+        if scenario == "text" {
+            #expect(snapshot.todos[id]?.title == "Trip to Rome")
+            #expect(snapshot.todos[id]?.notes == "Take passport")
+            #expect(fake.rows.first?.item.notes == "Take passport")
+        }
+    }
+
+    @Test func relinkingWithoutWriteAccess() async throws {
+        let files = FileManager.default
+        try files.createDirectory(at: file.appending(path: "Previous-" + UUID().uuidString), withIntermediateDirectories: true)
+        defer {
+            try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
+            try? files.removeItem(at: file)
+        }
+        try files.setAttributes([.posixPermissions: 0o500], ofItemAtPath: file.path)
+        let document = try TodoDocument()
+        let inbox = TodoList(name: "Inbox")
+        try document.edit { $0.lists[inbox.id] = inbox }
+        let store = ShadowStore(url: file.appending(path: "shadow.json"))
+        let fake = Fake()
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        #expect(bridge.status.requiresRelinking)
+        #expect(!files.fileExists(atPath: store.url.path))
+        try await bridge.pass()
+        #expect(bridge.status.relinkReview != nil)
+        #expect(fake.lists.count == 1)
+        #expect(fake.writes == 0)
+    }
+
     @Test func reviewAfterEarlierUpgrade() async throws {
         let files = FileManager.default
         defer { try? files.removeItem(at: file) }

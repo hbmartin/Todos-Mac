@@ -203,7 +203,8 @@ private struct RelinkLists: View {
     @State private var choices: [String: ListDestination] = [:]
 
     private func calendarLabel(_ calendar: AppleList) -> String {
-        let label = [calendar.name, calendar.account].compactMap { $0 }.joined(separator: " · ")
+        let label = [calendar.name, calendar.account, calendar.writable ? nil : "Read-only"]
+            .compactMap { $0 }.joined(separator: " · ")
         let duplicate = review.calendars.contains {
             $0.id != calendar.id && $0.name == calendar.name && $0.account == calendar.account
         }
@@ -314,7 +315,7 @@ public struct AppView: View {
     }
 
     private var attentionTitle: String {
-        if store.bridge.relinkReview != nil { return "Reconnect recovered lists" }
+        if store.bridge.requiresRelinking { return "Reconnect recovered lists" }
         if store.bridge.hasDeletionReview || store.bridge.unlinkReview != nil { return "Changes need review" }
         if store.network?.storageFailure != nil { return "Couldn’t save changes" }
         if store.bridge.error != nil { return "Reminders sync needs attention" }
@@ -500,7 +501,7 @@ public struct AppView: View {
                     isOn: Binding(
                         get: { store.bridge.enabled.contains(list.id) },
                         set: { store.send(.bridge(.toggle(list.id, $0))) }))
-                    .disabled(store.bridge.relinkReview != nil)
+                    .disabled(store.bridge.requiresRelinking)
             }
             Divider()
             Toggle("Launch at login", isOn: Binding(get: { store.login }, set: { store.send(.login($0)) }))

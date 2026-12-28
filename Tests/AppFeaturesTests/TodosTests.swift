@@ -1023,6 +1023,17 @@ import TodoModel
         #expect(store.state.todos[id: item.id]?.drafts.isEmpty == true)
     }
 
+    @Test func blockDeletionUntilRelink() async {
+        var item = TodoItem(title: "Trip", listId: list.id)
+        item.completed = true
+        var state = Todos.State(todos: [.init(item: item)])
+        state.bridge.requiresRelinking = true
+        let store = TestStore(initialState: state) { reducer { _ in Issue.record("Unexpected edit") } }
+        await store.send(.todos(.element(id: item.id, action: .delete)))
+        await store.send(.todos(.element(id: item.id, action: .clearCompleted)))
+        #expect(store.state.removing.isEmpty)
+    }
+
     @Test(arguments: ["reopen", "move", "rename"]) func clearSkipsChangedReminder(change: String) async {
         var item = TodoItem(title: "One", listId: list.id)
         item.completed = true

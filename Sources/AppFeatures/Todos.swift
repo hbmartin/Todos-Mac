@@ -263,6 +263,10 @@ struct Todos {
                 state.removing[id] = nil
                 return .cancel(id: id)
             case .expire(let id):
+                if state.bridge.requiresRelinking {
+                    state.removing[id] = nil
+                    return .cancel(id: id)
+                }
                 guard let deletion = state.removing[id], deletion != .saving else { return .none }
                 if case .clearing(let confirmed) = deletion {
                     guard let row = state.todos[id: id], confirmed.completed,
@@ -293,7 +297,7 @@ struct Todos {
                 case .priority(let value): return write(.priority(id, value), state: &state)
                 case .due(let value): return write(.due(id, value), state: &state)
                 case .delete, .clearCompleted:
-                    guard state.removing[id] == nil, let row = state.todos[id: id] else { return .none }
+                    guard !state.bridge.requiresRelinking, state.removing[id] == nil, let row = state.todos[id: id] else { return .none }
                     state.removing[id] = action == .clearCompleted ? .clearing(row.item) : .undoable
                     return .run { send in
                         try await clock.sleep(for: .seconds(6))
