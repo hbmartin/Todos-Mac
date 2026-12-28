@@ -2890,7 +2890,7 @@ extension BridgeTests {
 }
 
 extension BridgeTests {
-    @Test(arguments: ["outage", "ordinary", "move", "privateMove", "recovered", "private", "normalized", "retryNormalized", "restart", "neverHeld", "invalidDue"])
+    @Test(arguments: ["outage", "ordinary", "move", "privateMove", "deletedMove", "deletedRecoveredMove", "recovered", "private", "normalized", "retryNormalized", "restart", "neverHeld", "invalidDue"])
     func disconnectRecovery(_ scenario: String) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
@@ -2909,7 +2909,7 @@ extension BridgeTests {
         var saved = Shadow(calendars: [inbox.id: "inbox", work.id: "work"], identifiers: [id: "apple"])
         saved.snapshot.lists = try document.snapshot().lists
         saved.heads = document.heads
-        if ["recovered", "private"].contains(scenario) {
+        if ["recovered", "private", "deletedRecoveredMove"].contains(scenario) {
             saved.recoveryHeads = document.heads
             saved.recoveredItems = [id]
         } else {
@@ -2945,7 +2945,7 @@ extension BridgeTests {
             } else {
                 $0.todos[id]?.priority = .high
             }
-            if ["move", "privateMove"].contains(scenario) { $0.todos[id]?.listId = work.id }
+            if ["move", "privateMove", "deletedMove", "deletedRecoveredMove"].contains(scenario) { $0.todos[id]?.listId = work.id }
         }
         bridge.toggle("inbox", enabled: false)
         if ["outage", "ordinary"].contains(scenario) {
@@ -2957,6 +2957,20 @@ extension BridgeTests {
             }
         }
         fake.lists.append(AppleList(id: "work", name: "Work"))
+        if ["deletedMove", "deletedRecoveredMove"].contains(scenario) {
+            fake.rejected.insert(id)
+            try await bridge.pass()
+            #expect(fake.attempts == 1)
+            fake.rejected.remove(id)
+            fake.rows.removeAll()
+            let restarted = try BridgeCoordinator(gateway: fake, document: document, store: store)
+            try await restarted.pass()
+            try await restarted.pass()
+            #expect(fake.rows.isEmpty)
+            #expect(restarted.status.unlinkReview != nil)
+            #expect(try document.snapshot().todos[id]?.listId == work.id)
+            return
+        }
         if scenario == "retryNormalized" {
             fake.rejected.insert(id)
             try await bridge.pass()
