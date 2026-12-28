@@ -75,8 +75,31 @@ cd "$(dirname "$0")/.."
 expand_value() {
     local _env_rest=$1 _env_result= _env_name _env_command _env_output
     local _env_variable='^\$([A-Za-z_][A-Za-z0-9_]*)|^\$\{([A-Za-z_][A-Za-z0-9_]*)\}'
-    while [[ "$_env_rest" == *'$'* ]]; do
+    while :; do
         local _env_prefix=${_env_rest%%\$*}
+        # Inspect only literal text outside substitutions. A comment may
+        # contain quotes or dollars, and a command may contain literal #s.
+        if [ -n "$_env_quote" ]; then
+            if [[ "$_env_prefix" == *"$_env_quote"* ]]; then
+                _env_result+=${_env_prefix%%"$_env_quote"*}
+                _env_rest=${_env_rest#*"$_env_quote"}
+                _env_rest=${_env_rest#"${_env_rest%%[![:space:]]*}"}
+                [[ -z "$_env_rest" || "$_env_rest" == '#'* ]] || return 1
+                break
+            fi
+        else
+            if [[ "$_env_prefix" == *[[:space:]]'#'* ]]; then
+                _env_prefix=${_env_prefix%%[[:space:]]\#*}
+                _env_prefix=${_env_prefix%"${_env_prefix##*[![:space:]]}"}
+                _env_result+=$_env_prefix
+                break
+            fi
+        fi
+        if [[ "$_env_rest" != *'$'* ]]; then
+            [ -z "$_env_quote" ] || return 1
+            _env_result+=$_env_rest
+            break
+        fi
         if [[ "$_env_prefix" == *\\ ]]; then
             _env_result+=${_env_prefix%?}'$'
             _env_rest=${_env_rest#*\$}
@@ -106,7 +129,7 @@ expand_value() {
             _env_result+='$'
         fi
     done
-    _env_value=$_env_result$_env_rest
+    _env_value=$_env_result
 }
 
 load_env() {
@@ -142,22 +165,15 @@ load_env() {
                     _env_cont=${_env_cont%$'\r'}
                     _env_value="${_env_value}"$'\n'"${_env_cont}"
                 done
-                # Ignore quotes inside a trailing comment.
-                local _env_comment="^(.*${_env_quote})[[:space:]]+#"
-                if [[ $_env_value =~ $_env_comment ]]; then _env_value=${BASH_REMATCH[1]}; fi
-                _env_rest=${_env_value##*"$_env_quote"}
-                _env_value=${_env_value%"$_env_quote"*}
-                _env_rest=${_env_rest#"${_env_rest%%[![:space:]]*}"}
-                case "$_env_rest" in
-                    "" | \#*) ;;
-                    *) return 1 ;;
-                esac
+                if [ "$_env_quote" = "'" ]; then
+                    _env_rest=${_env_value#*"$_env_quote"}
+                    _env_value=${_env_value%%"$_env_quote"*}
+                    _env_rest=${_env_rest#"${_env_rest%%[![:space:]]*}"}
+                    [[ -z "$_env_rest" || "$_env_rest" == '#'* ]] || return 1
+                fi
                 ;;
+            \#*) _env_value="" ;;
             *)
-                case "$_env_value" in
-                    \#*) _env_value="" ;;
-                    *) _env_value=${_env_value%%[[:space:]]\#*} ;;
-                esac
                 _env_value=${_env_value%"${_env_value##*[![:space:]]}"}
                 ;;
         esac
