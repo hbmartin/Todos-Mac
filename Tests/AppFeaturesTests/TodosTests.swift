@@ -269,13 +269,16 @@ import TodoModel
             try Data(id.utf8).write(to: legacy.appending(path: "document-id"))
             if scenario == "legacyImport" {
                 let item = TodoItem(title: "Milk", listId: list.id)
+                let pending = TodoItem(title: "Interrupted save", listId: list.id)
                 let localOnly = TodoItem(title: "Local only", listId: list.id)
                 try document.edit {
                     $0.todos[item.id] = item
                     $0.todos[localOnly.id] = localOnly
+                    $0.todos[pending.id] = pending
                 }
                 var interrupted = mapping
                 interrupted.identifiers[item.id] = "apple"
+                interrupted.pending[pending.id] = pending
                 try ShadowStore(url: legacy.appending(path: "shadow.json")).save(interrupted)
             } else if scenario == "pendingDeletion" {
                 try data.write(to: legacy.appending(path: "shadow.json"))
@@ -289,8 +292,8 @@ import TodoModel
         switch scenario {
         case "legacyImport":
             let recovered = try ShadowStore(url: shadow).load()
-            #expect(recovered.recoveredItems == Set(recovered.identifiers.keys))
-            #expect(recovered.recoveredItems?.count == 1)
+            #expect(recovered.recoveredItems == Set(recovered.identifiers.keys).union(recovered.pending.keys))
+            #expect(recovered.recoveredItems?.count == 2)
         case "pendingDeletion": #expect(try Data(contentsOf: shadow) == data)
         case "lagging": #expect(try ShadowStore(url: shadow).load().calendars == mapping.calendars)
         default: #expect(files.fileExists(atPath: devices.path))
