@@ -2609,7 +2609,7 @@ extension BridgeTests {
 }
 
 extension BridgeTests {
-    @Test(arguments: ["return", "external", "unlink", "discard", "publish", "repeat", "recover", "relink"])
+    @Test(arguments: ["return", "external", "unlink", "discard", "publish", "export", "repeat", "recover", "relink"])
     func interruptedJournal(scenario: String) async throws {
         let checkpoint = file.appendingPathExtension("checkpoint")
         defer {
@@ -2648,14 +2648,22 @@ extension BridgeTests {
                 let review = try #require(bridge.status.relinkReview)
                 try await bridge.relink(review, choices: [list.id: .existing("inbox")])
             }
-        case "publish", "repeat":
-            fake.rows[0].item.title = "Apple"
+        case "publish", "repeat", "export":
+            if scenario == "export" {
+                try document.edit { $0.todos[item.id]?.title = "Exported" }
+            } else {
+                fake.rows[0].item.title = "Apple"
+            }
             try document.edit { $0.todos[item.id]?.notes = "Phone notes" }
             let failed = try BridgeCoordinator(gateway: fake, document: document.reader, store: store) { branch, _ in
                 if scenario == "repeat" { try document.merge(branch) }
                 throw BridgeError.access
             }
             await #expect(throws: BridgeError.self) { try await failed.pass() }
+            if scenario == "export" {
+                #expect(fake.rows[0].item.title == "Exported")
+                fake.rows[0].item.title = "After export"
+            }
             if scenario == "repeat" { fake.rows[0].item.title = "Second" }
         default:
             fake.rows[0].item.listId = "private"
@@ -2692,7 +2700,7 @@ extension BridgeTests {
         try await resumed.pass()
         try await resumed.pass()
         let result = try document.snapshot()
-        let expected = ["return": "Apple", "publish": "Apple", "repeat": "Second"][scenario] ?? "Phone"
+        let expected = ["return": "Apple", "publish": "Apple", "repeat": "Second", "export": "After export"][scenario] ?? "Phone"
         #expect(result.todos.count == 1)
         #expect(result.todos[item.id]?.title == expected)
         let shared = fake.rows.filter { $0.item.listId == "inbox" }

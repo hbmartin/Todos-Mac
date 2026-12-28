@@ -1211,7 +1211,7 @@ public struct BridgeStatus: Equatable, Sendable {
             }
             waiting.subtract(forced.intersection(requestedUnlinks))
         }
-        try apply(&plan, apple: apple, identifiers: &ids, retry: &retry, waiting: waiting,
+        try apply(&plan, apple: apple, remote: remote, identifiers: &ids, retry: &retry, waiting: waiting,
             approved: approved)
         // Until publication succeeds, Restore must still cover every rejected
         // reminder from the reviewed batch if a calendar survived.
@@ -1461,7 +1461,8 @@ public struct BridgeStatus: Equatable, Sendable {
     }
 
     private func apply(
-        _ plan: inout Plan, apple: DocumentSnapshot, identifiers: inout [String: String], retry: inout Retry,
+        _ plan: inout Plan, apple: DocumentSnapshot, remote: DocumentSnapshot,
+        identifiers: inout [String: String], retry: inout Retry,
         waiting: Set<String>, approved: Bool
     ) throws {
         var protectedLists = Set<String>()
@@ -1544,9 +1545,11 @@ public struct BridgeStatus: Equatable, Sendable {
                 retry.movedFromLists[source, default: []].insert(original)
             }
             identifiers[item.id] = saved.identifier
-            if shadow.snapshot.todos[item.id] == nil && shadow.journal?[item.id] == nil &&
-                shadow.recoveredItems?.contains(item.id) != true {
-                shadow.record(item)
+            // EventKit now has the exported fields. Until publication, compare
+            // against the document we read, which excludes uncommitted imports.
+            if shadow.snapshot.todos[item.id] == nil, let exported = remote.todos[item.id],
+                shadow.journal?[item.id] != nil || shadow.recoveredItems?.contains(item.id) != true {
+                shadow.record(exported)
             }
             shadow.identifiers[item.id] = saved.identifier
             shadow.pending[item.id] = nil
