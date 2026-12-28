@@ -9,25 +9,61 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release
 
 jobs:
-  release:
-    # Release only reviewed code. Other branches skip this job.
+  # Package macros and build tools run here, so this job gets no secrets.
+  build:
+    # Release only reviewed code. Other branches skip this workflow.
     if: github.ref == 'refs/heads/main'
     runs-on: macos-26
-    environment: release
-    timeout-minutes: 120
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The build number counts commits.
           fetch-depth: 0
           persist-credentials: false
-      - run: brew install xcodegen getsentry/tools/sentry-cli
+      - run: scripts/ci-tools.sh xcodegen
+      - name: Build the archive
+        env:
+          VERSION: ${{ inputs.version }}
+          SENTRY_DSN: ${{ vars.SENTRY_DSN }}
+        run: |
+          scripts/release.sh "$VERSION" --build
+          # Artifacts drop symbolic links and permissions, so upload a tar file.
+          tar -cf "$RUNNER_TEMP/archive.tar" -C build/release TodosSync.xcarchive
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archive
+          path: ${{ runner.temp }}/archive.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  sign:
+    needs: build
+    runs-on: macos-26
+    environment: release
+    timeout-minutes: 150
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: archive
+          path: ${{ runner.temp }}/archive
+      - name: Unpack the archive
+        run: |
+          mkdir -p build/release
+          tar -xf "$RUNNER_TEMP/archive/archive.tar" -C build/release
+      - run: scripts/ci-tools.sh sentry-cli
       - name: Import the signing certificate
         env:
           DEVELOPER_ID_P12: ${{ secrets.DEVELOPER_ID_P12 }}
@@ -39,13 +75,13 @@ jobs:
           password=$(openssl rand -hex 24)
           printf '%s' "$DEVELOPER_ID_P12" | base64 --decode > "$certificate"
           security create-keychain -p "$password" "$keychain"
-          security set-keychain-settings -lut 7200 "$keychain"
+          security set-keychain-settings -lut 10800 "$keychain"
           security unlock-keychain -p "$password" "$keychain"
           security import "$certificate" -f pkcs12 -k "$keychain" -P "$DEVELOPER_ID_P12_PASSWORD" -T /usr/bin/codesign
           rm "$certificate"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" > /dev/null
           security list-keychains -d user -s "$keychain" login.keychain-db
-      - name: Build, notarize and draft the release
+      - name: Sign, notarize and draft the release
         env:
           VERSION: ${{ inputs.version }}
           APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
@@ -57,15 +93,9 @@ jobs:
           SENTRY_PROJECT: ${{ vars.SENTRY_PROJECT }}
           SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
           GH_TOKEN: ${{ github.token }}
-        run: |
-          umask 077
-          export NOTARY_KEY_PATH="$RUNNER_TEMP/notary.p8"
-          printf '%s\n' "$NOTARY_KEY" > "$NOTARY_KEY_PATH"
-          unset NOTARY_KEY
-          umask 022
-          scripts/release.sh "$VERSION" --draft-release
+        run: scripts/release.sh "$VERSION" --sign --draft-release
       - name: Delete the signing credentials
         if: always()
         run: |
           security delete-keychain "$RUNNER_TEMP/release.keychain-db" || true
-          rm -f "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/notary.p8"
+          rm -f "$RUNNER_TEMP/certificate.p12"

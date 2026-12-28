@@ -168,10 +168,9 @@ public enum CheckpointHistory {
 
 @AutomergeRepo final class Checkpoint {
     let url: URL
-    private(set) var error: Error?
-    var failure: String? {
-        error == nil ? nil : "Could not save edits. Check available disk space and permissions."
-    }
+    private(set) var failure: String?
+    // Kept after a later save succeeds, so a brief failure can still be reported.
+    private(set) var lastError: Error?
 
     init(directory: URL) {
         url = directory.appendingPathComponent("checkpoint")
@@ -180,9 +179,10 @@ public enum CheckpointHistory {
     func save(_ document: TodoDocument) throws {
         do {
             try document.raw.fork().save().write(to: url, options: .atomic)
-            error = nil
+            failure = nil
         } catch {
-            self.error = error
+            failure = "Could not save edits. Check available disk space and permissions."
+            lastError = error
             throw error
         }
     }
@@ -276,7 +276,7 @@ enum KeychainEvent: Sendable {
         return warnings.isEmpty ? nil : warnings.joined(separator: " ")
     }
     public var storageFailure: String? { storage.failure }
-    public var storageError: Error? { storage.error }
+    public var lastStorageError: Error? { storage.lastError }
     public var pairingStatus: (pin: String, seconds: Int)? {
         guard let current = listener?.window.current else { return nil }
         return (current.pin, Int(ContinuousClock.now.duration(to: current.deadline).components.seconds) + 1)

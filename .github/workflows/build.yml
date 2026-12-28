@@ -17,7 +17,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: swift test
@@ -26,11 +26,11 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: brew install xcodegen
-      - name: Package an unsigned release
+      - run: scripts/ci-tools.sh xcodegen
+      - name: Check the release build and packaging
         run: scripts/release.sh 0.0.0 --dry-run
       - name: Test crash report scrubbing
         run: >-
