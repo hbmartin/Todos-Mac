@@ -12,6 +12,7 @@ import TodoModel
     var access = true
     var authorized: Bool { access }
     var rejected = Set<String>()
+    var onReject: (() -> Void)?
     var missingOnDelete = false
     var normalizedTitle: String?
     var crash = false
@@ -34,7 +35,10 @@ import TodoModel
     }
     func save(_ item: TodoItem, calendar: String, identifier: String?) throws -> AppleItem {
         attempts += 1
-        if rejected.contains(item.id) { throw CocoaError(.fileWriteUnknown) }
+        if rejected.contains(item.id) {
+            onReject?()
+            throw CocoaError(.fileWriteUnknown)
+        }
         writes += 1
         let key = identifier ?? newID()
         rows.removeAll { $0.identifier == key }
@@ -3384,5 +3388,153 @@ extension BridgeTests {
         #expect(bridge.status.recoveryReview == nil)
         #expect(!bridge.status.deletionBlocked(id))
         #expect(try store.load().appleJournal?.isEmpty != false)
+    }
+
+    @Test func incompatibleShadowPreservesChoicesAndPauses() throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        let document = try TodoDocument()
+        let other = try TodoDocument()
+        let list = TodoList(name: "Inbox")
+        let item = TodoItem(title: "Saved", listId: list.id)
+        try other.edit {
+            $0.lists[list.id] = list
+            $0.todos[item.id] = item
+        }
+        var saved = Shadow(calendars: [list.id: "inbox"], identifiers: [item.id: "apple"])
+        saved.heads = other.heads
+        saved.awaitingChoice = [item.id: item]
+        saved.choiceHeads = [item.id: other.heads]
+        let store = ShadowStore(url: file)
+        try store.save(saved)
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        #expect(bridge.status.error?.contains("belongs to another document") == true)
+        #expect(bridge.shadow.awaitingChoice?[item.id] == item)
+    }
+
+    @Test(arguments: [false, true])
+    func discardMoveRestoresMovedSiblingAndUnavailableSource(unavailableSource: Bool) async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        fake.lists.append(AppleList(id: "work", name: "Work"))
+        fake.lists.append(AppleList(id: "home", name: "Home"))
+        let item = TodoItem(title: "Keep", listId: "work")
+        var sibling = TodoItem(title: "Moved sibling", listId: "work")
+        sibling.externalID = "sib-ext"
+        fake.rows = [
+            AppleItem(identifier: "a", item: item),
+            AppleItem(identifier: "sib", item: sibling),
+        ]
+        let document = try TodoDocument()
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: .init(url: file))
+        bridge.toggles = ["inbox": true, "work": true, "home": true]
+        try await bridge.pass()
+        let work = try #require(bridge.documentList(for: "work"))
+        let inbox = try #require(bridge.documentList(for: "inbox"))
+        let home = try #require(bridge.documentList(for: "home"))
+        bridge.shadow.recoveredItems = Set(bridge.shadow.snapshot.todos.keys)
+        bridge.shadow.recoveryHeads = document.heads
+        bridge.shadow.snapshot = DocumentSnapshot()
+        fake.lists[0].writable = false
+        fake.rejected = [item.id]
+        try document.edit {
+            $0.todos[item.id]?.listId = inbox
+            $0.unlink(work)
+        }
+        if unavailableSource {
+            fake.lists.removeAll { $0.id == "work" }
+        } else {
+            var moved = fake.rows[1].item
+            moved.listId = "home"
+            moved.externalID = "sib-ext"
+            fake.rows[1] = AppleItem(identifier: "sib-moved", item: moved)
+        }
+        bridge.toggles["inbox"] = false
+        try await bridge.pass()
+        let approval = try #require(bridge.status.unlinkReview)
+        bridge.approvedUnlink = approval
+        if unavailableSource {
+            await #expect(throws: BridgeError.self) { try await bridge.pass() }
+            #expect(bridge.status.unlinkReview == nil)
+            #expect(bridge.shadow.unlinking.isEmpty)
+            #expect(try document.snapshot().lists[inbox] == nil)
+            #expect(try document.snapshot().lists[work]?.name == "Work")
+            #expect(try document.snapshot().todos[item.id]?.listId == work)
+            #expect(try document.snapshot().todos[sibling.id]?.listId == work)
+            fake.lists.append(AppleList(id: "work", name: "Work"))
+            try await bridge.pass()
+            #expect(fake.rows.count == 2)
+            #expect(try document.snapshot().todos.count == 2)
+        } else {
+            try await bridge.pass()
+            #expect(try document.snapshot().lists[inbox] == nil)
+            #expect(try document.snapshot().lists[work]?.name == "Work")
+            #expect(try document.snapshot().todos[item.id]?.listId == work)
+            #expect(try document.snapshot().todos[sibling.id]?.listId == home)
+            #expect(fake.rows.count == 2)
+            #expect(fake.rows.contains { $0.identifier == "sib-moved" && $0.item.listId == "home" })
+        }
+    }
+
+    @Test func restoreListPreservesCompletedJournalItemWithoutChoice() async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        let document = try TodoDocument()
+        let store = ShadowStore(url: file)
+        let list = TodoList(name: "Inbox")
+        var done = TodoItem(title: "Done", listId: list.id)
+        done.completed = true
+        done.completedAt = Date(timeIntervalSince1970: 1000)
+        var saved = Shadow(calendars: [list.id: "inbox"], identifiers: [done.id: "done-apple"])
+        saved.linked[list.id] = .distantFuture
+        saved.snapshot.lists[list.id] = list
+        saved.journal = [done.id: done]
+        try document.edit {
+            $0.lists[list.id] = list
+            for index in 0..<6 {
+                let row = TodoItem(title: "Other \(index)", listId: list.id)
+                $0.todos[row.id] = row
+                saved.snapshot.todos[row.id] = row
+                saved.identifiers[row.id] = row.id
+                var apple = row
+                apple.listId = "inbox"
+                fake.rows.append(AppleItem(identifier: row.id, item: apple))
+            }
+        }
+        saved.heads = document.heads
+        try store.save(saved)
+        var appleDone = done
+        appleDone.listId = "inbox"
+        fake.rows.append(AppleItem(identifier: "done-apple", item: appleDone))
+        try document.edit { $0.unlink(list.id) }
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        try await bridge.pass()
+        #expect(bridge.status.hasDeletionReview)
+        bridge.resolve(apply: false)
+        try await bridge.pass()
+        #expect(try document.snapshot().todos[done.id]?.completed == true)
+    }
+
+    @Test func reportsEventKitSaveErrorBeforeShadowSaveFails() async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        let document = try TodoDocument()
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: .init(url: file))
+        var failures = [NSError]()
+        bridge.failed = { failures.append($0 as NSError) }
+        bridge.toggles["inbox"] = true
+        try await bridge.pass()
+        let list = try #require(bridge.shadow.calendars.keys.first)
+        let item = TodoItem(title: "Rejected", listId: list)
+        fake.rejected = [item.id]
+        fake.onReject = { [file] in
+            try? FileManager.default.removeItem(at: file)
+            try? FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
+        }
+        try document.edit { $0.todos[item.id] = item }
+        await #expect(throws: (any Error).self) { try await bridge.pass() }
+        #expect(failures.count == 2)
+        #expect(failures.first?.domain == NSCocoaErrorDomain)
+        #expect(failures.first?.code == CocoaError.Code.fileWriteUnknown.rawValue)
     }
 }

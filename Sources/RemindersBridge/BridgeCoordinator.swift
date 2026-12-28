@@ -391,7 +391,9 @@ public struct BridgeStatus: Equatable, Sendable {
         self.store = store
         self.publish = publish
         shadow = try store.load()
-        try shadow.validateChoices(in: document)
+        if shadow.isCompatible(with: document) {
+            try shadow.validateChoices(in: document)
+        }
         if !shadow.hasMappings {
             if !shadow.heads.isEmpty, !document.containsRevision(shadow.heads), try !document.snapshot().lists.isEmpty {
                 shadow.requiresRelinking = true
@@ -770,27 +772,64 @@ public struct BridgeStatus: Equatable, Sendable {
                     }
                 }
             }
-            // A checkpoint predates possible Apple deletions. Restore only
-            // siblings still present in the original calendar.
-            let sources = Set(affected.compactMap { key -> String? in
-                guard let source = previous[key]?.listId, source != id,
+            // A checkpoint predates possible Apple deletions. Restore siblings
+            // still present across surviving linked calendars, while preserving
+            // siblings of unavailable calendars without blocking confirmed Discard.
+            let restoredSources: Set<String> = remote.lists[id] == nil ? [] : Set(affected.compactMap { key -> String? in
+                guard !keepsSharedCopy(key),
+                    let source = previous[key]?.listId, source != id,
                     remote.lists[source] == nil, shadow.snapshot.lists[source] == nil,
-                    recovery.lists[source] != nil else { return nil }
-                return shadow.calendars[source]
+                    recovery.lists[source] != nil, shadow.calendars[source] != nil else { return nil }
+                return source
             })
+            let availableCalendars = Set(calendars.map(\.id))
+            let availableSources = restoredSources.filter {
+                shadow.calendars[$0].map(availableCalendars.contains) == true
+            }
+            let unavailableSources = restoredSources.subtracting(availableSources)
             var siblings = previous
-            if !sources.isEmpty {
-                let live = try await gateway.fetch(Array(sources))
+            var sourceCandidates = [String: TodoItem]()
+            for row in recovery.todos.values where siblings[row.id] == nil && restoredSources.contains(row.listId) {
+                sourceCandidates[row.id] = row
+            }
+            for row in (shadow.awaitingChoice ?? [:]).values
+            where siblings[row.id] == nil && restoredSources.contains(row.listId) {
+                sourceCandidates[row.id] = row
+            }
+            for row in sourceCandidates.values where unavailableSources.contains(row.listId) {
+                siblings[row.id] = row
+            }
+            if !availableSources.isEmpty {
+                let survivingCalendars = Set(shadow.calendars.compactMap { listID, calendar in
+                    listID != id && availableCalendars.contains(calendar) ? calendar : nil
+                })
+                let live = try await gateway.fetch(Array(survivingCalendars))
                 guard shadow.unlinking.contains(id), document.isCurrent(heads) else {
                     schedule()
                     continue
                 }
-                for row in recovery.todos.values where siblings[row.id] == nil {
-                    guard let calendar = shadow.calendars[row.listId], sources.contains(calendar) else { continue }
-                    if live.contains(where: { reminder in
-                        reminder.item.listId == calendar && (reminder.identifier == shadow.identifiers[row.id] ||
-                            (row.externalID != nil && reminder.item.externalID == row.externalID))
-                    }) {
+                let liveIDs = Set(live.map(\.identifier))
+                let occurrences = Dictionary(grouping: live, by: { $0.item.externalID })
+                let candidateRows = sourceCandidates.values.filter { availableSources.contains($0.listId) }
+                func knownExternalID(for row: TodoItem) -> String? {
+                    shadow.awaitingChoice?[row.id]?.externalID ?? shadow.appleJournal?[row.id]?.externalID ?? row.externalID
+                }
+                var externalCounts = [String: Int]()
+                var knownRows = shadow.snapshot.todos
+                for (key, value) in remote.todos { knownRows[key] = value }
+                for (key, value) in shadow.awaitingChoice ?? [:] { knownRows[key] = value }
+                for row in candidateRows { knownRows[row.id] = row }
+                for row in knownRows.values {
+                    if let external = knownExternalID(for: row) {
+                        externalCounts[external, default: 0] += 1
+                    }
+                }
+                for row in candidateRows {
+                    if let identifier = shadow.identifiers[row.id], liveIDs.contains(identifier) {
+                        siblings[row.id] = row
+                    } else if let external = knownExternalID(for: row),
+                        externalCounts[external] == 1, occurrences[external]?.count == 1
+                    {
                         siblings[row.id] = row
                     }
                 }
@@ -831,11 +870,26 @@ public struct BridgeStatus: Equatable, Sendable {
             try await publish(branch, heads)
             unlinkRetries[id] = nil
             // Removing a list locally does not authorize Apple deletes.
-            let removed = Set(affected).union((shadow.awaitingChoice ?? [:]).values
+            var removed = Set(affected).union((shadow.awaitingChoice ?? [:]).values
                 .filter { $0.listId == id }.map(\.id))
+            for row in sourceCandidates.values where availableSources.contains(row.listId) {
+                removed.insert(row.id)
+            }
             for key in removed where remaining.todos[key] == nil {
                 shadow.forgetRecovery(key)
                 shadow.identifiers[key] = nil
+            }
+            if shadow.recoveryHeads != nil {
+                let restoredRecovery = siblings.values.compactMap { sibling -> String? in
+                    guard restoredSources.contains(sibling.listId),
+                        remaining.todos[sibling.id] != nil,
+                        shadow.snapshot.todos[sibling.id] == nil,
+                        shadow.journal?[sibling.id] == nil else { return nil }
+                    return sibling.id
+                }
+                if !restoredRecovery.isEmpty {
+                    shadow.recoveredItems = (shadow.recoveredItems ?? []).union(restoredRecovery)
+                }
             }
             let kept = affected.filter(keepsSharedCopy)
             if !kept.isEmpty { shadow.keptMoves = (shadow.keptMoves ?? []).union(kept) }
@@ -1002,8 +1056,9 @@ public struct BridgeStatus: Equatable, Sendable {
         // the last synced membership so a bad reference cannot delete a reminder.
         for item in remote.todos.values
         where remote.lists[item.listId] == nil && shadow.snapshot.lists[item.listId] == nil {
+            let checkpoint = shadow.recoveredItems?.contains(item.id) == true ? recovery.todos[item.id] : nil
             let previous = shadow.snapshot.todos[item.id] ?? shadow.awaitingChoice?[item.id]
-                ?? shadow.journal?[item.id] ?? shadow.saving?[item.id]
+                ?? shadow.journal?[item.id] ?? shadow.saving?[item.id] ?? checkpoint
             if let previous {
                 remote.todos[item.id]?.listId = previous.listId
             } else {
@@ -1099,6 +1154,7 @@ public struct BridgeStatus: Equatable, Sendable {
             return (shadow.journal?[id] ?? recoveryBase.todos[id])?.listId == list
         }
         var disconnectExports = [String: TodoItem]()
+        var ambiguousExternal = Set<String>()
         for value in reminders {
             guard let list = shadow.calendars.first(where: { $0.value == value.item.listId })?.key else {
                 throw BridgeError.incompleteSnapshot
@@ -1115,6 +1171,12 @@ public struct BridgeStatus: Equatable, Sendable {
                 !currentIDs.contains(ids[previous] ?? ""), apple.todos[previous] == nil
             {
                 key = previous
+            } else if key == nil, let external = item.externalID, let candidates = externalIDs[external],
+                candidates.count > 1 || (occurrences[external]?.count ?? 0) > 1
+            {
+                for (_, candidate) in candidates where shadow.keptMoves?.contains(candidate) == true {
+                    ambiguousExternal.insert(candidate)
+                }
             }
             if let match = key, recoveringIDs.contains(match), !canMatch(match, in: list) {
                 held[match] = value.identifier
@@ -1140,9 +1202,9 @@ public struct BridgeStatus: Equatable, Sendable {
                 // it on the next fetch, even if this pass suppresses imports.
                 let normalized = shadow.normalizedText?[id] ?? []
                 let privateTitle = item.title != before?.title && item.title != current.title
-                    && !normalized.contains(.title)
+                    && !(normalized.contains(.title) && item.title == saved?.title)
                 let privateNotes = item.notes != before?.notes && item.notes != current.notes
-                    && !normalized.contains(.notes)
+                    && !(normalized.contains(.notes) && item.notes == saved?.notes)
                 let privateMove = shadow.unlinking.contains(list) && !shadow.unlinking.contains(current.listId)
                     && (privateTitle || privateNotes)
                 guard !privateMove, current.sameFields(as: item) || saved?.sameFields(as: item) == true else {
@@ -1173,7 +1235,8 @@ public struct BridgeStatus: Equatable, Sendable {
         }
         // A kept reminder can already be in its shared destination, even
         // under a new identifier. Only release it after both matches failed.
-        for id in shadow.keptMoves ?? [] where apple.todos[id] == nil && !ambiguous.contains(id) {
+        for id in shadow.keptMoves ?? []
+        where apple.todos[id] == nil && !ambiguous.contains(id) && !ambiguousExternal.contains(id) {
             if let identifier = ids[id], currentIDs.contains(identifier) { continue }
             shadow.forgetRecovery(id)
             shadow.identifiers[id] = nil
@@ -1460,7 +1523,10 @@ public struct BridgeStatus: Equatable, Sendable {
                 }
                 for item in apple.todos.values
                 where plan.deleteTodos.contains(item.id)
-                    || (plan.deleteLists.contains(item.listId) && planningBase.todos[item.id] != nil)
+                    || (plan.deleteLists.contains(item.listId) && (
+                        planningBase.todos[item.id] != nil || shadow.journal?[item.id] != nil
+                            || shadow.saving?[item.id] != nil || shadow.recoveredItems?.contains(item.id) == true
+                    ))
                 {
                     // A pending move may already carry newer edits in its destination.
                     if plan.target.todos[item.id] == nil { plan.target.todos[item.id] = item }
@@ -1884,11 +1950,11 @@ public struct BridgeStatus: Equatable, Sendable {
             } catch BridgeError.access {
                 throw BridgeError.access
             } catch {
+                reportFailure(error)
                 shadow.saving?[item.id] = nil
                 // The save returned a failure. Only interrupted saves need recovery.
                 shadow.pending[item.id] = nil
                 try store.save(shadow)
-                reportFailure(error)
                 retry.errors.append(error.localizedDescription)
                 retry.items.insert(item.id)
                 retry.failedCalendars.insert(item.listId)
