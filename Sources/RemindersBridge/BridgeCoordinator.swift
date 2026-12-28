@@ -1422,7 +1422,10 @@ public struct BridgeStatus: Equatable, Sendable {
         shadow.heads = branch.heads
         // Keep the observed Apple values as the merge base for pending writes.
         // The document retains the peer's intent, including absent (deleted) rows.
-        for id in retry.items { shadow.snapshot.todos[id] = apple.todos[id] }
+        for id in retry.items {
+            // Failed disconnect exports still need both pre-save baselines.
+            shadow.snapshot.todos[id] = disconnectExports[id] == nil ? apple.todos[id] : nil
+        }
         for id in retry.lists { shadow.snapshot.lists[id] = apple.lists[id] }
         shadow.identifiers = imported
         shadow.calendars = shadow.calendars.filter { shadow.snapshot.lists[$0.key] != nil }

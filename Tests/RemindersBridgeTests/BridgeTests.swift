@@ -2890,7 +2890,7 @@ extension BridgeTests {
 }
 
 extension BridgeTests {
-    @Test(arguments: ["outage", "ordinary", "move", "privateMove", "recovered", "private", "normalized", "restart", "neverHeld", "invalidDue"])
+    @Test(arguments: ["outage", "ordinary", "move", "privateMove", "recovered", "private", "normalized", "retryNormalized", "restart", "neverHeld", "invalidDue"])
     func disconnectRecovery(_ scenario: String) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
@@ -2917,7 +2917,7 @@ extension BridgeTests {
         }
         if !["neverHeld", "private", "invalidDue"].contains(scenario) { saved.heldMoves = [id: "apple"] }
         var apple = original
-        if scenario == "normalized" {
+        if ["normalized", "retryNormalized"].contains(scenario) {
             apple.completed = true
             apple.completedAt = Date(timeIntervalSince1970: 1000)
             saved.appleJournal = [id: apple]
@@ -2957,6 +2957,13 @@ extension BridgeTests {
             }
         }
         fake.lists.append(AppleList(id: "work", name: "Work"))
+        if scenario == "retryNormalized" {
+            fake.rejected.insert(id)
+            try await bridge.pass()
+            #expect(try store.load().appleJournal?[id]?.completed == true)
+            fake.rejected.remove(id)
+            bridge.toggle("inbox", enabled: false)
+        }
         if scenario == "restart" {
             let failed = try BridgeCoordinator(gateway: fake, document: document.reader, store: store) { _, _ in
                 throw BridgeError.access
@@ -2982,7 +2989,7 @@ extension BridgeTests {
                 #expect(row.item.priority == .high)
             }
             if scenario == "move" { #expect(row.item.listId == "work") }
-            if scenario == "normalized" { #expect(row.item.completed) }
+            if ["normalized", "retryNormalized"].contains(scenario) { #expect(row.item.completed) }
         }
     }
 }
