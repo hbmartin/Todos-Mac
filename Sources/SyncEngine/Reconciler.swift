@@ -42,11 +42,10 @@ public enum Reconciler {
             switch (base, local, remote) {
             case (_, let a?, let d?):
                 var merged = d
-                let fieldBase = base ?? journal[id]
                 func choose<Value: Equatable>(_ field: KeyPath<TodoItem, Value>) -> Value {
                     let left = a[keyPath: field]
                     let right = d[keyPath: field]
-                    let old = fieldBase?[keyPath: field]
+                    let old = base?[keyPath: field]
                     return left != old && (right == old || a.updatedAt > d.updatedAt) ? left : right
                 }
                 merged.priority = choose(\.priority)
@@ -72,8 +71,8 @@ public enum Reconciler {
                 }
                 merged.due = choose(\.due)
                 // Completion and its timestamp describe one action.
-                let appleChanged = fieldBase?.sameCompletion(as: a) != true
-                let peerChanged = fieldBase?.sameCompletion(as: d) != true
+                let appleChanged = base?.sameCompletion(as: a) != true
+                let peerChanged = base?.sameCompletion(as: d) != true
                 if appleChanged && (!peerChanged || a.updatedAt > d.updatedAt) {
                     merged.completed = a.completed
                     merged.completedAt = a.completedAt

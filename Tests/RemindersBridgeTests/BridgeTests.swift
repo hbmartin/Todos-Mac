@@ -2648,7 +2648,7 @@ extension BridgeTests {
 }
 
 extension BridgeTests {
-    @Test(arguments: ["return", "external", "unlink", "discard", "deleted", "privateReturn", "blocked", "publish", "export", "repeat", "recover", "relink"])
+    @Test(arguments: ["return", "external", "unlink", "discard", "deleted", "privateReturn", "blocked", "priority", "publish", "export", "repeat", "recover", "relink"])
     func interruptedJournal(scenario: String) async throws {
         let checkpoint = file.appendingPathExtension("checkpoint")
         defer {
@@ -2687,6 +2687,18 @@ extension BridgeTests {
                 let review = try #require(bridge.status.relinkReview)
                 try await bridge.relink(review, choices: [list.id: .existing("inbox")])
             }
+        case "priority":
+            fake.rows[0].item.priority = .high
+            fake.rows[0].item.updatedAt = Date().addingTimeInterval(30)
+            try document.edit { $0.todos[item.id]?.title = "Phone" }
+            let interrupted = try BridgeCoordinator(gateway: fake, document: document.reader, store: store) { _, _ in
+                throw BridgeError.access
+            }
+            await #expect(throws: BridgeError.self) { try await interrupted.pass() }
+            #expect(fake.rows[0].item.priority == .high)
+            try document.edit { $0.todos[item.id]?.priority = .low }
+            fake.rows[0].item.priority = .none
+            fake.rows[0].item.updatedAt = Date().addingTimeInterval(60)
         case "publish", "repeat", "export":
             if scenario == "export" {
                 try document.edit { $0.todos[item.id]?.title = "Exported" }
@@ -2808,6 +2820,10 @@ extension BridgeTests {
         let shared = fake.rows.filter { $0.item.listId == "inbox" }
         #expect(shared.count == 1)
         #expect(shared.first?.item.title == expected)
+        if scenario == "priority" {
+            #expect(result.todos[item.id]?.priority == Priority.none)
+            #expect(shared.first?.item.priority == Priority.none)
+        }
         if scenario == "return" { #expect(result.todos[item.id]?.notes == "Returned") }
         #expect(try store.load().heldMoves == nil)
     }

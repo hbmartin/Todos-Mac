@@ -922,6 +922,7 @@ public struct BridgeStatus: Equatable, Sendable {
             guard let original = knownItems[id]?.listId, original != list else { return true }
             return !shadow.unlinking.contains(original) && !shadow.unlinking.contains(list)
         }
+        var mergeBase = shadow.snapshot
         for value in reminders {
             guard let list = shadow.calendars.first(where: { $0.value == value.item.listId })?.key else {
                 throw BridgeError.incompleteSnapshot
@@ -955,6 +956,13 @@ public struct BridgeStatus: Equatable, Sendable {
                 held[id] = value.identifier
                 ids[id] = value.identifier
                 continue
+            }
+            // Only a returning held row with matching Apple fields can use
+            // the journal as a merge base. An interrupted import may have
+            // journaled document fields that differ from the EventKit save.
+            if shadow.heldMoves?[id] != nil, shadow.unlinking.contains(list), remote.todos[id] != nil,
+                mergeBase.todos[id] == nil, shadow.journal?[id]?.sameFields(as: item) == true {
+                mergeBase.todos[id] = shadow.journal?[id]
             }
             held[id] = nil
             item.id = id
@@ -999,7 +1007,7 @@ public struct BridgeStatus: Equatable, Sendable {
         }
         func reconcileItems(in snapshot: DocumentSnapshot) -> Plan {
             Reconciler.plan(
-                shadow: shadow.snapshot, apple: apple, document: snapshot,
+                shadow: mergeBase, apple: apple, document: snapshot,
                 linked: shadow.linked, listSizes: sizes,
                 recoveredItems: (shadow.recoveredItems ?? []).filter { shadow.journal?[$0] == nil },
                 recoveryBase: recoveryBase, journal: shadow.journal ?? [:])
