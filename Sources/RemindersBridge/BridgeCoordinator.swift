@@ -25,13 +25,20 @@ public struct Shadow: Codable {
     var recoveredItems: Set<String>?
     var requiresRelinking: Bool?
 
+    private var hasSnapshot: Bool { !snapshot.lists.isEmpty || !snapshot.todos.isEmpty }
+
+    fileprivate func isCompatible(with document: TodoDocument.Reader) -> Bool {
+        (!hasSnapshot && heads.isEmpty) || document.containsRevision(heads)
+    }
+
     // A missing list may have been disconnected in the older app. Its
     // calendar and reminders must stay outside deletion reconciliation.
     public static func recover(from file: URL, checkpoint: URL, into destination: URL) throws {
         let document = try TodoDocument(.init(Data(contentsOf: checkpoint)))
         let current = try document.snapshot()
         guard var shadow = try? ShadowStore(url: file).load(),
-            document.reader.containsRevision(shadow.heads) else {
+            shadow.isCompatible(with: document.reader),
+            shadow.hasSnapshot || current.lists.keys.allSatisfy({ shadow.calendars[$0] != nil || shadow.pendingLists[$0] != nil }) else {
             if !current.lists.isEmpty {
                 try ShadowStore(url: destination).save(Shadow(requiresRelinking: true))
             }
@@ -234,8 +241,7 @@ public struct BridgeStatus: Equatable, Sendable {
         }
         // A shadow from a different document makes every missing list look
         // like a peer deletion. Refuse it before enabling any EventKit writes.
-        incompatibleShadow = (!shadow.snapshot.lists.isEmpty || !shadow.snapshot.todos.isEmpty)
-            && !document.containsRevision(shadow.heads)
+        incompatibleShadow = !shadow.isCompatible(with: document)
         if incompatibleShadow {
             status.error = "Reminders sync paused. The saved sync record belongs to another document. Quit Riso Todos, restore the matching shadow.json and document files from the same backup, then reopen."
             return

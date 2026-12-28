@@ -390,7 +390,7 @@ import TodoModel
         #expect(fake.rows.first?.item.listId == "inbox")
     }
 
-    @Test(arguments: ["disconnect", "import", "mismatch", "journal", "truncated", "missing"])
+    @Test(arguments: ["disconnect", "import", "mismatch", "journal", "truncated", "missing", "firstSync", "newText"])
     func recoverOlderShadow(action: String) async throws {
         let checkpoint = file.appendingPathExtension("checkpoint")
         defer {
@@ -422,6 +422,14 @@ import TodoModel
         let older = file.appendingPathExtension("older")
         defer { try? FileManager.default.removeItem(at: older) }
         var saved = original
+        if action == "firstSync" {
+            saved = Shadow(calendars: original.calendars, identifiers: before.todos.compactMapValues(\.externalID))
+        }
+        if action == "newText" {
+            fake.rows[1].item.title = "Buy oat milk"
+            fake.rows[1].item.notes = "Unsweetened"
+            fake.rows[1].item.updatedAt = Date().addingTimeInterval(60)
+        }
         if action == "mismatch" { saved.heads = try TodoDocument().heads }
         if action == "truncated" {
             try Data([4]).write(to: older)
@@ -449,6 +457,11 @@ import TodoModel
         #expect(fake.lists.count == 1)
         #expect(fake.rows.count == (action == "disconnect" ? 1 : 2))
         #expect(try document.snapshot().todos.keys == before.todos.keys)
+        if action == "newText" {
+            let later = try #require(try document.snapshot().todos.values.first { $0.title == "Buy oat milk" })
+            #expect(later.notes == "Unsweetened")
+            #expect(fake.rows.contains { $0.item.title == later.title && $0.item.notes == later.notes })
+        }
     }
 
     @Test func reviewAfterEarlierUpgrade() async throws {
