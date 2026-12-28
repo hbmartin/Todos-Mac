@@ -2,6 +2,11 @@ name: TodosSync
 packages:
   TodosSyncCore:
     path: .
+  # Only the app links Sentry. The version-update workflow reads
+  # Package.swift, so raise this version by hand.
+  Sentry:
+    url: https://github.com/getsentry/sentry-cocoa
+    exactVersion: 9.38.0
 targets:
   TodosSync:
     type: application
@@ -20,14 +25,27 @@ targets:
         CODE_SIGN_STYLE: Automatic
         CODE_SIGN_IDENTITY: Apple Development
         ENABLE_APP_SANDBOX: NO
+        # Notarization requires this. Local builds match release permissions.
+        ENABLE_HARDENED_RUNTIME: YES
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        # scripts/release.sh sets these three for release builds.
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SENTRY_DSN: ""
     info:
       path: App/Info.plist
       properties:
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         LSUIElement: true
         NSRemindersFullAccessUsageDescription: Sync reminders in the lists you choose with your paired devices.
         NSLocalNetworkUsageDescription: Sync your todos with paired devices on your local network.
         NSBonjourServices: ["_todos-sync._tcp"]
+        SentryDSN: $(SENTRY_DSN)
+    entitlements:
+      path: App/TodosSync.entitlements
+      properties:
+        com.apple.security.personal-information.calendars: true
     dependencies:
       - package: TodosSyncCore
         product: AppFeatures
@@ -35,3 +53,22 @@ targets:
         product: LANSync
       - package: TodosSyncCore
         product: RemindersBridge
+      - package: Sentry
+    scheme:
+      testTargets: [CrashReportingTests]
+  # Compiles the reporting code directly so its tests don't launch the app.
+  CrashReportingTests:
+    type: bundle.unit-test
+    platform: macOS
+    deploymentTarget: "15.0"
+    sources: [AppTests, App/CrashReporting.swift]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.hbmartin.TodosSync.CrashReportingTests
+        SWIFT_VERSION: "6.0"
+        SWIFT_TREAT_WARNINGS_AS_ERRORS: YES
+        GENERATE_INFOPLIST_FILE: YES
+    dependencies:
+      - package: TodosSyncCore
+        product: AppFeatures
+      - package: Sentry
