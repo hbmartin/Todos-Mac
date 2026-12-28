@@ -95,7 +95,7 @@ expand_value() {
                 if /bin/bash -n <<<"$command"; then break; fi
                 command+=')'
             done
-            output=$(/bin/bash -eu <<<"$command") || return 1
+            output=$(eval "$command" </dev/null) || return 1
             result+=$output
         elif [[ \$$rest =~ $variable ]]; then
             name=${BASH_REMATCH[1]:-${BASH_REMATCH[2]}}
