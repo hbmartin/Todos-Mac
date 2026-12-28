@@ -73,40 +73,40 @@ cd "$(dirname "$0")/.."
 # Expand references once, without evaluating the assignment or reinterpreting
 # secrets returned by a substitution. Only explicit $(...) runs shell commands.
 expand_value() {
-    local rest=$1 result= name command output
-    local variable='^\$([A-Za-z_][A-Za-z0-9_]*)|^\$\{([A-Za-z_][A-Za-z0-9_]*)\}'
-    while [[ "$rest" == *'$'* ]]; do
-        local prefix=${rest%%\$*}
-        if [[ "$prefix" == *\\ ]]; then
-            result+=${prefix%?}'$'
-            rest=${rest#*\$}
+    local _env_rest=$1 _env_result= _env_name _env_command _env_output
+    local _env_variable='^\$([A-Za-z_][A-Za-z0-9_]*)|^\$\{([A-Za-z_][A-Za-z0-9_]*)\}'
+    while [[ "$_env_rest" == *'$'* ]]; do
+        local _env_prefix=${_env_rest%%\$*}
+        if [[ "$_env_prefix" == *\\ ]]; then
+            _env_result+=${_env_prefix%?}'$'
+            _env_rest=${_env_rest#*\$}
             continue
         fi
-        result+=$prefix
-        rest=${rest#*\$}
-        if [[ "$rest" == '('* ]]; then
-            rest=${rest#?}
-            command=
+        _env_result+=$_env_prefix
+        _env_rest=${_env_rest#*\$}
+        if [[ "$_env_rest" == '('* ]]; then
+            _env_rest=${_env_rest#?}
+            _env_command=
             # A quoted or nested ')' need not close the substitution.
             while :; do
-                [[ "$rest" == *')'* ]] || return 1
-                command+=${rest%%)*}
-                rest=${rest#*)}
-                if /bin/bash -n <<<"$command"; then break; fi
-                command+=')'
+                [[ "$_env_rest" == *')'* ]] || return 1
+                _env_command+=${_env_rest%%)*}
+                _env_rest=${_env_rest#*)}
+                if /bin/bash -n <<<"$_env_command"; then break; fi
+                _env_command+=')'
             done
-            output=$(eval "$command" </dev/null) || return 1
-            result+=$output
-        elif [[ \$$rest =~ $variable ]]; then
-            name=${BASH_REMATCH[1]:-${BASH_REMATCH[2]}}
-            [ -n "${!name+x}" ] || return 1
-            result+=${!name}
-            rest=${rest:${#BASH_REMATCH[0]}-1}
+            _env_output=$(eval "$_env_command" </dev/null) || return 1
+            _env_result+=$_env_output
+        elif [[ \$$_env_rest =~ $_env_variable ]]; then
+            _env_name=${BASH_REMATCH[1]:-${BASH_REMATCH[2]}}
+            [ -n "${!_env_name+x}" ] || return 1
+            _env_result+=${!_env_name}
+            _env_rest=${_env_rest:${#BASH_REMATCH[0]}-1}
         else
-            result+='$'
+            _env_result+='$'
         fi
     done
-    _env_value=$result$rest
+    _env_value=$_env_result$_env_rest
 }
 
 load_env() {
@@ -143,8 +143,8 @@ load_env() {
                     _env_value="${_env_value}"$'\n'"${_env_cont}"
                 done
                 # Ignore quotes inside a trailing comment.
-                local comment="^(.*${_env_quote})[[:space:]]+#"
-                if [[ $_env_value =~ $comment ]]; then _env_value=${BASH_REMATCH[1]}; fi
+                local _env_comment="^(.*${_env_quote})[[:space:]]+#"
+                if [[ $_env_value =~ $_env_comment ]]; then _env_value=${BASH_REMATCH[1]}; fi
                 _env_rest=${_env_value##*"$_env_quote"}
                 _env_value=${_env_value%"$_env_quote"*}
                 _env_rest=${_env_rest#"${_env_rest%%[![:space:]]*}"}
