@@ -584,7 +584,8 @@ public struct BridgeStatus: Equatable, Sendable {
         status.enabled = Set(shadow.calendars.values).subtracting(status.disconnecting.keys)
     }
 
-    private func finishUnlinks(calendars: [AppleList]) async throws {
+    private func finishUnlinks(calendars: [AppleList]) async throws -> UnlinkReview? {
+        var fallback: UnlinkReview?
         let approval = approvedUnlink
         approvedUnlink = nil
         status.unlinkReview = nil
@@ -638,7 +639,13 @@ public struct BridgeStatus: Equatable, Sendable {
                         hasAmbiguousCreate: shadow.ambiguousCreates?.contains { remote.todos[$0]?.listId == id } == true,
                         heads: heads)
                     if approval?.confirms(review, in: document) != true {
-                        if calendar.writable, approval?.calendar.id != identifier, !awaitingReview { continue }
+                        if calendar.writable, approval?.calendar.id != identifier, !awaitingReview {
+                            // Give ordinary edits a chance to sync before offering Discard.
+                            if affected.contains(where: { shadow.heldMoves?[$0] != nil }) {
+                                fallback = review
+                            }
+                            continue
+                        }
                         // Keep the review pending even if access returns before the user decides.
                         if !awaitingReview {
                             shadow.rejectedUnlinks = (shadow.rejectedUnlinks ?? []).union([id])
@@ -646,7 +653,7 @@ public struct BridgeStatus: Equatable, Sendable {
                         }
                         if reviewing {
                             status.unlinkReview = review
-                            return
+                            return nil
                         }
                         // Rebuild the preview after all independent unlinks have published.
                         deferred.append(id)
@@ -694,6 +701,7 @@ public struct BridgeStatus: Equatable, Sendable {
             shadow.rejectedUnlinks?.remove(id)
             try store.save(shadow)
         }
+        return fallback
     }
 
     private func history() -> Bool {
@@ -776,7 +784,7 @@ public struct BridgeStatus: Equatable, Sendable {
             if toggles[identifier] == enabled { toggles[identifier] = nil }
         }
         updateSharing()
-        try await finishUnlinks(calendars: calendars)
+        let fallback = try await finishUnlinks(calendars: calendars)
         if let review = status.unlinkReview {
             updateSharing()
             status.healthy = false
@@ -788,6 +796,21 @@ public struct BridgeStatus: Equatable, Sendable {
             notify()
             return
         }
+        do {
+            try await syncLinkedLists(calendars: calendars)
+        } catch {
+            // A failed fetch may prevent the normal end-of-pass review.
+            if let fallback, let id = documentList(for: fallback.calendar.id),
+                shadow.unlinking.contains(id), document.isCurrent(fallback.heads) {
+                shadow.rejectedUnlinks = (shadow.rejectedUnlinks ?? []).union([id])
+                status.unlinkReview = fallback
+                try store.save(shadow)
+            }
+            throw error
+        }
+    }
+
+    private func syncLinkedLists(calendars: [AppleList]) async throws {
         var apple = DocumentSnapshot()
         // Never let a journal entry claim another list's successful create.
         guard Set(shadow.calendars.values).count == shadow.calendars.count else {
@@ -923,6 +946,16 @@ public struct BridgeStatus: Equatable, Sendable {
             }
             let id = key ?? item.id
             guard apple.todos[id] == nil else { throw BridgeError.ambiguousCreate }
+            // Held rows have no snapshot base. During disconnect only export
+            // to an unchanged Apple row, or accept an already matching save.
+            if shadow.unlinking.contains(list), shadow.snapshot.todos[id] == nil,
+                shadow.heldMoves?[id] != nil || shadow.journal?[id] != nil,
+                let current = remote.todos[id], !current.sameFields(as: item),
+                shadow.journal?[id]?.sameFields(as: item) != true {
+                held[id] = value.identifier
+                ids[id] = value.identifier
+                continue
+            }
             held[id] = nil
             item.id = id
             ids[id] = value.identifier
