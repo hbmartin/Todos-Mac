@@ -56,7 +56,7 @@ Set up once:
 1. Create a Developer ID Application certificate. Only the Apple Developer account holder can do this.
 2. Create an App Store Connect API key and save it with `xcrun notarytool store-credentials riso-todos`.
 3. Create a Sentry project and an auth token that can upload debug files. Turn on **Prevent Storing of IP Addresses** in the project’s security settings.
-4. Install the tools with `brew install xcodegen getsentry/tools/sentry-cli`.
+4. Install the tools with `brew install xcodegen getsentry/tools/sentry-cli@3`. Version 4 is a different tool that prefers a saved login over the token.
 5. Copy `Config/Release.env.example` to `Config/Release.env` and fill it in. This file stays local.
 
 Then build from a clean checkout:
@@ -64,14 +64,14 @@ Then build from a clean checkout:
 ```sh
 scripts/release.sh 1.1                  # notarized disk image in build/release
 scripts/release.sh 1.1 --draft-release  # also drafts a GitHub release
-scripts/release.sh 1.1 --dry-run        # unsigned, needs no credentials
+scripts/release.sh 1.1 --dry-run        # checks the process without credentials
 ```
 
 The version comes from the command and the build number from the commit count. Test the disk image before publishing the draft. To confirm macOS still asks for Reminders access, run `tccutil reset Reminders com.hbmartin.TodosSync`, open the app and choose **Grant access**. Moving from a development build to a release can prompt again for Reminders, Full Disk Access and Keychain access.
 
-The **Release** workflow drafts the same release from `main`. It reads these from a GitHub environment named `release`:
+The **Release** workflow drafts the same release from `main`. It builds in one job without secrets, then signs in another. Add the secrets to a GitHub environment named `release` and the variables to the repository:
 
-| Secrets | Variables |
+| Environment secrets | Repository variables |
 | --- | --- |
 | `DEVELOPER_ID_P12` (certificate and private key, base64) | `APPLE_TEAM_ID` |
 | `DEVELOPER_ID_P12_PASSWORD` | `NOTARY_KEY_ID`, `NOTARY_ISSUER_ID` |

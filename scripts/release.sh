@@ -5,11 +5,14 @@ set -euo pipefail
 
 usage() {
     cat <<'USAGE'
-Usage: scripts/release.sh VERSION [--draft-release] [--dry-run]
+Usage: scripts/release.sh VERSION [options]
 
-  VERSION          Version to build, such as 1.1 or 1.1.2
+  VERSION          Version to release, such as 1.1 or 1.1.2
   --draft-release  Create a draft GitHub release with the disk image
-  --dry-run        Build and package without signing or uploading anything
+  --build          Only build the unsigned archive. Needs no secrets
+  --sign           Sign and package the archive that --build produced
+  --dry-run        Check the build, signing and packaging without credentials.
+                   The result can't be opened or shared
 
 Settings come from the environment or Config/Release.env.
 See Config/Release.env.example.
@@ -29,10 +32,14 @@ step() {
 version=
 draft=false
 dry_run=false
+building=true
+signing=true
 for argument in "$@"; do
     case "$argument" in
         --draft-release) draft=true ;;
         --dry-run) dry_run=true ;;
+        --build) signing=false ;;
+        --sign) building=false ;;
         -h | --help)
             usage
             exit 0
@@ -49,17 +56,20 @@ done
     exit 1
 }
 [[ $version =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || die "version must look like 1.1 or 1.1.2"
-if $draft && $dry_run; then die "--draft-release and --dry-run can't be combined"; fi
+$building || $signing || die "--build and --sign can't be combined"
+if $dry_run && { $draft || ! $building || ! $signing; }; then die "--dry-run can't be combined with other options"; fi
+if $draft && ! $signing; then die "--draft-release needs a signed build"; fi
 
 cd "$(dirname "$0")/.."
 # shellcheck source=/dev/null
 if [ -f Config/Release.env ]; then . Config/Release.env; fi
 
-# Package macros and build tools run during the build. Keep the upload tokens
-# out of their environment.
+# Package macros and build tools run during the build. Keep secrets out of
+# their environment.
 sentry_token=${SENTRY_AUTH_TOKEN:-}
 github_token=${GH_TOKEN:-}
-unset SENTRY_AUTH_TOKEN GH_TOKEN
+notary_key=${NOTARY_KEY:-}
+unset SENTRY_AUTH_TOKEN GH_TOKEN NOTARY_KEY
 
 tag="v$version"
 commit=$(git rev-parse HEAD)
@@ -67,132 +77,147 @@ build=$(git rev-list --count HEAD)
 out=build/release
 archive="$out/TodosSync.xcarchive"
 app_name="Riso Todos.app"
+app="$out/signed/$app_name"
+entitlements=App/TodosSync.entitlements
 dmg="$out/Riso-Todos-$version.dmg"
 
 step "Checking the setup"
-tools="xcodegen xcodebuild hdiutil ditto plutil"
-if ! $dry_run; then tools="$tools jq sentry-cli codesign security"; fi
+tools="plutil"
+if $building; then tools="$tools xcodegen xcodebuild"; fi
+if $signing; then tools="$tools codesign ditto hdiutil"; fi
+if $signing && ! $dry_run; then tools="$tools jq security sentry-cli spctl xcrun"; fi
 if $draft; then tools="$tools gh"; fi
 for tool in $tools; do
     command -v "$tool" >/dev/null || die "$tool is not installed"
 done
+# Version 4 is a different tool that prefers a saved login over the token.
+if $signing && ! $dry_run && [[ $(sentry-cli --version) != "sentry-cli 3."* ]]; then
+    die "sentry-cli 3 is required. Install getsentry/tools/sentry-cli@3"
+fi
+require() {
+    local setting
+    for setting in "$@"; do
+        [ -n "${!setting:-}" ] || die "$setting is not set"
+    done
+}
 
 if $dry_run; then
     # The slashes check that a real DSN survives the build settings.
     SENTRY_DSN="https://dry-run@example.invalid/1"
+    identity=-
+    timestamp=--timestamp=none
 else
-    for setting in APPLE_TEAM_ID SENTRY_DSN SENTRY_ORG SENTRY_PROJECT; do
-        [ -n "${!setting:-}" ] || die "$setting is not set"
-    done
-    [ -n "$sentry_token" ] || die "SENTRY_AUTH_TOKEN is not set"
-    if [ -n "${NOTARY_PROFILE:-}" ]; then
-        notary=(--keychain-profile "$NOTARY_PROFILE")
-    else
-        for setting in NOTARY_KEY_PATH NOTARY_KEY_ID NOTARY_ISSUER_ID; do
-            [ -n "${!setting:-}" ] || die "set NOTARY_PROFILE, or $setting and the other NOTARY_ key settings"
-        done
-        [ -f "$NOTARY_KEY_PATH" ] || die "NOTARY_KEY_PATH doesn't point to a file"
-        notary=(--key "$NOTARY_KEY_PATH" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID")
-    fi
-
+    require SENTRY_DSN
     [ -z "$(git status --porcelain)" ] || die "commit or stash your changes first"
     # The build number counts commits, so a partial history would repeat one.
     [ "$(git rev-parse --is-shallow-repository)" = false ] || die "fetch the full history first"
     remote_tag=$(git ls-remote --tags origin "refs/tags/$tag") || die "couldn't check tags on origin"
     [ -z "$remote_tag" ] || die "$tag already exists"
-    if $draft; then
-        [ -n "$(git branch --remotes --contains "$commit")" ] || die "push this commit before drafting a release"
-        existing=$(GH_TOKEN="$github_token" gh release list --limit 100 --json tagName --jq '.[].tagName') ||
-            die "couldn't list GitHub releases"
-        if grep -qxF "$tag" <<<"$existing"; then die "a release or draft for $tag already exists"; fi
-    fi
+fi
 
+if $signing && ! $dry_run; then
+    require APPLE_TEAM_ID SENTRY_ORG SENTRY_PROJECT
+    [ -n "$sentry_token" ] || die "SENTRY_AUTH_TOKEN is not set"
+    if [ -z "${NOTARY_PROFILE:-}" ]; then
+        require NOTARY_KEY_ID NOTARY_ISSUER_ID
+        [ -n "$notary_key" ] || [ -f "${NOTARY_KEY_PATH:-}" ] ||
+            die "set NOTARY_PROFILE, NOTARY_KEY or NOTARY_KEY_PATH"
+    fi
+    timestamp=--timestamp
     identity=$(security find-identity -v -p codesigning |
         awk -v team="($APPLE_TEAM_ID)" '/"Developer ID Application: / && index($0, team) && !found { print $2; found = 1 }')
     [ -n "$identity" ] || die "no Developer ID Application certificate for team $APPLE_TEAM_ID in the keychain"
+    if ! $building; then [ -d "$archive" ] || die "run with --build first"; fi
 fi
 
-step "Generating the Xcode project"
-generated() { cat App/Info.plist App/TodosSync.entitlements; }
-before=$(generated)
-xcodegen generate
-[ "$before" = "$(generated)" ] || {
-    git --no-pager diff -- App/Info.plist App/TodosSync.entitlements
-    die "XcodeGen changed files in App. Commit them first"
-}
-# A generated project resolves packages again. Start from the tested versions.
-resolved=TodosSync.xcodeproj/project.xcworkspace/xcshareddata/swiftpm
-mkdir -p "$resolved"
-cp Package.resolved "$resolved/Package.resolved"
-
-step "Building Riso Todos $version ($build)"
-rm -rf "$out"
-mkdir -p "$out"
-if $dry_run; then
-    signing=(CODE_SIGNING_ALLOWED=NO)
-else
-    signing=(CODE_SIGN_STYLE=Manual "CODE_SIGN_IDENTITY=Developer ID Application" "DEVELOPMENT_TEAM=$APPLE_TEAM_ID")
-fi
-# Xcode asks before running package macros, which a script can't answer.
-xcodebuild archive -quiet \
-    -project TodosSync.xcodeproj -scheme TodosSync -configuration Release \
-    -destination "generic/platform=macOS" \
-    -archivePath "$archive" -derivedDataPath "$out/DerivedData" \
-    -skipMacroValidation \
-    "MARKETING_VERSION=$version" "CURRENT_PROJECT_VERSION=$build" "SENTRY_DSN=$SENTRY_DSN" \
-    "${signing[@]}"
-
-app="$archive/Products/Applications/$app_name"
-if ! $dry_run; then
-    cat >"$out/ExportOptions.plist" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-	<key>method</key>
-	<string>developer-id</string>
-	<key>destination</key>
-	<string>export</string>
-	<key>signingStyle</key>
-	<string>manual</string>
-	<key>signingCertificate</key>
-	<string>Developer ID Application</string>
-	<key>teamID</key>
-	<string>$APPLE_TEAM_ID</string>
-</dict>
-</plist>
-PLIST
-    xcodebuild -exportArchive -quiet -archivePath "$archive" \
-        -exportPath "$out/export" -exportOptionsPlist "$out/ExportOptions.plist"
-    app="$out/export/$app_name"
+if $draft; then
+    [ -n "$(git branch --remotes --contains "$commit")" ] || die "push this commit before drafting a release"
+    existing=$(GH_TOKEN="$github_token" gh release list --limit 100 --json tagName --jq '.[].tagName') ||
+        die "couldn't list GitHub releases"
+    if grep -qxF "$tag" <<<"$existing"; then die "a release or draft for $tag already exists"; fi
 fi
 
-step "Checking the app"
-[ -d "$app" ] || die "the build didn't produce $app_name"
+if $building; then
+    step "Generating the Xcode project"
+    generated() { cat App/Info.plist "$entitlements"; }
+    before=$(generated)
+    xcodegen generate
+    [ "$before" = "$(generated)" ] || {
+        git --no-pager diff -- App/Info.plist "$entitlements"
+        die "XcodeGen changed files in App. Commit them first"
+    }
+    # A generated project resolves packages again. Start from the tested versions.
+    resolved=TodosSync.xcodeproj/project.xcworkspace/xcshareddata/swiftpm
+    mkdir -p "$resolved"
+    cp Package.resolved "$resolved/Package.resolved"
+
+    step "Building Riso Todos $version ($build)"
+    rm -rf "$out"
+    mkdir -p "$out"
+    # Xcode asks before running package macros, which a script can't answer.
+    xcodebuild archive -quiet \
+        -project TodosSync.xcodeproj -scheme TodosSync -configuration Release \
+        -destination "generic/platform=macOS" \
+        -archivePath "$archive" -derivedDataPath "$out/DerivedData" \
+        -skipMacroValidation CODE_SIGNING_ALLOWED=NO \
+        "MARKETING_VERSION=$version" "CURRENT_PROJECT_VERSION=$build" "SENTRY_DSN=$SENTRY_DSN"
+fi
+
+step "Checking the archive"
+built="$archive/Products/Applications/$app_name"
+[ -d "$built" ] || die "the archive doesn't contain $app_name"
+[ -d "$archive/dSYMs/$app_name.dSYM" ] || die "the archive has no debug symbols for the app"
 expect() {
     local actual
-    actual=$(plutil -extract "$1" raw -o - "$app/Contents/Info.plist") || die "$1 is missing from Info.plist"
+    actual=$(plutil -extract "$1" raw -o - "$built/Contents/Info.plist") || die "$1 is missing from Info.plist"
     [ "$actual" = "$2" ] || die "$1 is $actual, expected $2"
 }
 expect CFBundleShortVersionString "$version"
 expect CFBundleVersion "$build"
 expect SentryDSN "$SENTRY_DSN"
-[ -d "$archive/dSYMs/$app_name.dSYM" ] || die "the archive has no debug symbols for the app"
+
+if ! $signing; then
+    step "Finished. The unsigned archive is $archive"
+    exit 0
+fi
+
+step "Signing the app"
+rm -rf "$out/signed" "$out/dmg" "$dmg"
+mkdir -p "$out/signed" "$out/dmg"
+ditto "$built" "$app"
+sign() { codesign --force --sign "$identity" "$timestamp" --options runtime "$@"; }
+# Sign nested code first because the app's signature covers it.
+if [ -d "$app/Contents/Frameworks" ]; then
+    for nested in "$app/Contents/Frameworks/"*; do sign "$nested"; done
+fi
+sign --entitlements "$entitlements" "$app"
+codesign --verify --deep --strict "$app"
+signature=$(codesign --display --verbose=4 "$app" 2>&1)
+grep -Eq "^CodeDirectory .*flags=[^ ]*runtime" <<<"$signature" || die "the hardened runtime is off"
+signed_entitlements=$(codesign --display --entitlements - --xml "$app" 2>/dev/null)
+grep -q "com.apple.security.personal-information.calendars" <<<"$signed_entitlements" ||
+    die "the Reminders entitlement is missing"
+if grep -q "com.apple.security.get-task-allow" <<<"$signed_entitlements"; then die "the app allows debugging"; fi
 
 if ! $dry_run; then
-    codesign --verify --deep --strict "$app"
-    signature=$(codesign --display --verbose=4 "$app" 2>&1)
     grep -q "^Authority=Developer ID Application: " <<<"$signature" || die "the app isn't signed with Developer ID"
     grep -q "^TeamIdentifier=$APPLE_TEAM_ID$" <<<"$signature" || die "the app is signed by another team"
-    grep -Eq "^CodeDirectory .*flags=[^ ]*runtime" <<<"$signature" || die "the hardened runtime is off"
-    entitlements=$(codesign --display --entitlements - --xml "$app" 2>/dev/null)
-    grep -q "com.apple.security.personal-information.calendars" <<<"$entitlements" ||
-        die "the Reminders entitlement is missing"
-    if grep -q "com.apple.security.get-task-allow" <<<"$entitlements"; then die "the app allows debugging"; fi
 
     step "Uploading debug symbols to Sentry"
     SENTRY_AUTH_TOKEN="$sentry_token" sentry-cli debug-files upload --wait \
         --org "$SENTRY_ORG" --project "$SENTRY_PROJECT" "$archive/dSYMs"
+
+    if [ -n "${NOTARY_PROFILE:-}" ]; then
+        notary=(--keychain-profile "$NOTARY_PROFILE")
+    else
+        if [ -n "$notary_key" ]; then
+            private=$(mktemp -d)
+            trap 'rm -rf "$private"' EXIT
+            NOTARY_KEY_PATH="$private/AuthKey.p8"
+            (umask 077 && printf '%s\n' "$notary_key" >"$NOTARY_KEY_PATH")
+        fi
+        notary=(--key "$NOTARY_KEY_PATH" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID")
+    fi
 fi
 
 notarize() {
@@ -210,25 +235,24 @@ notarize() {
 if ! $dry_run; then
     # Staple the app itself so its first launch works offline.
     step "Notarizing the app"
+    rm -f "$out/app.zip"
     ditto -c -k --keepParent "$app" "$out/app.zip"
     notarize "$out/app.zip"
     xcrun stapler staple "$app"
 fi
 
 step "Creating the disk image"
-staging="$out/dmg"
-mkdir -p "$staging"
-ditto "$app" "$staging/$app_name"
-ln -s /Applications "$staging/Applications"
-hdiutil create -quiet -volname "Riso Todos" -srcfolder "$staging" -fs HFS+ -format UDZO "$dmg"
+ditto "$app" "$out/dmg/$app_name"
+ln -s /Applications "$out/dmg/Applications"
+hdiutil create -quiet -volname "Riso Todos" -srcfolder "$out/dmg" -fs HFS+ -format UDZO "$dmg"
 
 if $dry_run; then
-    step "Dry run finished. The unsigned disk image is $dmg"
+    step "Dry run finished"
     exit 0
 fi
 
 step "Notarizing the disk image"
-codesign --sign "$identity" --timestamp "$dmg"
+codesign --sign "$identity" "$timestamp" "$dmg"
 notarize "$dmg"
 xcrun stapler staple "$dmg"
 
