@@ -608,8 +608,13 @@ public struct BridgeStatus: Equatable, Sendable {
             }
             // A missing document list can be an interrupted unlink.
             if remote.lists[id] != nil, let identifier = shadow.calendars[id] {
+                var heldEdits = false
                 var edits = affected.compactMap { key -> String? in
-                    if shadow.heldMoves?[key] != nil { return nil }
+                    if shadow.heldMoves?[key] != nil, let item = remote.todos[key] {
+                        guard shadow.journal?[key]?.sameFields(as: item) != true else { return nil }
+                        heldEdits = true
+                        return "Edit · " + item.title
+                    }
                     guard let item = remote.todos[key] else { return previous[key].map { "Delete · " + $0.title } }
                     guard let old = previous[key] else { return "Add · " + item.title }
                     if old.listId != item.listId {
@@ -635,7 +640,7 @@ public struct BridgeStatus: Equatable, Sendable {
                         hasAmbiguousCreate: shadow.ambiguousCreates?.contains { remote.todos[$0]?.listId == id } == true,
                         heads: heads)
                     if approval?.confirms(review, in: document) != true {
-                        if calendar.writable, approval?.calendar.id != identifier, !awaitingReview { continue }
+                        if calendar.writable, approval?.calendar.id != identifier, !awaitingReview, !heldEdits { continue }
                         // Keep the review pending even if access returns before the user decides.
                         if !awaitingReview {
                             shadow.rejectedUnlinks = (shadow.rejectedUnlinks ?? []).union([id])

@@ -2609,7 +2609,7 @@ extension BridgeTests {
 }
 
 extension BridgeTests {
-    @Test(arguments: ["return", "external", "unlink", "publish", "repeat", "recover", "relink"])
+    @Test(arguments: ["return", "external", "unlink", "discard", "publish", "repeat", "recover", "relink"])
     func interruptedJournal(scenario: String) async throws {
         let checkpoint = file.appendingPathExtension("checkpoint")
         defer {
@@ -2661,6 +2661,16 @@ extension BridgeTests {
             fake.rows[0].item.listId = "private"
             try await bridge.pass()
             #expect(try store.load().ambiguousCreates == nil)
+            if scenario == "discard" {
+                try document.edit { $0.todos[item.id]?.title = "Unsaved" }
+                bridge.toggles["inbox"] = false
+                try await bridge.pass()
+                let review = try #require(bridge.status.unlinkReview)
+                #expect(!review.hasAmbiguousCreate)
+                #expect(review.edits == ["Edit · Unsaved"])
+                #expect(try document.snapshot().todos[item.id]?.title == "Unsaved")
+                return
+            }
             if scenario == "unlink" {
                 bridge.toggles["inbox"] = false
                 try await bridge.pass()
