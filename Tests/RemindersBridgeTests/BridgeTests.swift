@@ -276,6 +276,35 @@ import TodoModel
         #expect(fake.rows.count == 2)
     }
 
+    @Test func restoreKeepsAppleMoveAfterExport() async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        fake.lists.append(AppleList(id: "work", name: "Work"))
+        fake.rows = (0..<6).map {
+            AppleItem(identifier: String($0), item: TodoItem(title: "Task", listId: "inbox"))
+        }
+        let document = try TodoDocument()
+        let store = ShadowStore(url: file)
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        bridge.toggles = ["inbox": true, "work": true]
+        try await bridge.pass()
+        let inbox = try #require(bridge.documentList(for: "inbox"))
+        let work = try #require(bridge.documentList(for: "work"))
+        let id = fake.rows[0].item.id
+        try document.edit {
+            $0.todos[id]?.listId = work
+            $0.unlink(inbox)
+        }
+        bridge.shadow.snapshot.todos[id] = nil
+        bridge.shadow.journal = try document.snapshot().todos
+        try await bridge.pass()
+        #expect(bridge.status.held == 6)
+        bridge.resolve(apply: false)
+        try await bridge.pass()
+        #expect(try document.snapshot().todos[id]?.listId == inbox)
+        #expect(fake.rows.first { $0.identifier == "0" }?.item.listId == "inbox")
+    }
+
     @Test func failedDestinationCreateReopensApprovedListReview() async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()

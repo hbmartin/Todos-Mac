@@ -963,11 +963,14 @@ public struct BridgeStatus: Equatable, Sendable {
         for id in recovered.values {
             recoveryBase.todos[id] = shadow.pending[id]
         }
-        var plan = Reconciler.plan(
-            shadow: shadow.snapshot, apple: apple, document: remote,
-            linked: shadow.linked, listSizes: sizes,
-            recoveredItems: (shadow.recoveredItems ?? []).filter { shadow.journal?[$0] == nil },
-            recoveryBase: recoveryBase, journal: shadow.journal ?? [:])
+        func reconcileItems(in snapshot: DocumentSnapshot) -> Plan {
+            Reconciler.plan(
+                shadow: shadow.snapshot, apple: apple, document: snapshot,
+                linked: shadow.linked, listSizes: sizes,
+                recoveredItems: (shadow.recoveredItems ?? []).filter { shadow.journal?[$0] == nil },
+                recoveryBase: recoveryBase, journal: shadow.journal ?? [:])
+        }
+        var plan = reconcileItems(in: remote)
         var contents = [String: ListContents]()
         var unapprovedCount = plan.deletionCount
         // A calendar delete subsumes its rows, so the planner no longer
@@ -1134,7 +1137,20 @@ public struct BridgeStatus: Equatable, Sendable {
                 retry.items.formUnion(plan.deleteTodos)
                 plan.deleteTodos.removeAll()
             } else if response == false {
-                for id in plan.deleteLists { plan.target.lists[id] = apple.lists[id] }
+                if !plan.deleteLists.isEmpty {
+                    // Restore removes the need to move rows out of a doomed list.
+                    // Re-evaluate placement without discarding merged field edits.
+                    var restored = remote
+                    for id in plan.deleteLists {
+                        restored.lists[id] = apple.lists[id]
+                        plan.target.lists[id] = apple.lists[id]
+                    }
+                    let placements = reconcileItems(in: restored).target.todos
+                    for item in apple.todos.values where plan.deleteLists.contains(item.listId) &&
+                        shadow.snapshot.todos[item.id] == nil && placements[item.id]?.listId == item.listId {
+                        plan.target.todos[item.id]?.listId = item.listId
+                    }
+                }
                 for item in apple.todos.values
                 where plan.deleteTodos.contains(item.id)
                     || (plan.deleteLists.contains(item.listId) && shadow.snapshot.todos[item.id] != nil)
