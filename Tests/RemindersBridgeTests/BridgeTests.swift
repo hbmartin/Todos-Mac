@@ -276,6 +276,35 @@ import TodoModel
         #expect(fake.rows.count == 2)
     }
 
+    @Test func restoreKeepsAppleMoveAfterExport() async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        fake.lists.append(AppleList(id: "work", name: "Work"))
+        fake.rows = (0..<6).map {
+            AppleItem(identifier: String($0), item: TodoItem(title: "Task", listId: "inbox"))
+        }
+        let document = try TodoDocument()
+        let store = ShadowStore(url: file)
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        bridge.toggles = ["inbox": true, "work": true]
+        try await bridge.pass()
+        let inbox = try #require(bridge.documentList(for: "inbox"))
+        let work = try #require(bridge.documentList(for: "work"))
+        let id = fake.rows[0].item.id
+        try document.edit {
+            $0.todos[id]?.listId = work
+            $0.unlink(inbox)
+        }
+        bridge.shadow.snapshot.todos[id] = nil
+        bridge.shadow.journal = try document.snapshot().todos
+        try await bridge.pass()
+        #expect(bridge.status.held == 6)
+        bridge.resolve(apply: false)
+        try await bridge.pass()
+        #expect(try document.snapshot().todos[id]?.listId == inbox)
+        #expect(fake.rows.first { $0.identifier == "0" }?.item.listId == "inbox")
+    }
+
     @Test func failedDestinationCreateReopensApprovedListReview() async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
@@ -508,7 +537,9 @@ import TodoModel
             $0.todos[id] = item
         }
         if scenario == "matching" { fake.lists[0].writable = false }
-        try store.save(Shadow(requiresRelinking: true))
+        var lost = Shadow(requiresRelinking: true)
+        if scenario == "appleMove" { lost.journal = try document.snapshot().todos }
+        try store.save(lost)
         let bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
         try await bridge.pass()
         let review = try #require(bridge.status.relinkReview)
@@ -2609,7 +2640,7 @@ extension BridgeTests {
 }
 
 extension BridgeTests {
-    @Test(arguments: ["return", "external", "unlink", "publish", "repeat", "recover", "relink"])
+    @Test(arguments: ["return", "external", "unlink", "discard", "publish", "export", "repeat", "recover", "relink"])
     func interruptedJournal(scenario: String) async throws {
         let checkpoint = file.appendingPathExtension("checkpoint")
         defer {
@@ -2648,19 +2679,37 @@ extension BridgeTests {
                 let review = try #require(bridge.status.relinkReview)
                 try await bridge.relink(review, choices: [list.id: .existing("inbox")])
             }
-        case "publish", "repeat":
-            fake.rows[0].item.title = "Apple"
+        case "publish", "repeat", "export":
+            if scenario == "export" {
+                try document.edit { $0.todos[item.id]?.title = "Exported" }
+            } else {
+                fake.rows[0].item.title = "Apple"
+            }
             try document.edit { $0.todos[item.id]?.notes = "Phone notes" }
             let failed = try BridgeCoordinator(gateway: fake, document: document.reader, store: store) { branch, _ in
                 if scenario == "repeat" { try document.merge(branch) }
                 throw BridgeError.access
             }
             await #expect(throws: BridgeError.self) { try await failed.pass() }
+            if scenario == "export" {
+                #expect(fake.rows[0].item.title == "Exported")
+                fake.rows[0].item.title = "After export"
+            }
             if scenario == "repeat" { fake.rows[0].item.title = "Second" }
         default:
             fake.rows[0].item.listId = "private"
             try await bridge.pass()
             #expect(try store.load().ambiguousCreates == nil)
+            if scenario == "discard" {
+                try document.edit { $0.todos[item.id]?.title = "Unsaved" }
+                bridge.toggles["inbox"] = false
+                try await bridge.pass()
+                let review = try #require(bridge.status.unlinkReview)
+                #expect(bridge.status.error == nil)
+                #expect(review.edits == ["Edit · Unsaved"])
+                #expect(try document.snapshot().todos[item.id]?.title == "Unsaved")
+                return
+            }
             if scenario == "unlink" {
                 bridge.toggles["inbox"] = false
                 try await bridge.pass()
@@ -2682,7 +2731,7 @@ extension BridgeTests {
         try await resumed.pass()
         try await resumed.pass()
         let result = try document.snapshot()
-        let expected = ["return": "Apple", "publish": "Apple", "repeat": "Second"][scenario] ?? "Phone"
+        let expected = ["return": "Apple", "publish": "Apple", "repeat": "Second", "export": "After export"][scenario] ?? "Phone"
         #expect(result.todos.count == 1)
         #expect(result.todos[item.id]?.title == expected)
         let shared = fake.rows.filter { $0.item.listId == "inbox" }

@@ -50,6 +50,20 @@ public enum Reconciler {
                 }
                 merged.priority = choose(\.priority)
                 merged.listId = choose(\.listId)
+                if base == nil, a.listId != d.listId {
+                    // A journaled export supersedes the pre-recovery list.
+                    // Compare placement directly so unrelated edits cannot undo a move.
+                    if plan.target.lists[a.listId] == nil {
+                        merged.listId = d.listId
+                    } else if plan.target.lists[d.listId] == nil {
+                        merged.listId = a.listId
+                    } else if let saved = journal[id] {
+                        merged.listId = saved.listId == d.listId ? a.listId : d.listId
+                    } else if recoveredItems.contains(id), let original = recoveryBase?.todos[id] {
+                        let moved = original.listId != d.listId
+                        merged.listId = moved || a.updatedAt <= original.updatedAt ? d.listId : a.listId
+                    }
+                }
                 merged.due = choose(\.due)
                 // Completion and its timestamp describe one action.
                 let appleChanged = base?.sameCompletion(as: a) != true
@@ -75,16 +89,10 @@ public enum Reconciler {
                     if d.title == saved.title { merged.title = a.title }
                     if d.notes == saved.notes { merged.notes = a.notes }
                 } else if recoveredItems.contains(id) {
-                    // A change to another field must not undo a move. The
-                    // review revision is evidence of local edits only.
                     let original = recoveryBase?.todos[id]
-                    let moved = original.map { $0.listId != d.listId } ?? false
                     // Compare against the saved revision so edits made
                     // during review cannot change the winner for other fields.
                     let appleNewer = a.updatedAt > (original?.updatedAt ?? d.updatedAt)
-                    if original != nil && a.listId != d.listId {
-                        merged.listId = moved || !appleNewer ? d.listId : a.listId
-                    }
                     func text(_ field: KeyPath<TodoItem, String>) -> String {
                         let local = a[keyPath: field]
                         let remote = d[keyPath: field]
