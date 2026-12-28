@@ -242,7 +242,7 @@ import TodoModel
         #expect(files.fileExists(atPath: local.appending(path: "menu-drafts.json").path) == (scenario != "submitted"))
     }
 
-    @Test(arguments: ["pendingDeletion", "lagging", "localDevices"])
+    @Test(arguments: ["pendingDeletion", "lagging", "localDevices", "legacyImport"])
     func newerLegacyMapping(scenario: String) throws {
         let files = FileManager.default
         let root = files.temporaryDirectory.appending(path: UUID().uuidString)
@@ -267,7 +267,13 @@ import TodoModel
             try Data().write(to: local.appending(path: "certificate.der"))
         } else {
             try Data(id.utf8).write(to: legacy.appending(path: "document-id"))
-            if scenario == "pendingDeletion" {
+            if scenario == "legacyImport" {
+                let item = TodoItem(title: "Milk", listId: list.id)
+                try document.edit { $0.todos[item.id] = item }
+                var interrupted = mapping
+                interrupted.identifiers[item.id] = "apple"
+                try ShadowStore(url: legacy.appending(path: "shadow.json")).save(interrupted)
+            } else if scenario == "pendingDeletion" {
                 try data.write(to: legacy.appending(path: "shadow.json"))
                 try document.edit { $0.unlink(list.id) }
             } else {
@@ -277,6 +283,10 @@ import TodoModel
         try document.raw.save().write(to: legacy.appending(path: "checkpoint"))
         try storage.retireLegacy { false }
         switch scenario {
+        case "legacyImport":
+            let recovered = try ShadowStore(url: shadow).load()
+            #expect(recovered.recoveredItems == Set(recovered.identifiers.keys))
+            #expect(recovered.recoveredItems?.count == 1)
         case "pendingDeletion": #expect(try Data(contentsOf: shadow) == data)
         case "lagging": #expect(try ShadowStore(url: shadow).load().calendars == mapping.calendars)
         default: #expect(files.fileExists(atPath: devices.path))

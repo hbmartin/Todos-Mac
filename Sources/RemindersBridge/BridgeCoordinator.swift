@@ -51,13 +51,22 @@ public struct Shadow: Codable {
             var shadow = try? JSONDecoder().decode(Shadow.self, from: bytes),
             shadow.isCompatible(with: document.reader) {
             let current = try document.snapshot()
-            if current.lists.keys.allSatisfy({ shadow.calendars[$0] != nil || shadow.pendingLists[$0] != nil }) {
-                try bytes.write(to: destination, options: .atomic)
-            } else {
-                shadow.requiresRelinking = true
-                shadow.recoveryHeads = document.heads
-                try ShadowStore(url: destination).save(shadow)
+            let missingLinks = current.lists.keys.contains {
+                shadow.calendars[$0] == nil && shadow.pendingLists[$0] == nil
             }
+            // Older interrupted imports kept identifiers without a text baseline.
+            let missingRows = current.todos.keys.filter {
+                shadow.snapshot.todos[$0] == nil && shadow.journal?[$0] == nil &&
+                    shadow.recoveredItems?.contains($0) != true
+            }
+            guard missingLinks || !missingRows.isEmpty else {
+                try bytes.write(to: destination, options: .atomic)
+                return
+            }
+            if missingLinks { shadow.requiresRelinking = true }
+            shadow.recoveredItems = (shadow.recoveredItems ?? []).union(missingRows)
+            if shadow.recoveryHeads == nil { shadow.recoveryHeads = document.heads }
+            try ShadowStore(url: destination).save(shadow)
         } else {
             try recover(from: fallback, checkpoint: checkpoint, into: destination)
         }
