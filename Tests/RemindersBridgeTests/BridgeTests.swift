@@ -508,7 +508,9 @@ import TodoModel
             $0.todos[id] = item
         }
         if scenario == "matching" { fake.lists[0].writable = false }
-        try store.save(Shadow(requiresRelinking: true))
+        var lost = Shadow(requiresRelinking: true)
+        if scenario == "appleMove" { lost.journal = try document.snapshot().todos }
+        try store.save(lost)
         let bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
         try await bridge.pass()
         let review = try #require(bridge.status.relinkReview)
