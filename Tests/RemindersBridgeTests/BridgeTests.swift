@@ -52,7 +52,7 @@ import TodoModel
         rows.removeAll { list ? $0.item.listId == identifier : $0.identifier == identifier }
         if missingOnDelete { throw BridgeError.missingObject }
     }
-    func resolves(_ identifier: String, list: Bool) -> Bool { true }
+    func resolves(_ identifier: String, list: Bool) -> Bool { list || rows.contains { $0.identifier == identifier } }
 }
 
 @MainActor struct BridgeTests {
@@ -447,8 +447,16 @@ import TodoModel
         let writes = fake.writes
         try await reopened.pass()
         if action == "partial" {
-            #expect(reopened.status.requiresRelinking)
-            #expect(fake.lists.count == 1)
+            let review = try #require(reopened.status.relinkReview)
+            #expect(review.lists.map(\.name) == ["Later list"])
+            #expect(review.calendars.isEmpty)
+            #expect(try store.load().snapshot == original.snapshot)
+            let added = try #require(review.lists.first)
+            try await reopened.relink(review, choices: [added.id: .create])
+            #expect(try store.load().calendars == original.calendars)
+            try await reopened.pass()
+            #expect(fake.lists.count == 2)
+            #expect(fake.rows.count == 2)
             return
         }
         if let removed { #expect(!fake.rows.contains { $0.identifier == removed }) }
@@ -458,7 +466,7 @@ import TodoModel
             #expect(fake.writes == writes)
             #expect(try store.load().calendars.isEmpty)
             let list = try #require(before.lists.keys.first)
-            try reopened.relink(review, choices: [list: .existing("inbox")])
+            try await reopened.relink(review, choices: [list: .existing("inbox")])
             #expect(try store.load().calendars[list] == "inbox")
         }
         let restarted = try BridgeCoordinator(gateway: fake, document: document, store: store)
@@ -476,7 +484,7 @@ import TodoModel
         }
     }
 
-    @Test(arguments: ["text", "move", "readOnly", "appleMove", "disconnect", "mixed", "missing", "priorMove", "priorText"])
+    @Test(arguments: ["text", "move", "readOnly", "appleMove", "disconnect", "mixed", "missing", "priorMove", "priorText", "matching", "conflict", "unrelatedFailure"])
     func editsDuringRelink(scenario: String) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
@@ -499,11 +507,19 @@ import TodoModel
             }
             $0.todos[id] = item
         }
+        if scenario == "matching" { fake.lists[0].writable = false }
         try store.save(Shadow(requiresRelinking: true))
         let bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
         try await bridge.pass()
         let review = try #require(bridge.status.relinkReview)
-        if scenario == "text" {
+        if scenario == "conflict" {
+            try document.edit {
+                $0.todos[id]?.title = "Rome"
+                $0.todos[id]?.updatedAt = Date().addingTimeInterval(20)
+            }
+            fake.rows[0].item.title = "Rome in May"
+            fake.rows[0].item.updatedAt = Date().addingTimeInterval(40)
+        } else if scenario == "text" {
             fake.rows[0].item.title = "Trip to Rome"
             fake.rows[0].item.notes = "Take passport"
             fake.rows[0].item.updatedAt = Date().addingTimeInterval(60)
@@ -532,28 +548,44 @@ import TodoModel
         }
         let choices: [String: ListDestination] = [inbox.id: .existing("inbox"), work.id: .existing("work")]
         #expect(review.accepts(choices))
-        try bridge.relink(review, choices: choices)
-        #expect(bridge.status.deletionBlocked)
+        try await bridge.relink(review, choices: choices)
+        #expect(bridge.status.deletionBlocked(id))
         let restarted = try BridgeCoordinator(gateway: fake, document: document, store: store)
-        #expect(restarted.status.deletionBlocked)
+        #expect(restarted.status.deletionBlocked(id))
         if scenario == "disconnect" {
             bridge.toggles["work"] = false
             try await bridge.pass()
             #expect(try document.snapshot().todos.values.allSatisfy { $0.notes != "Private" })
             try await bridge.pass()
             #expect(try document.snapshot().todos[id]?.listId == inbox.id)
+            let resumed = try BridgeCoordinator(gateway: fake, document: document, store: store)
+            try await resumed.pass()
+            #expect(fake.rows.filter { $0.item.title == "Trip" }.count == 1)
+            #expect(fake.rows.first { $0.item.title == "Trip" }?.item.listId == "work")
+            return
+        }
+        if scenario == "unrelatedFailure" {
+            let other = TodoItem(title: "Rejected", listId: work.id)
+            try document.edit { $0.todos[other.id] = other }
+            fake.rejected.insert(other.id)
+            try await bridge.pass()
+            #expect(!bridge.status.deletionBlocked(id))
+            #expect(try store.load().recoveredItems == nil)
             return
         }
         if scenario == "missing" {
+            #expect(!bridge.status.deletionBlocked("unrelated"))
             fake.access = false
             await #expect(throws: BridgeError.self) { try await bridge.pass() }
-            #expect(bridge.status.deletionBlocked)
+            #expect(bridge.status.deletionBlocked(id))
             fake.access = true
         }
         try await bridge.pass()
         try await bridge.pass()
         let snapshot = try document.snapshot()
-        #expect(!bridge.status.deletionBlocked)
+        if scenario == "matching" { #expect(fake.writes == 1) }
+        if scenario == "conflict" { #expect(snapshot.todos[id]?.title == "Rome in May") }
+        #expect(!bridge.status.deletionBlocked(id))
         #expect(bridge.status.relinkReview == nil)
         #expect(fake.lists.count == 2)
         #expect(fake.rows.count == 1)
@@ -572,6 +604,20 @@ import TodoModel
             #expect(snapshot.todos[id]?.notes == "Take passport")
             #expect(fake.rows.first?.item.notes == "Take passport")
         }
+    }
+
+    @Test func unrelatedEmptyShadowRequiresReviewForPopulatedDocument() async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let store = ShadowStore(url: file)
+        try store.save(Shadow(heads: TodoDocument().heads))
+        let document = try TodoDocument()
+        let list = TodoList(name: "Restored")
+        try document.edit { $0.lists[list.id] = list }
+        let fake = Fake()
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        try await bridge.pass()
+        #expect(bridge.status.relinkReview?.lists.first?.id == list.id)
+        #expect(fake.lists.count == 1)
     }
 
     @Test func emptyShadowIgnoresOldHeads() async throws {
@@ -644,13 +690,13 @@ import TodoModel
         #expect(!stale.accepts([inbox.id: .existing("inbox"), work.id: .existing("inbox")]))
         let choices: [String: ListDestination] = [inbox.id: .existing("inbox"), work.id: .create]
         fake.lists.append(AppleList(id: "new", name: "Personal"))
-        try first.relink(stale, choices: choices)
+        try await first.relink(stale, choices: choices)
         #expect(try store.load().requiresRelinking == true)
         let second = try BridgeCoordinator(gateway: fake, document: document, store: store)
         try await second.pass()
         #expect(fake.lists.count == 2)
         let current = try #require(second.status.relinkReview)
-        try second.relink(current, choices: choices)
+        try await second.relink(current, choices: choices)
         try await second.pass()
         try await second.pass()
         #expect(fake.lists.map(\.name).sorted() == ["Inbox", "Personal", "Work"])
@@ -2551,7 +2597,7 @@ extension BridgeTests {
 }
 
 extension BridgeTests {
-    @Test func interruptedImport() async throws {
+    @Test(arguments: [true, false]) func interruptedImport(moved: Bool) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
         let document = try TodoDocument()
@@ -2563,9 +2609,28 @@ extension BridgeTests {
         fake.rows = [AppleItem(identifier: "apple", item: TodoItem(title: "Keep", listId: "inbox"))]
         do { try await bridge.pass(); Issue.record("Expected interruption") } catch BridgeError.access {}
         fake.rows[0].item.id = newID()
+        if moved {
+            fake.rows[0].item.listId = "unshared"
+            fake.rows[0].item.notes = "Private edit"
+        } else {
+            fake.rows[0].item.title = "Oat milk"
+            fake.rows[0].item.notes = "Two"
+        }
         let resumed = try BridgeCoordinator(gateway: fake, document: document, store: store)
         try await resumed.pass()
-        #expect(fake.writes == 0)
+        #expect(fake.rows.count == 1)
+        #expect(fake.rows.first?.identifier == "apple")
+        if moved {
+            try await resumed.pass()
+            #expect(fake.rows.count == 1)
+            #expect(fake.rows.first?.item.listId == "unshared")
+            #expect(fake.rows.first?.item.notes == "Private edit")
+            #expect(fake.writes == 0)
+        } else {
+            #expect(fake.writes == 0)
+            #expect(try document.snapshot().todos.values.first?.title == "Oat milk")
+            #expect(try document.snapshot().todos.values.first?.notes == "Two")
+        }
         #expect(try document.snapshot().todos.count == 1)
     }
 }

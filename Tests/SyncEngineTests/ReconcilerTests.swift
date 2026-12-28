@@ -45,13 +45,33 @@ struct ReconcilerTests {
         #expect(!edited.todos["a"]!.sameFields(as: original.todos["a"]!))
     }
 
-    @Test func interruptedCreateKeepsPhoneText() {
+    @Test func missingRecoveryRevisionKeepsNewerMove() {
+        let work = TodoList(name: "Work")
+        var phone = base
+        phone.lists[work.id] = work
+        phone.todos["a"]?.listId = work.id
+        phone.todos["a"]?.updatedAt = list.createdAt.addingTimeInterval(60)
+        let plan = Reconciler.plan(shadow: .init(), apple: base, document: phone, linked: [:], recoveredItems: ["a"])
+        #expect(plan.target.todos["a"]?.listId == work.id)
+    }
+
+    @Test func failedRecoveryPublicationKeepsAppleText() {
+        var apple = base
+        apple.todos["a"]?.updatedAt = list.createdAt.addingTimeInterval(60)
+        apple.todos["a"]?.notes = "New notes"
+        let plan = Reconciler.plan(shadow: .init(), apple: apple, document: base, linked: [:],
+            recoveredItems: ["a"], recoveryBase: base, journal: apple.todos)
+        #expect(plan.target.todos["a"]?.notes == "New notes")
+    }
+
+    @Test(arguments: [true, false]) func interruptedCreateKeepsPhoneText(migrated: Bool) {
         var apple = base
         apple.todos["a"]?.updatedAt = list.createdAt.addingTimeInterval(60)
         var phone = base
         phone.todos["a"]?.title = "Soy milk"
         phone.todos["a"]?.notes = "1L"
-        let plan = Reconciler.plan(shadow: .init(), apple: apple, document: phone, linked: [:])
+        let plan = Reconciler.plan(shadow: .init(), apple: apple, document: phone, linked: [:],
+            recoveredItems: migrated ? ["a"] : [], recoveryBase: migrated ? base : nil)
         #expect(plan.target.todos["a"]?.title == "Soy milk")
         #expect(plan.target.todos["a"]?.notes == "1L")
     }

@@ -113,7 +113,9 @@ public struct AppStorageDirectory: Sendable {
             guard name != "instance.lock", name != ".repair-pending", !name.hasPrefix(".upgrade-") else { continue }
             let target = destination.appending(path: name)
             if mode == .repair && files.fileExists(atPath: target.path) { continue }
-            if name == "devices.json" && offlineCertificate(in: entry.deletingLastPathComponent()) { continue }
+            let folder = entry.deletingLastPathComponent()
+            let fromLegacy = folder.path != directory.path
+            if fromLegacy && name == "devices.json" && offlineCertificate(in: folder) { continue }
             let required = isDataFile(name, id: id)
             if mode == .refresh && !required { continue }
             let linked = try entry.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == true
@@ -132,8 +134,8 @@ public struct AppStorageDirectory: Sendable {
             try files.copyItem(at: source, to: temporary)
             if name == "certificate.der", validCertificate(temporary) == nil { continue }
             // Preserve a corrupt first store so LAN reports the repair error.
-            if name == "devices.json", mode != .initial, !PairingStore.isValid(try Data(contentsOf: temporary)),
-                files.fileExists(atPath: directory.appending(path: name).path) { continue }
+            if fromLegacy, name == "devices.json", mode != .initial,
+                !PairingStore.isValid(try Data(contentsOf: temporary)) { continue }
             try files.moveItem(at: temporary, to: target)
         }
     }
@@ -181,23 +183,27 @@ public struct AppStorageDirectory: Sendable {
         }
     }
 
-    private func restoreCheckpoint(_ checkpoint: URL, id: String) throws {
+    private func restoreCheckpoint(_ checkpoint: URL, id: String, temporary: URL) throws -> URL {
         let previousID = try? documentID(in: legacy)
         let source = legacy.appending(path: "checkpoint")
         let sameDocument = previousID == id || previousID == nil
         guard let data = try CheckpointHistory.restoredCheckpoint(in: directory, id: id,
-            legacy: sameDocument ? source : nil) else { return }
+            legacy: sameDocument ? source : nil) else { return checkpoint }
 
         // Publish the checkpoint last. A crash or quota failure before
         // the shadow is durable must retry recovery on the next launch.
-        let temporary = directory.appending(path: ".checkpoint-\(UUID().uuidString)")
-        defer { try? files.removeItem(at: temporary) }
         try data.write(to: temporary)
+        // Stage the strict descendant with the original mappings. Publishing
+        // the older repository first would discard newer shadow heads.
+        if sameDocument && CheckpointHistory.compare(temporary, source) == .sourceAhead {
+            return temporary
+        }
         let local = directory.appending(path: "shadow.json")
         let useLegacy = sameDocument && !files.fileExists(atPath: local.path)
         let mapping = useLegacy ? legacy.appending(path: "shadow.json") : local
         try Shadow.recover(from: mapping, checkpoint: temporary, into: local)
         try files.moveItem(at: temporary, to: checkpoint)
+        return checkpoint
     }
 
     private func stageUpgrade(_ entries: [URL], fresh: Bool) throws {
@@ -205,9 +211,11 @@ public struct AppStorageDirectory: Sendable {
         // freshness, but its copied credentials still need verification.
         let copied = files.fileExists(atPath: pending.path)
         var currentID = try documentID(in: directory)
-        let checkpoint = directory.appending(path: "checkpoint")
+        var checkpoint = directory.appending(path: "checkpoint")
+        let temporary = directory.appending(path: ".checkpoint-\(UUID().uuidString)")
+        defer { try? files.removeItem(at: temporary) }
         if !files.fileExists(atPath: checkpoint.path), let currentID {
-            try restoreCheckpoint(checkpoint, id: currentID)
+            checkpoint = try restoreCheckpoint(checkpoint, id: currentID, temporary: temporary)
         }
         let hasLocal = files.fileExists(atPath: checkpoint.path)
         let sourceCheckpoint = legacy.appending(path: "checkpoint")
@@ -307,9 +315,9 @@ public struct AppStorageDirectory: Sendable {
             // missing legacy shadow must not turn linked lists into new ones.
             let shadow = directory.appending(path: "shadow.json")
             if sourceAhead || (!hasLocal && currentID != nil && CheckpointHistory.isEmpty(sourceCheckpoint) == false) {
-                let mapping = sourceEntries.first { $0.lastPathComponent == shadow.lastPathComponent } ?? shadow
                 sourceEntries.removeAll { $0.lastPathComponent == shadow.lastPathComponent }
-                try Shadow.recover(from: mapping, checkpoint: sourceCheckpoint, into: staging.appending(path: "shadow.json"))
+                try Shadow.stage(from: legacy.appending(path: "shadow.json"), fallback: shadow,
+                    checkpoint: sourceCheckpoint, into: staging.appending(path: "shadow.json"))
             }
             let drafts = directory.appending(path: "menu-drafts.json")
             if !fresh && files.fileExists(atPath: drafts.path) {
@@ -321,7 +329,7 @@ public struct AppStorageDirectory: Sendable {
             try files.moveItem(at: staging, to: ready)
             return
         }
-        if incomplete && (!hasLocal || replacePlaceholder) { throw CocoaError(.fileReadNoSuchFile) }
+        if incomplete && (!hasLocal || checkpoint == temporary || replacePlaceholder) { throw CocoaError(.fileReadNoSuchFile) }
         if hasLocal && currentID == nil, let oldID {
             // An earlier Riso build may have edited the checkpoint before
             // losing the ID. Recover the identity without replacing its edits.
@@ -396,7 +404,6 @@ public struct AppStorageDirectory: Sendable {
         if bytes.map(PairingStore.isValid) != true {
             if deferred { throw CocoaError(.fileReadCorruptFile) }
             if files.fileExists(atPath: devices.path) || (try? files.destinationOfSymbolicLink(atPath: devices.path)) != nil {
-                if !hasLocal, let bytes { try bytes.write(to: localDevices, options: .atomic) }
                 return
             }
         }
@@ -603,6 +610,17 @@ public struct AppStorageDirectory: Sendable {
             }
             let retry = PairingRetry(archive: archive.lastPathComponent, targets: targets)
             try JSONEncoder().encode(retry).write(to: deferredPairings, options: .atomic)
+        }
+        // Both swap and fallback move the link one level deeper. Convert
+        // a relative link atomically while it still resolves at the old path.
+        if let link = try? files.destinationOfSymbolicLink(atPath: legacy.path), !link.hasPrefix("/") {
+            let absolute = legacy.resolvingSymlinksInPath()
+            let replacement = directory.appending(path: ".upgrade-link-\(UUID().uuidString)")
+            try files.createSymbolicLink(at: replacement, withDestinationURL: absolute)
+            defer { try? files.removeItem(at: replacement) }
+            guard rename(replacement.path, legacy.path) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
         }
         try Self.marker.write(to: archive, options: .withoutOverwriting)
         if renamex_np(archive.path, legacy.path, UInt32(RENAME_SWAP)) != 0 {

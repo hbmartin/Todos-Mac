@@ -17,7 +17,7 @@ public enum Reconciler {
         shadow: DocumentSnapshot, apple: DocumentSnapshot,
         document: DocumentSnapshot, linked: [String: Date],
         listSizes: [String: Int] = [:], recoveredItems: Set<String> = [],
-        recoveryBase: DocumentSnapshot? = nil
+        recoveryBase: DocumentSnapshot? = nil, journal: [String: TodoItem] = [:]
     ) -> Plan {
         var plan = Plan()
         for id in Set(apple.lists.keys).union(document.lists.keys) {
@@ -70,6 +70,10 @@ public enum Reconciler {
                     } else if a.notes != base.notes && a.notes != d.notes {
                         plan.mergeNotes.insert(id)
                     }
+                } else if !recoveredItems.contains(id), let saved = journal[id] {
+                    // Publication can succeed before the merge base reaches disk.
+                    if d.title == saved.title { merged.title = a.title }
+                    if d.notes == saved.notes { merged.notes = a.notes }
                 } else if recoveredItems.contains(id) {
                     // A change to another field must not undo a move. The
                     // review revision is evidence of local edits only.
@@ -78,13 +82,19 @@ public enum Reconciler {
                     // Compare against the saved revision so edits made
                     // during review cannot change the winner for other fields.
                     let appleNewer = a.updatedAt > (original?.updatedAt ?? d.updatedAt)
-                    if a.listId != d.listId {
-                        merged.listId = moved || (original != nil && !appleNewer) ? d.listId : a.listId
+                    if original != nil && a.listId != d.listId {
+                        merged.listId = moved || !appleNewer ? d.listId : a.listId
                     }
-                    if appleNewer {
-                        if original == nil || original?.title == d.title { merged.title = a.title }
-                        if original == nil || original?.notes == d.notes { merged.notes = a.notes }
+                    func text(_ field: KeyPath<TodoItem, String>) -> String {
+                        let local = a[keyPath: field]
+                        let remote = d[keyPath: field]
+                        guard let original else { return appleNewer ? local : remote }
+                        let saved = original[keyPath: field]
+                        if remote == saved { return appleNewer ? local : remote }
+                        return local != saved && a.updatedAt > d.updatedAt ? local : remote
                     }
+                    merged.title = text(\.title)
+                    merged.notes = text(\.notes)
                 }
                 if !merged.sameFields(as: d) || plan.mergeTitles.contains(id) || plan.mergeNotes.contains(id) {
                     merged.updatedAt = max(a.updatedAt, d.updatedAt)
