@@ -276,7 +276,8 @@ import TodoModel
         #expect(fake.rows.count == 2)
     }
 
-    @Test func restoreKeepsAppleMoveAfterExport() async throws {
+    @Test(arguments: [true, false])
+    func restoreKeepsMovesAfterExport(phoneMoved: Bool) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
         fake.lists.append(AppleList(id: "work", name: "Work"))
@@ -291,12 +292,19 @@ import TodoModel
         let inbox = try #require(bridge.documentList(for: "inbox"))
         let work = try #require(bridge.documentList(for: "work"))
         let id = fake.rows[0].item.id
+        if phoneMoved {
+            fake.rows[0].item.listId = "work"
+            fake.rows.append(AppleItem(identifier: "extra", item: TodoItem(title: "Extra", listId: "inbox")))
+        }
         try document.edit {
             $0.todos[id]?.listId = work
             $0.unlink(inbox)
         }
         bridge.shadow.snapshot.todos[id] = nil
         bridge.shadow.journal = try document.snapshot().todos
+        if phoneMoved {
+            try document.edit { $0.todos[id]?.listId = inbox }
+        }
         try await bridge.pass()
         #expect(bridge.status.held == 6)
         bridge.resolve(apply: false)
@@ -2640,7 +2648,7 @@ extension BridgeTests {
 }
 
 extension BridgeTests {
-    @Test(arguments: ["return", "external", "unlink", "discard", "publish", "export", "repeat", "recover", "relink"])
+    @Test(arguments: ["return", "external", "unlink", "discard", "deleted", "publish", "export", "repeat", "recover", "relink"])
     func interruptedJournal(scenario: String) async throws {
         let checkpoint = file.appendingPathExtension("checkpoint")
         defer {
@@ -2700,14 +2708,43 @@ extension BridgeTests {
             fake.rows[0].item.listId = "private"
             try await bridge.pass()
             #expect(try store.load().ambiguousCreates == nil)
-            if scenario == "discard" {
-                try document.edit { $0.todos[item.id]?.title = "Unsaved" }
-                bridge.toggles["inbox"] = false
+            if scenario == "discard" || scenario == "deleted" {
+                let other = TodoItem(title: "Ordinary", listId: list.id)
+                try document.edit {
+                    $0.todos[item.id]?.title = "Unsaved"
+                    $0.todos[other.id] = other
+                }
+                bridge.toggle("inbox", enabled: false)
                 try await bridge.pass()
+                try await bridge.pass()
+                #expect(fake.rows.contains { $0.item.title == "Ordinary" })
                 let review = try #require(bridge.status.unlinkReview)
                 #expect(bridge.status.error == nil)
                 #expect(review.edits == ["Edit · Unsaved"])
                 #expect(try document.snapshot().todos[item.id]?.title == "Unsaved")
+
+                if scenario == "deleted" {
+                    fake.rows.removeAll { $0.identifier == "apple" }
+                    bridge.toggle("inbox", enabled: false)
+                    try await bridge.pass()
+                    try await bridge.pass()
+                    let remaining = try #require(bridge.status.unlinkReview)
+                    #expect(remaining.edits == ["Edit · Unsaved"])
+                    bridge.discardAndUnlink(remaining)
+                    try await bridge.pass()
+                    #expect(fake.rows.map { $0.item.title } == ["Ordinary"])
+                    #expect(bridge.status.disconnecting.isEmpty)
+                    return
+                }
+                fake.rows[0].item.listId = "inbox"
+                bridge.toggle("inbox", enabled: false)
+                try await bridge.pass()
+                try await bridge.pass()
+                #expect(bridge.status.unlinkReview == nil)
+                #expect(bridge.status.disconnecting.isEmpty)
+                #expect(fake.rows.count == 2)
+                #expect(fake.rows.first { $0.identifier == "apple" }?.item.title == "Unsaved")
+                #expect(try document.snapshot().lists.isEmpty)
                 return
             }
             if scenario == "unlink" {

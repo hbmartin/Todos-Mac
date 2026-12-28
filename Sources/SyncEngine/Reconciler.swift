@@ -58,10 +58,15 @@ public enum Reconciler {
                     } else if plan.target.lists[d.listId] == nil {
                         merged.listId = a.listId
                     } else if let saved = journal[id] {
-                        merged.listId = saved.listId == d.listId ? a.listId : d.listId
+                        // When both moved, keep the timestamp winner from choose.
+                        if saved.listId == d.listId { merged.listId = a.listId }
+                        if saved.listId == a.listId { merged.listId = d.listId }
                     } else if recoveredItems.contains(id), let original = recoveryBase?.todos[id] {
-                        let moved = original.listId != d.listId
-                        merged.listId = moved || a.updatedAt <= original.updatedAt ? d.listId : a.listId
+                        if original.listId == a.listId || a.updatedAt <= original.updatedAt {
+                            merged.listId = d.listId
+                        } else if original.listId == d.listId {
+                            merged.listId = a.listId
+                        }
                     }
                 }
                 merged.due = choose(\.due)
