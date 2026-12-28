@@ -26,9 +26,40 @@ public struct Shadow: Codable {
     var journal: [String: TodoItem]?
     // Older shadows have only the document half of a save.
     var appleJournal: [String: TodoItem]?
+    enum NormalizedText: String, Codable { case title, notes }
+    var normalizedText: [String: Set<NormalizedText>]?
     var saving: [String: TodoItem]?
     // Both sides existed when the review opened. A later absence is a deletion.
     var awaitingChoice: [String: TodoItem]?
+    var choiceHeads: [String: Data]?
+
+    // Older shadows only recorded the last committed revision. Check that
+    // it actually contained the reviewed row before interpreting an absence.
+    fileprivate mutating func validateChoices(in document: TodoDocument.Reader) throws {
+        guard let awaitingChoice, !awaitingChoice.isEmpty else { return }
+        var legacy: DocumentSnapshot?
+        for id in awaitingChoice.keys {
+            if let revision = choiceHeads?[id] {
+                if document.containsRevision(revision) { continue }
+            } else if document.containsRevision(heads) {
+                if legacy == nil { legacy = try document.fork(at: heads).snapshot() }
+                if legacy?.todos[id] != nil { continue }
+            }
+            self.awaitingChoice?[id] = nil
+            choiceHeads?[id] = nil
+        }
+    }
+
+    fileprivate mutating func forgetRecovery(_ id: String) {
+        awaitingChoice?[id] = nil
+        choiceHeads?[id] = nil
+        journal?[id] = nil
+        appleJournal?[id] = nil
+        normalizedText?[id] = nil
+        saving?[id] = nil
+        recoveredItems?.remove(id)
+        heldMoves?[id] = nil
+    }
 
     var documentBaselines: [String: TodoItem] {
         snapshot.todos.merging(journal ?? [:]) { current, _ in current }
@@ -40,10 +71,19 @@ public struct Shadow: Codable {
     }
     var publication: Publication?
     var heldMoves: [String: String]?
+    // Recheck the surviving calendars before detaching a private source.
+    var keptMoves: Set<String>?
     var recoveryHeads: Data?
     var requiresRelinking: Bool?
 
-    fileprivate mutating func record(_ row: TodoItem, apple: TodoItem) {
+    fileprivate mutating func record(_ row: TodoItem, apple: TodoItem, sent: TodoItem? = nil) {
+        // EventKit reads the row back after commit. Only attribute a text
+        // difference to that save if we submitted the document's own value.
+        var normalized = Set<NormalizedText>()
+        if sent?.title == row.title, apple.title != row.title { normalized.insert(.title) }
+        if sent?.notes == row.notes, apple.notes != row.notes { normalized.insert(.notes) }
+        if !normalized.isEmpty && normalizedText == nil { normalizedText = [:] }
+        normalizedText?[row.id] = normalized.isEmpty ? nil : normalized
         if journal == nil { journal = [:] }
         journal?[row.id] = row
         if appleJournal == nil { appleJournal = [:] }
@@ -121,6 +161,9 @@ public struct Shadow: Codable {
             try ShadowStore(url: destination).save(replacement)
             return
         }
+        try shadow.validateChoices(in: document.reader)
+        shadow.choiceHeads = shadow.choiceHeads?.filter { current.todos[$0.key] != nil }
+        shadow.awaitingChoice = shadow.awaitingChoice?.filter { current.todos[$0.key] != nil }
         let lists = Set(current.lists.keys)
         if lists.contains(where: { shadow.calendars[$0] == nil && shadow.pendingLists[$0] == nil }) {
             shadow.requiresRelinking = true
@@ -342,6 +385,7 @@ public struct BridgeStatus: Equatable, Sendable {
         self.store = store
         self.publish = publish
         shadow = try store.load()
+        try shadow.validateChoices(in: document)
         if !shadow.hasMappings {
             if !shadow.heads.isEmpty, !document.containsRevision(shadow.heads), try !document.snapshot().lists.isEmpty {
                 shadow.requiresRelinking = true
@@ -720,13 +764,16 @@ public struct BridgeStatus: Equatable, Sendable {
                             // Restoring only membership would turn a missing source
                             // into an Apple calendar deletion on the next pass.
                             if snapshot.lists[original] == nil {
-                                guard let list = shadow.snapshot.lists[original] ?? recovery.lists[original] else {
+                                guard shadow.calendars[original] != nil,
+                                    let list = shadow.snapshot.lists[original] ?? recovery.lists[original] else {
                                     continue
                                 }
                                 snapshot.lists[original] = list
                                 // Roll back the whole list deletion. Leaving siblings absent
                                 // would turn it into individual Apple reminder deletions.
-                                for sibling in previous.values
+                                let siblings = shadow.snapshot.lists[original] == nil
+                                    ? previous.merging(recovery.todos) { current, _ in current } : previous
+                                for sibling in siblings.values
                                 where sibling.listId == original && snapshot.todos[sibling.id] == nil {
                                     snapshot.todos[sibling.id] = sibling
                                 }
@@ -742,10 +789,18 @@ public struct BridgeStatus: Equatable, Sendable {
             guard shadow.unlinking.contains(id) else { continue }
             publishingUnlink = id
             defer { publishingUnlink = nil }
+            let remaining = try branch.snapshot()
             try await publish(branch, heads)
             unlinkRetries[id] = nil
-            // Keep unsnapshotted identifiers until the next fetch. Apple
-            // may already have committed the move to the surviving list.
+            // Removing a list locally does not authorize Apple deletes.
+            let removed = Set(affected).union((shadow.awaitingChoice ?? [:]).values
+                .filter { $0.listId == id }.map(\.id))
+            for key in removed where remaining.todos[key] == nil {
+                shadow.forgetRecovery(key)
+                shadow.identifiers[key] = nil
+            }
+            let kept = affected.filter(keepsSharedCopy)
+            if !kept.isEmpty { shadow.keptMoves = (shadow.keptMoves ?? []).union(kept) }
             for item in shadow.snapshot.todos.values where item.listId == id {
                 shadow.identifiers[item.id] = nil
             }
@@ -909,7 +964,9 @@ public struct BridgeStatus: Equatable, Sendable {
         // the last synced membership so a bad reference cannot delete a reminder.
         for item in remote.todos.values
         where remote.lists[item.listId] == nil && shadow.snapshot.lists[item.listId] == nil {
-            if let previous = shadow.snapshot.todos[item.id] {
+            let previous = shadow.snapshot.todos[item.id] ?? shadow.awaitingChoice?[item.id]
+                ?? shadow.journal?[item.id] ?? shadow.saving?[item.id]
+            if let previous {
                 remote.todos[item.id]?.listId = previous.listId
             } else {
                 remote.todos[item.id] = nil
@@ -977,7 +1034,14 @@ public struct BridgeStatus: Equatable, Sendable {
         var knownItems = shadow.snapshot.todos
         let recoveringIDs = (shadow.recoveredItems ?? []).union(held.keys)
             .union((shadow.heldMoves ?? [:]).keys)
-        for id in recoveringIDs { knownItems[id] = remote.todos[id] }
+            .union((shadow.awaitingChoice ?? [:]).keys)
+            .union(shadow.keptMoves ?? [])
+        for id in recoveringIDs {
+            knownItems[id] = remote.todos[id] ?? shadow.awaitingChoice?[id]
+            if let externalID = shadow.awaitingChoice?[id]?.externalID ?? shadow.appleJournal?[id]?.externalID {
+                knownItems[id]?.externalID = externalID
+            }
+        }
         let occurrences = Dictionary(grouping: reminders, by: { $0.item.externalID })
         let externalIDs = Dictionary(
             grouping: knownItems.values.compactMap { item in
@@ -1036,9 +1100,13 @@ public struct BridgeStatus: Equatable, Sendable {
                 let saved = shadow.appleJournal?[id] ?? before
                 // Moving Apple-only text into a shared calendar would publish
                 // it on the next fetch, even if this pass suppresses imports.
+                let normalized = shadow.normalizedText?[id] ?? []
+                let privateTitle = item.title != before?.title && item.title != current.title
+                    && !normalized.contains(.title)
+                let privateNotes = item.notes != before?.notes && item.notes != current.notes
+                    && !normalized.contains(.notes)
                 let privateMove = shadow.unlinking.contains(list) && !shadow.unlinking.contains(current.listId)
-                    && (item.title != before?.title || item.notes != before?.notes)
-                    && (item.title != current.title || item.notes != current.notes)
+                    && (privateTitle || privateNotes)
                 guard !privateMove, current.sameFields(as: item) || saved?.sameFields(as: item) == true else {
                     held[id] = value.identifier
                     ids[id] = value.identifier
@@ -1065,6 +1133,16 @@ public struct BridgeStatus: Equatable, Sendable {
             ids[id] = value.identifier
             apple.todos[id] = item
         }
+        // A kept reminder can already be in its shared destination, even
+        // under a new identifier. Only release it after both matches failed.
+        for id in shadow.keptMoves ?? [] where apple.todos[id] == nil && !ambiguous.contains(id) {
+            if let identifier = ids[id], currentIDs.contains(identifier) { continue }
+            shadow.forgetRecovery(id)
+            shadow.identifiers[id] = nil
+            ids[id] = nil
+            held[id] = nil
+        }
+        shadow.keptMoves = nil
         shadow.heldMoves = held.isEmpty ? nil : held
         var planningBase = shadow.snapshot
         // Freeze imports for disconnecting lists. If both sides changed a row,
@@ -1138,9 +1216,14 @@ public struct BridgeStatus: Equatable, Sendable {
             }
         }
         if !deferredFields.isEmpty {
+            let reviewedHeads = branch.heads
+            if shadow.choiceHeads == nil { shadow.choiceHeads = [:] }
             if shadow.awaitingChoice == nil { shadow.awaitingChoice = [:] }
             for id in deferredFields {
-                shadow.awaitingChoice?[id] = remote.todos[id]
+                shadow.choiceHeads?[id] = reviewedHeads
+                var row = remote.todos[id]
+                row?.externalID = apple.todos[id]?.externalID ?? remote.todos[id]?.externalID
+                shadow.awaitingChoice?[id] = row
                 shadow.identifiers[id] = ids[id]
             }
             status.unresolved = shadow.unresolved
@@ -1339,7 +1422,7 @@ public struct BridgeStatus: Equatable, Sendable {
                 }
                 for item in apple.todos.values
                 where plan.deleteTodos.contains(item.id)
-                    || (plan.deleteLists.contains(item.listId) && shadow.snapshot.todos[item.id] != nil)
+                    || (plan.deleteLists.contains(item.listId) && planningBase.todos[item.id] != nil)
                 {
                     // A pending move may already carry newer edits in its destination.
                     if plan.target.todos[item.id] == nil { plan.target.todos[item.id] = item }
@@ -1595,10 +1678,12 @@ public struct BridgeStatus: Equatable, Sendable {
         let healthy = deferredFields.isEmpty && retry.errors.isEmpty && pending == 0 && shadow.unlinking.isEmpty && held.isEmpty
         var committed = shadow
         committed.publication = nil
+        committed.choiceHeads = shadow.choiceHeads?.filter { deferredFields.contains($0.key) }
         committed.awaitingChoice = shadow.awaitingChoice?.filter { deferredFields.contains($0.key) }
         committed.journal = shadow.journal?.filter { id, _ in
             remote.todos[id] != nil && committed.snapshot.todos[id] == nil
         }
+        committed.normalizedText = shadow.normalizedText?.filter { committed.journal?[$0.key] != nil }
         committed.appleJournal = shadow.appleJournal?.filter { committed.journal?[$0.key] != nil }
         committed.saving = shadow.saving?.filter { remote.todos[$0.key] != nil && committed.snapshot.todos[$0.key] == nil }
         if let recovered = shadow.recoveredItems {
@@ -1787,7 +1872,7 @@ public struct BridgeStatus: Equatable, Sendable {
             actual.listId = item.listId
             actual.createdAt = item.createdAt
             if shadow.snapshot.todos[item.id] == nil, let before = remote.todos[item.id] {
-                shadow.record(before, apple: actual)
+                shadow.record(before, apple: actual, sent: item)
             }
             shadow.identifiers[item.id] = saved.identifier
             shadow.pending[item.id] = nil

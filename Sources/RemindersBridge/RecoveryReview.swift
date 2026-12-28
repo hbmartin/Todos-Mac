@@ -34,7 +34,8 @@ public struct RecoveryReview: Equatable, Sendable {
         // With only a document baseline, a later unrelated edit and an
         // intentional change back to the recorded value look identical.
         func uncertain(_ documentMatches: Bool, _ appleMatches: Bool) -> Bool {
-            if interrupted || checkpointOnly { return true }
+            if interrupted { return true }
+            if checkpointOnly { return !appleMatches || apple.updatedAt > baseline.updatedAt }
             if documentMatches { return document.updatedAt >= apple.updatedAt }
             return !appleMatches || apple.updatedAt > document.updatedAt
         }
