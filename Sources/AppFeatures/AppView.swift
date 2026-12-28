@@ -362,7 +362,7 @@ public struct AppView: View {
             Text("Stop sharing “\(review.calendar.name)”?").font(.headline)
             Text("Reminders sync is paused. Discarding removes this entire list and all its reminders from Riso Todos and paired devices.")
                 .font(.caption).fixedSize(horizontal: false, vertical: true)
-            if review.unavailable {
+            if review.mayLoseOnlyCopy {
                 Text("This Mac can’t confirm that a copy still exists in Apple Reminders. You may lose the only copy.")
                     .foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
             } else {
