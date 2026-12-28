@@ -45,6 +45,16 @@ struct ReconcilerTests {
         #expect(!edited.todos["a"]!.sameFields(as: original.todos["a"]!))
     }
 
+    @Test func missingRecoveryRevisionKeepsNewerMove() {
+        let work = TodoList(name: "Work")
+        var phone = base
+        phone.lists[work.id] = work
+        phone.todos["a"]?.listId = work.id
+        phone.todos["a"]?.updatedAt = list.createdAt.addingTimeInterval(60)
+        let plan = Reconciler.plan(shadow: .init(), apple: base, document: phone, linked: [:], recoveredItems: ["a"])
+        #expect(plan.target.todos["a"]?.listId == work.id)
+    }
+
     @Test func interruptedCreateKeepsPhoneText() {
         var apple = base
         apple.todos["a"]?.updatedAt = list.createdAt.addingTimeInterval(60)

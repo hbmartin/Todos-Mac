@@ -7,6 +7,7 @@ import TodoDocument
 import TodoModel
 
 @testable import AppFeatures
+@testable import RemindersBridge
 
 @MainActor struct TodosTests {
     private static let certificates: [Data] = {
@@ -241,6 +242,47 @@ import TodoModel
         #expect(files.fileExists(atPath: local.appending(path: "menu-drafts.json").path) == (scenario != "submitted"))
     }
 
+    @Test(arguments: ["pendingDeletion", "lagging", "localDevices"])
+    func newerLegacyMapping(scenario: String) throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let storage = AppStorageDirectory(root: root)
+        try storage.prepare { false }
+        let local = storage.directory
+        let legacy = root.appending(path: "com.hbmartin.TodosSync")
+        try files.createDirectory(at: legacy, withIntermediateDirectories: true)
+        let id = DocumentId().id
+        try Data(id.utf8).write(to: local.appending(path: "document-id"))
+        let document = try TodoDocument()
+        try document.raw.save().write(to: local.appending(path: scenario == "lagging" ? id : "checkpoint"))
+        let list = TodoList(name: "Linked")
+        try document.edit { $0.lists[list.id] = list }
+        let mapping = Shadow(snapshot: try document.snapshot(), heads: document.heads, calendars: [list.id: "calendar"])
+        let data = try JSONEncoder().encode(mapping)
+        let shadow = local.appending(path: "shadow.json")
+        let devices = local.appending(path: "devices.json")
+        if scenario == "localDevices" {
+            try Data("{}".utf8).write(to: devices)
+            try Data().write(to: local.appending(path: "certificate.der"))
+        } else {
+            try Data(id.utf8).write(to: legacy.appending(path: "document-id"))
+            if scenario == "pendingDeletion" {
+                try data.write(to: legacy.appending(path: "shadow.json"))
+                try document.edit { $0.unlink(list.id) }
+            } else {
+                try data.write(to: shadow)
+            }
+        }
+        try document.raw.save().write(to: legacy.appending(path: "checkpoint"))
+        try storage.retireLegacy { false }
+        switch scenario {
+        case "pendingDeletion": #expect(try Data(contentsOf: shadow) == data)
+        case "lagging": #expect(try ShadowStore(url: shadow).load().calendars == mapping.calendars)
+        default: #expect(files.fileExists(atPath: devices.path))
+        }
+    }
+
     @Test(arguments: ["local", "dangling", "diverged", "missingSource", "badShadow", "interrupted", "badSchema"]) func preferNewerRepository(scenario: String) throws {
         let files = FileManager.default
         let root = files.temporaryDirectory.appending(path: UUID().uuidString)
@@ -363,7 +405,7 @@ import TodoModel
         let target = external.deletingLastPathComponent().appending(path: "cert")
         let certificate = folder.appending(path: "certificate.der")
         if scenario == "linkedFolder" {
-            try files.createSymbolicLink(at: legacy, withDestinationURL: folder)
+            try files.createSymbolicLink(atPath: legacy.path, withDestinationPath: "volume/Todos")
             try files.createSymbolicLink(atPath: certificate.path, withDestinationPath: "../cert")
         } else {
             let bytes = scenario == "empty" ? Data() : Data([1])
@@ -391,7 +433,7 @@ import TodoModel
     }
 
     @Test(arguments: ["missingIdentity", "emptyCertificate", "repair", "refresh", "relative", "corrupt", "revoked", "unreadable",
-        "invalidLocal", "invalidSource", "chain", "relocated", "emptyLocal"])
+        "invalidLocal", "invalidSource", "chain", "relocated", "emptyLocal", "repairCorrupt"])
     func recoverPairings(scenario: String) throws {
         let files = FileManager.default
         let root = files.temporaryDirectory.appending(path: UUID().uuidString)
@@ -424,6 +466,18 @@ import TodoModel
             withDestinationPath: "../certificate")
         let previous = legacy.appending(path: "devices.json")
         let marker = local.appending(path: ".upgrade-pairings")
+        if scenario == "repairCorrupt" {
+            try Self.certificates[0].write(to: target)
+            try Data([1]).write(to: previous)
+            try storage.retireLegacy { false }
+            #expect(!files.fileExists(atPath: devices.path))
+            #expect(files.fileExists(atPath: marker.path))
+            let archive = try #require(try files.contentsOfDirectory(atPath: local.path).first { $0.hasPrefix("Legacy-") })
+            try source.write(to: local.appending(path: archive).appending(path: "devices.json"))
+            try storage.retireLegacy { false }
+            #expect(try Data(contentsOf: devices) == source)
+            return
+        }
         if scenario == "chain" || scenario == "relocated" {
             try source.write(to: previous)
             if scenario == "chain" {

@@ -28,9 +28,8 @@ struct ReminderList: View {
             if store.bridge.requiresRelinking {
                 Text("Reconnect lists in Settings to enable Delete and Clear.")
                     .font(.caption).foregroundStyle(.secondary).padding(.bottom, 8)
-            }
-            else if store.bridge.recoveringItems {
-                Text("Delete and Clear will be available after Reminders sync finishes.")
+            } else if items.contains(where: { store.bridge.unresolved.contains($0.item.id) }) {
+                Text("Reminders awaiting recovery can’t be deleted yet.")
                     .font(.caption).foregroundStyle(.secondary).padding(.bottom, 8)
             }
             if !completed.isEmpty {
@@ -38,7 +37,7 @@ struct ReminderList: View {
                     Text("\(completed.count) Completed").foregroundStyle(Color.secondary)
                     Text("·").foregroundStyle(Color.secondary)
                     Button("Clear") { clearItems = completed.map(\.item) }
-                        .disabled(store.bridge.deletionBlocked || completed.contains { !$0.drafts.isEmpty })
+                        .disabled(completed.contains { store.bridge.deletionBlocked($0.item.id) || !$0.drafts.isEmpty })
                     Spacer()
                     Button(store.filter == .active ? "Show" : "Hide") {
                         store.filter = store.filter == .active ? .all : .active
@@ -64,7 +63,7 @@ struct ReminderList: View {
                         .filter { visible.contains($0.item.id) && $0.item.listId == store.selection && store.removing[$0.item.id] == nil }
                         .sorted(by: ordered), id: \.item.id) { row in
                         TodoView(store: row, lists: store.lists, color: theme, filling: filling.contains(row.item.id),
-                            deletionBlocked: store.bridge.deletionBlocked) {
+                            deletionBlocked: store.bridge.deletionBlocked(row.item.id)) {
                             toggle(row)
                         }.transition(.opacity.combined(with: .move(edge: .top)))
                     }
