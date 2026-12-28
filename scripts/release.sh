@@ -180,7 +180,8 @@ load_env() {
         # Never clobber an explicit environment setting with Config/Release.env.
         if [ -z "${!_env_key:-}" ]; then
             if [ "$_env_quote" != "'" ]; then
-                if [ -z "$_env_quote" ] && [[ "$_env_value" == '~' || "$_env_value" == '~/'* ]]; then
+                local _env_home='^~($|/|[[:space:]]+#)'
+                if [ -z "$_env_quote" ] && [[ $_env_value =~ $_env_home ]]; then
                     _env_value=$HOME${_env_value#?}
                 fi
                 expand_value "$_env_value" || return 1
