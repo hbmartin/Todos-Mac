@@ -99,7 +99,7 @@ public struct RelinkReview: Equatable, Sendable {
 
     init(snapshot: DocumentSnapshot, calendars: [AppleList]) {
         lists = snapshot.lists.values.sorted { ($0.name, $0.id) < ($1.name, $1.id) }
-        self.calendars = calendars.filter(\.writable).sorted { ($0.name, $0.id) < ($1.name, $1.id) }
+        self.calendars = calendars.sorted { ($0.name, $0.id) < ($1.name, $1.id) }
     }
 
     public func accepts(_ choices: [String: ListDestination]) -> Bool {
@@ -127,6 +127,7 @@ public struct BridgeStatus: Equatable, Sendable {
     public fileprivate(set) var listColors: [String: CGColor] = [:]
     public var enabled: Set<String> = []
     public var disconnecting: [String: String] = [:]
+    public var requiresRelinking = false
     public fileprivate(set) var relinkReview: RelinkReview?
     public var unlinkReview: UnlinkReview?
     public var held = 0
@@ -237,8 +238,10 @@ public struct BridgeStatus: Equatable, Sendable {
             try FileManager.default.contentsOfDirectory(atPath: store.url.deletingLastPathComponent().path)
                 .contains(where: { $0.hasPrefix("Previous-") && UUID(uuidString: String($0.dropFirst(9))) != nil }) {
             shadow.requiresRelinking = true
-            try store.save(shadow)
+            // A missing marker triggers this check again on the next launch.
+            try? store.save(shadow)
         }
+        status.requiresRelinking = shadow.requiresRelinking == true
         // A shadow from a different document makes every missing list look
         // like a peer deletion. Refuse it before enabling any EventKit writes.
         incompatibleShadow = !shadow.isCompatible(with: document)
@@ -324,6 +327,7 @@ public struct BridgeStatus: Equatable, Sendable {
         next.recoveredItems = Set(snapshot.todos.keys)
         try store.save(next)
         shadow = next
+        status.requiresRelinking = false
         status.relinkReview = nil
         updateSharing()
         notify()
@@ -372,7 +376,8 @@ public struct BridgeStatus: Equatable, Sendable {
     // A document revision may wake reconciliation before its edit returns.
     // Register consent only after the edit commits, including during Quit.
     public func clear(_ item: TodoItem, edit: () async throws -> Data) async throws -> Data {
-        if incompatibleShadow || shadow.requiresRelinking == true { return try await edit() }
+        guard shadow.requiresRelinking != true else { throw CocoaError(.userCancelled) }
+        if incompatibleShadow { return try await edit() }
         clearing += 1
         defer { clearing -= 1 }
         let heads = try await edit()
@@ -607,6 +612,7 @@ public struct BridgeStatus: Equatable, Sendable {
             }
             try store.save(Shadow())
             shadow = Shadow()
+            status.requiresRelinking = false
             status.relinkReview = nil
         }
         let requests = toggles
@@ -742,8 +748,7 @@ public struct BridgeStatus: Equatable, Sendable {
             var key = inverse[value.identifier]?.first ?? recovered[value.identifier]
             if key == nil, let external = item.externalID, let candidates = externalIDs[external],
                 candidates.count == 1, let previous = candidates.first?.1,
-                (shadow.recoveredItems?.contains(previous) != true ||
-                    (knownItems[previous]?.listId == list && occurrences[external]?.count == 1)),
+                (shadow.recoveredItems?.contains(previous) != true || occurrences[external]?.count == 1),
                 !currentIDs.contains(ids[previous] ?? ""), apple.todos[previous] == nil
             {
                 key = previous

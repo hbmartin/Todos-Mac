@@ -138,6 +138,7 @@ struct TodoView: View {
     let lists: [TodoList]
     let color: Color
     let filling: Bool
+    let requiresRelinking: Bool
     let toggle: () -> Void
     @State private var hovering = false
     @State private var details = false
@@ -281,6 +282,7 @@ struct TodoView: View {
             }
             Divider()
             Button("Delete reminder", role: .destructive) { store.send(.delete) }
+                .disabled(requiresRelinking)
                 .disabled(!store.drafts.isEmpty)
         }.padding(16).frame(width: 324)
     }
