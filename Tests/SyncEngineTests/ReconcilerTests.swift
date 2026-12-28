@@ -55,6 +55,23 @@ struct ReconcilerTests {
         #expect(plan.target.todos["a"]?.listId == work.id)
     }
 
+    @Test(arguments: [true, false], [true, false])
+    func concurrentMoves(appleLater: Bool, journaled: Bool) {
+        let work = TodoList(name: "Work")
+        let errands = TodoList(name: "Errands")
+        var phone = base
+        phone.lists[work.id] = work
+        phone.lists[errands.id] = errands
+        var apple = phone
+        phone.todos["a"]?.listId = work.id
+        apple.todos["a"]?.listId = errands.id
+        phone.todos["a"]?.updatedAt = list.createdAt.addingTimeInterval(20)
+        apple.todos["a"]?.updatedAt = list.createdAt.addingTimeInterval(appleLater ? 30 : 10)
+        let plan = Reconciler.plan(shadow: .init(), apple: apple, document: phone, linked: [:],
+            recoveredItems: journaled ? [] : ["a"], recoveryBase: base, journal: journaled ? base.todos : [:])
+        #expect(plan.target.todos["a"]?.listId == (appleLater ? errands.id : work.id))
+    }
+
     @Test func exportedMoveThenAppleMoveBack() {
         let work = TodoList(name: "Work")
         var exported = base

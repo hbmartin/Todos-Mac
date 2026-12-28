@@ -608,11 +608,9 @@ public struct BridgeStatus: Equatable, Sendable {
             }
             // A missing document list can be an interrupted unlink.
             if remote.lists[id] != nil, let identifier = shadow.calendars[id] {
-                var heldEdits = false
                 var edits = affected.compactMap { key -> String? in
                     if shadow.heldMoves?[key] != nil, let item = remote.todos[key] {
                         guard shadow.journal?[key]?.sameFields(as: item) != true else { return nil }
-                        heldEdits = true
                         return "Edit · " + item.title
                     }
                     guard let item = remote.todos[key] else { return previous[key].map { "Delete · " + $0.title } }
@@ -640,7 +638,7 @@ public struct BridgeStatus: Equatable, Sendable {
                         hasAmbiguousCreate: shadow.ambiguousCreates?.contains { remote.todos[$0]?.listId == id } == true,
                         heads: heads)
                     if approval?.confirms(review, in: document) != true {
-                        if calendar.writable, approval?.calendar.id != identifier, !awaitingReview, !heldEdits { continue }
+                        if calendar.writable, approval?.calendar.id != identifier, !awaitingReview { continue }
                         // Keep the review pending even if access returns before the user decides.
                         if !awaitingReview {
                             shadow.rejectedUnlinks = (shadow.rejectedUnlinks ?? []).union([id])
@@ -1146,8 +1144,8 @@ public struct BridgeStatus: Equatable, Sendable {
                         plan.target.lists[id] = apple.lists[id]
                     }
                     let placements = reconcileItems(in: restored).target.todos
-                    for item in apple.todos.values where plan.deleteLists.contains(item.listId) &&
-                        shadow.snapshot.todos[item.id] == nil && placements[item.id]?.listId == item.listId {
+                    for item in placements.values where plan.deleteLists.contains(item.listId) &&
+                        shadow.snapshot.todos[item.id] == nil {
                         plan.target.todos[item.id]?.listId = item.listId
                     }
                 }
@@ -1362,6 +1360,14 @@ public struct BridgeStatus: Equatable, Sendable {
                 remote.todos[$0]?.listId == id || apple.todos[$0]?.listId == id
             }
             guard failures || pendingLists.contains(id) else {
+                // Review only after fetching returned reminders and exporting
+                // the other edits. Retry clears this flag for a fresh pass.
+                if held.keys.contains(where: { key in
+                    guard let item = remote.todos[key], item.listId == id else { return false }
+                    return shadow.journal?[key]?.sameFields(as: item) != true
+                }) {
+                    shadow.rejectedUnlinks = (shadow.rejectedUnlinks ?? []).union([id])
+                }
                 unlinkRetries[id] = nil
                 needsFollowUp = true
                 continue
