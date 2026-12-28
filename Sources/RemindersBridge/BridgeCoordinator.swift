@@ -1251,7 +1251,7 @@ public struct BridgeStatus: Equatable, Sendable {
         shadow.linked = shadow.linked.filter { shadow.snapshot.lists[$0.key] != nil }
         // Unconfirmed creates remain document-only. Treating them as synced
         // would turn their absence in EventKit into a deletion on the next pass.
-        shadow.snapshot.todos = shadow.snapshot.todos.filter { imported[$0.key] != nil }
+        shadow.snapshot.todos = shadow.snapshot.todos.filter { imported[$0.key] != nil && held[$0.key] == nil }
         shadow.snapshot.lists = shadow.snapshot.lists.filter { shadow.calendars[$0.key] != nil }
         shadow.pending = shadow.pending.filter { plan.target.todos[$0.key] != nil && imported[$0.key] == nil }
         shadow.pendingLists = shadow.pendingLists.filter {
