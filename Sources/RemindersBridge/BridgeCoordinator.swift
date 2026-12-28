@@ -305,6 +305,7 @@ public struct BridgeStatus: Equatable, Sendable {
     var jobs = [Task<Void, Never>]()
     public private(set) var status = BridgeStatus()
     public var changed: (BridgeStatus) -> Void = { _ in }
+    public var failed: (Error) -> Void = { _ in }
 
     private func notify() {
         var colors: [String: CGColor] = [:]
@@ -567,7 +568,16 @@ public struct BridgeStatus: Equatable, Sendable {
         status.reviewingFailedClear = false
     }
 
+    private func reportFailure(_ error: Error) {
+        switch error {
+        // The app expects these states and explains how to recover.
+        case BridgeError.access where !gateway.authorized, BridgeError.incompleteSnapshot: return
+        default: failed(error)
+        }
+    }
+
     private func failure(_ error: Error) {
+        reportFailure(error)
         // Keep the consent requirement, but require a fresh preview after recovery.
         hideDeletionReview()
         status.healthy = false
@@ -1709,6 +1719,7 @@ public struct BridgeStatus: Equatable, Sendable {
             do {
                 shadow.calendars[list.id] = try gateway.saveList(list.name, identifier: shadow.calendars[list.id])
             } catch {
+                reportFailure(error)
                 retry.errors.append(error.localizedDescription)
                 retry.lists.insert(list.id)
                 retry.failedCalendars.insert(list.id)
@@ -1764,6 +1775,7 @@ public struct BridgeStatus: Equatable, Sendable {
                 // The save returned a failure. Only interrupted saves need recovery.
                 shadow.pending[item.id] = nil
                 try store.save(shadow)
+                reportFailure(error)
                 retry.errors.append(error.localizedDescription)
                 retry.items.insert(item.id)
                 retry.failedCalendars.insert(item.listId)
@@ -1806,6 +1818,7 @@ public struct BridgeStatus: Equatable, Sendable {
             do { try gateway.delete(key, list: false) }
             catch BridgeError.missingObject { continue }
             catch {
+                reportFailure(error)
                 retry.errors.append(error.localizedDescription)
                 retry.items.insert(id)
                 retry.rejectedDeletes.insert(id)
@@ -1823,6 +1836,7 @@ public struct BridgeStatus: Equatable, Sendable {
                 } catch BridgeError.missingObject {
                     shadow.calendars[id] = nil
                 } catch {
+                    reportFailure(error)
                     retry.errors.append(error.localizedDescription)
                     retry.listDeletionFailures[id] = error.localizedDescription
                 }

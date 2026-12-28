@@ -13,6 +13,7 @@ import SwiftUI
         if args.count == 3, let probe = SigningProbe(rawValue: args[1]) {
             exit(probe.exitCode(certificate: args[2]))
         }
+        CrashReporting.start()
         TodosSyncApp.main()
     }
 }
@@ -52,6 +53,7 @@ private struct MenuContent: View {
 @MainActor final class Delegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, ObservableObject {
     private var host: RepoHost?
     private let storage = AppStorageDirectory()
+    private let failures = FailureReporter { CrashReporting.capture($0) }
     private var directory: URL { storage.directory }
     private var draftsURL: URL { directory.appending(path: "menu-drafts.json") }
     @Published var controller: MenuController?
@@ -320,6 +322,7 @@ private struct MenuContent: View {
                     host = nil
                     volumeLocks.removeAll()
                 }
+                failures.report(error, in: .startup)
                 let failure = error as NSError
                 startupLog.error("Startup failed: \(failure.domain, privacy: .public) code \(failure.code)")
                 if failure.domain == NSPOSIXErrorDomain && failure.code == Int(ENOLCK) {
@@ -456,6 +459,7 @@ private struct MenuContent: View {
             menu?.update(status)
             health.continuation.yield(status.healthy)
         }
+        bridge.failed = { [failures] in failures.report($0, in: .reminders) }
         Task {
             for await healthy in health.stream { await host.setBridgeHealthy(healthy) }
         }
@@ -476,10 +480,15 @@ private struct MenuContent: View {
                         restored = true
                     }
                 }
-            } catch { menu.report(error) }
+            } catch {
+                failures.report(error, in: .document)
+                menu.report(error)
+            }
         }
         while true {
             menu.update(await host.networkStatus)
+            failures.report(await host.failure, in: .lan)
+            failures.report(await host.storageError, in: .checkpoint)
             try await Task.sleep(for: .seconds(1))
         }
     }

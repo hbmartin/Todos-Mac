@@ -2,5 +2,6 @@
 .swiftpm/
 *.xcodeproj/
 Config/Local.xcconfig
+Config/Release.env
 build/
 .DS_Store
