@@ -70,43 +70,87 @@ fi
 
 cd "$(dirname "$0")/.."
 
+# Expand references once, without evaluating the assignment or reinterpreting
+# secrets returned by a substitution. Only explicit $(...) runs shell commands.
+expand_value() {
+    local rest=$1 result= name command output
+    local variable='^\$([A-Za-z_][A-Za-z0-9_]*)|^\$\{([A-Za-z_][A-Za-z0-9_]*)\}'
+    while [[ "$rest" == *'$'* ]]; do
+        local prefix=${rest%%\$*}
+        if [[ "$prefix" == *\\ ]]; then
+            result+=${prefix%?}'$'
+            rest=${rest#*\$}
+            continue
+        fi
+        result+=$prefix
+        rest=${rest#*\$}
+        if [[ "$rest" == '('* ]]; then
+            rest=${rest#?}
+            command=
+            # A quoted or nested ')' need not close the substitution.
+            while :; do
+                [[ "$rest" == *')'* ]] || return 1
+                command+=${rest%%)*}
+                rest=${rest#*)}
+                if /bin/bash -n <<<"$command"; then break; fi
+                command+=')'
+            done
+            output=$(/bin/bash -eu <<<"$command") || return 1
+            result+=$output
+        elif [[ \$$rest =~ $variable ]]; then
+            name=${BASH_REMATCH[1]:-${BASH_REMATCH[2]}}
+            [ -n "${!name+x}" ] || return 1
+            result+=${!name}
+            rest=${rest:${#BASH_REMATCH[0]}-1}
+        else
+            result+='$'
+        fi
+    done
+    _env_value=$result$rest
+}
+
 load_env() {
-    local _env_file=$1 _env_line _env_key _env_value _env_quote _env_rest _env_cont
+    local _env_file=$1 _env_line _env_key _env_value _env_quote _env_rest _env_cont _env_export
     local _env_re='^[A-Za-z_][A-Za-z0-9_]*$'
     while IFS= read -r _env_line || [ -n "$_env_line" ]; do
+        _env_number=$((_env_number + 1))
         _env_line=${_env_line%$'\r'}
         _env_line=${_env_line#"${_env_line%%[![:space:]]*}"}
+        _env_export=false
         case "$_env_line" in
             "" | \#*) continue ;;
             export[[:space:]]*)
+                _env_export=true
                 _env_line=${_env_line#export}
                 _env_line=${_env_line#"${_env_line%%[![:space:]]*}"}
                 ;;
         esac
-        case "$_env_line" in
-            *=*) ;;
-            *) die "invalid line in $_env_file: $_env_line" ;;
-        esac
+        [[ "$_env_line" == *=* ]] || return 1
         _env_key=${_env_line%%=*}
         _env_value=${_env_line#*=}
         _env_key=${_env_key%"${_env_key##*[![:space:]]}"}
-        [[ $_env_key =~ $_env_re ]] || die "invalid variable name in $_env_file: $_env_key"
+        [[ $_env_key =~ $_env_re ]] || return 1
         _env_value=${_env_value#"${_env_value%%[![:space:]]*}"}
+        _env_quote=
         case "$_env_value" in
             \"* | \'*)
                 _env_quote=${_env_value:0:1}
                 _env_value=${_env_value#?}
                 while [[ "$_env_value" != *"$_env_quote"* ]]; do
-                    IFS= read -r _env_cont || die "unterminated quote for $_env_key in $_env_file"
+                    IFS= read -r _env_cont || [ -n "$_env_cont" ] || return 1
+                    _env_number=$((_env_number + 1))
                     _env_cont=${_env_cont%$'\r'}
                     _env_value="${_env_value}"$'\n'"${_env_cont}"
                 done
-                _env_rest=${_env_value#*"$_env_quote"}
-                _env_value=${_env_value%%"$_env_quote"*}
+                # Ignore quotes inside a trailing comment.
+                local comment="^(.*${_env_quote})[[:space:]]+#"
+                if [[ $_env_value =~ $comment ]]; then _env_value=${BASH_REMATCH[1]}; fi
+                _env_rest=${_env_value##*"$_env_quote"}
+                _env_value=${_env_value%"$_env_quote"*}
                 _env_rest=${_env_rest#"${_env_rest%%[![:space:]]*}"}
                 case "$_env_rest" in
                     "" | \#*) ;;
-                    *) die "unexpected trailing text for $_env_key in $_env_file" ;;
+                    *) return 1 ;;
                 esac
                 ;;
             *)
@@ -119,11 +163,22 @@ load_env() {
         esac
         # Never clobber an explicit environment setting with Config/Release.env.
         if [ -z "${!_env_key:-}" ]; then
-            printf -v "$_env_key" '%s' "$_env_value"
+            if [ "$_env_quote" != "'" ]; then
+                if [ -z "$_env_quote" ] && [[ "$_env_value" == '~' || "$_env_value" == '~/'* ]]; then
+                    _env_value=$HOME${_env_value#?}
+                fi
+                expand_value "$_env_value" || return 1
+            fi
+            printf -v "$_env_key" '%s' "$_env_value" || return 1
         fi
+        if $_env_export; then export "$_env_key" || return 1; fi
     done <"$_env_file"
 }
-if [ -f Config/Release.env ]; then load_env Config/Release.env; fi
+if [ -f Config/Release.env ]; then
+    _env_number=0
+    # Shell diagnostics can include the entire assignment, including credentials.
+    load_env Config/Release.env 2>/dev/null || die "invalid Config/Release.env at line $_env_number"
+fi
 
 # Package macros and build tools run during the build. Keep secrets out of
 # their environment.
