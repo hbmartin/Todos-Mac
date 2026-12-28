@@ -562,6 +562,18 @@ import TodoModel
             try await resumed.pass()
             #expect(fake.rows.filter { $0.item.title == "Trip" }.count == 1)
             #expect(fake.rows.first { $0.item.title == "Trip" }?.item.listId == "work")
+            #expect(!resumed.status.deletionBlocked(id))
+            var held = try store.load()
+            held.identifiers[id] = nil
+            try store.save(held)
+            let index = try #require(fake.rows.firstIndex { $0.item.title == "Trip" })
+            fake.rows[index].item.externalID = nil
+            fake.rows[index].item.id = newID()
+            fake.rows[index].item.listId = "inbox"
+            let returning = try BridgeCoordinator(gateway: fake, document: document, store: store)
+            try await returning.pass()
+            #expect(fake.rows.filter { $0.item.title == "Trip" }.count == 1)
+            #expect(try store.load().identifiers[id] == row.identifier)
             return
         }
         if scenario == "unrelatedFailure" {
@@ -2597,6 +2609,112 @@ extension BridgeTests {
 }
 
 extension BridgeTests {
+    @Test(arguments: ["return", "external", "unlink", "publish", "repeat", "recover", "relink"])
+    func interruptedJournal(scenario: String) async throws {
+        let checkpoint = file.appendingPathExtension("checkpoint")
+        defer {
+            try? FileManager.default.removeItem(at: file)
+            try? FileManager.default.removeItem(at: checkpoint)
+        }
+        let fake = Fake()
+        let document = try TodoDocument()
+        let store = ShadowStore(url: file)
+        let list = TodoList(name: "Inbox")
+        var item = TodoItem(title: "Original", listId: list.id)
+        if scenario == "external" { item.externalID = "external" }
+        try document.edit {
+            $0.lists[list.id] = list
+            $0.todos[item.id] = item
+        }
+        var apple = item
+        apple.listId = "inbox"
+        apple.id = newID()
+        fake.rows = [AppleItem(identifier: "apple", item: apple)]
+        var saved = Shadow(calendars: [list.id: "inbox"], identifiers: [item.id: "apple"])
+        saved.journal = [item.id: item]
+        try store.save(saved)
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        switch scenario {
+        case "recover", "relink":
+            try document.edit { $0.todos[item.id]?.title = "Phone" }
+            fake.rows[0].item.updatedAt = Date().addingTimeInterval(60)
+            if scenario == "recover" {
+                try document.raw.save().write(to: checkpoint)
+                try Shadow.recover(from: file, checkpoint: checkpoint, into: file)
+            } else {
+                bridge.shadow.requiresRelinking = true
+                bridge.shadow.calendars = [:]
+                try await bridge.pass()
+                let review = try #require(bridge.status.relinkReview)
+                try await bridge.relink(review, choices: [list.id: .existing("inbox")])
+            }
+        case "publish", "repeat":
+            fake.rows[0].item.title = "Apple"
+            try document.edit { $0.todos[item.id]?.notes = "Phone notes" }
+            let failed = try BridgeCoordinator(gateway: fake, document: document.reader, store: store) { branch, _ in
+                if scenario == "repeat" { try document.merge(branch) }
+                throw BridgeError.access
+            }
+            await #expect(throws: BridgeError.self) { try await failed.pass() }
+            if scenario == "repeat" { fake.rows[0].item.title = "Second" }
+        default:
+            fake.rows[0].item.listId = "private"
+            try await bridge.pass()
+            #expect(try store.load().ambiguousCreates == nil)
+            if scenario == "unlink" {
+                bridge.toggles["inbox"] = false
+                try await bridge.pass()
+                try await bridge.pass()
+                #expect(try document.snapshot().lists.isEmpty)
+                #expect(fake.rows.first?.item.listId == "private")
+                return
+            }
+            if scenario == "external" {
+                try document.edit { $0.todos[item.id]?.title = "Phone" }
+                fake.rows.append(AppleItem(identifier: "changed", item: apple))
+            } else {
+                fake.rows[0].item.listId = "inbox"
+                fake.rows[0].item.title = "Apple"
+                fake.rows[0].item.notes = "Returned"
+            }
+        }
+        let resumed = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        try await resumed.pass()
+        try await resumed.pass()
+        let result = try document.snapshot()
+        let expected = ["return": "Apple", "publish": "Apple", "repeat": "Second"][scenario] ?? "Phone"
+        #expect(result.todos.count == 1)
+        #expect(result.todos[item.id]?.title == expected)
+        let shared = fake.rows.filter { $0.item.listId == "inbox" }
+        #expect(shared.count == 1)
+        #expect(shared.first?.item.title == expected)
+        if scenario == "return" { #expect(result.todos[item.id]?.notes == "Returned") }
+        #expect(try store.load().heldMoves == nil)
+    }
+
+    @Test func pendingCalendarReservesOnlyNewMatches() async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        fake.lists.append(AppleList(id: "new", name: "Inbox"))
+        let document = try TodoDocument()
+        let original = TodoList(name: "Inbox")
+        let pending = TodoList(name: "Inbox")
+        try document.edit {
+            $0.lists[original.id] = original
+            $0.lists[pending.id] = pending
+        }
+        let store = ShadowStore(url: file)
+        try store.save(Shadow(existingLists: [pending.id: ["inbox"]], pendingLists: [pending.id: "Inbox"],
+            requiresRelinking: true))
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        try await bridge.pass()
+        let review = try #require(bridge.status.relinkReview)
+        #expect(review.calendars.map(\.id) == ["inbox"])
+        try await bridge.relink(review, choices: [original.id: .existing("inbox")])
+        try await bridge.pass()
+        #expect(bridge.shadow.calendars == [original.id: "inbox", pending.id: "new"])
+    }
+
     @Test(arguments: [true, false]) func interruptedImport(moved: Bool) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
