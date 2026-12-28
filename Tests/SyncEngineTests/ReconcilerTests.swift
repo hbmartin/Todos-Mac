@@ -55,6 +55,19 @@ struct ReconcilerTests {
         #expect(plan.target.todos["a"]?.listId == work.id)
     }
 
+    @Test func exportedMoveThenAppleMoveBack() {
+        let work = TodoList(name: "Work")
+        var exported = base
+        exported.lists[work.id] = work
+        exported.todos["a"]?.listId = work.id
+        var apple = base
+        apple.lists[work.id] = work
+        apple.todos["a"]?.updatedAt = list.createdAt.addingTimeInterval(60)
+        let plan = Reconciler.plan(shadow: .init(), apple: apple, document: exported,
+            linked: [:], recoveryBase: base, journal: exported.todos)
+        #expect(plan.target.todos["a"]?.listId == base.todos["a"]?.listId)
+    }
+
     @Test func failedRecoveryPublicationKeepsAppleText() {
         var apple = base
         apple.todos["a"]?.updatedAt = list.createdAt.addingTimeInterval(60)

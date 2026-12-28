@@ -50,12 +50,15 @@ public enum Reconciler {
                 }
                 merged.priority = choose(\.priority)
                 merged.listId = choose(\.listId)
-                // The recovery revision determines placement independently
-                // of the journal used to reconcile interrupted text edits.
-                if base == nil, recoveredItems.contains(id) || journal[id] != nil,
-                    let original = recoveryBase?.todos[id], a.listId != d.listId {
-                    let moved = original.listId != d.listId
-                    merged.listId = moved || a.updatedAt <= original.updatedAt ? d.listId : a.listId
+                if base == nil, a.listId != d.listId {
+                    // A journaled export supersedes the pre-recovery list.
+                    // Compare placement directly so unrelated edits cannot undo a move.
+                    if let saved = journal[id] {
+                        merged.listId = saved.listId == d.listId ? a.listId : d.listId
+                    } else if recoveredItems.contains(id), let original = recoveryBase?.todos[id] {
+                        let moved = original.listId != d.listId
+                        merged.listId = moved || a.updatedAt <= original.updatedAt ? d.listId : a.listId
+                    }
                 }
                 merged.due = choose(\.due)
                 // Completion and its timestamp describe one action.
