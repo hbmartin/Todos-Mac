@@ -817,6 +817,12 @@ public struct BridgeStatus: Equatable, Sendable {
         var held = (shadow.heldMoves ?? [:]).filter { id, identifier in
             remote.todos[id] != nil && !currentIDs.contains(identifier) && gateway.resolves(identifier, list: false)
         }
+        // A still-resolvable interrupted save outside the fetch set belongs
+        // to an unshared calendar. Saving by ID would move it back.
+        for (id, identifier) in ids where shadow.snapshot.todos[id] == nil &&
+            remote.todos[id] != nil && !currentIDs.contains(identifier) {
+            held[id] = identifier
+        }
         var reserved = Set<String>()
         var recovered = [String: String]()
         for (id, pending) in shadow.pending where ids[id] == nil {

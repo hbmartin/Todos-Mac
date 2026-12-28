@@ -2611,6 +2611,7 @@ extension BridgeTests {
         fake.rows[0].item.id = newID()
         if moved {
             fake.rows[0].item.listId = "unshared"
+            fake.rows[0].item.notes = "Private edit"
         } else {
             fake.rows[0].item.title = "Oat milk"
             fake.rows[0].item.notes = "Two"
@@ -2619,7 +2620,13 @@ extension BridgeTests {
         try await resumed.pass()
         #expect(fake.rows.count == 1)
         #expect(fake.rows.first?.identifier == "apple")
-        if !moved {
+        if moved {
+            try await resumed.pass()
+            #expect(fake.rows.count == 1)
+            #expect(fake.rows.first?.item.listId == "unshared")
+            #expect(fake.rows.first?.item.notes == "Private edit")
+            #expect(fake.writes == 0)
+        } else {
             #expect(fake.writes == 0)
             #expect(try document.snapshot().todos.values.first?.title == "Oat milk")
             #expect(try document.snapshot().todos.values.first?.notes == "Two")
