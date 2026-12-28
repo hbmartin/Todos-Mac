@@ -35,4 +35,4 @@ jobs:
       - name: Test crash report scrubbing
         run: >-
           xcodebuild test -quiet -project TodosSync.xcodeproj -scheme TodosSync
-          -destination platform=macOS -skipMacroValidation CODE_SIGNING_ALLOWED=NO
+          -destination "platform=macOS,arch=$(uname -m)" -skipMacroValidation CODE_SIGNING_ALLOWED=NO

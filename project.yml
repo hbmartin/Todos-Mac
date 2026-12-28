@@ -37,6 +37,7 @@ targets:
       properties:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSApplicationCategoryType: public.app-category.productivity
         LSUIElement: true
         NSRemindersFullAccessUsageDescription: Sync reminders in the lists you choose with your paired devices.
         NSLocalNetworkUsageDescription: Sync your todos with paired devices on your local network.

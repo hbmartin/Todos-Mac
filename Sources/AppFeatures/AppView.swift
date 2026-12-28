@@ -533,7 +533,20 @@ public struct AppView: View {
             Divider()
             Toggle("Launch at login", isOn: Binding(get: { store.login }, set: { store.send(.login($0)) }))
             if ReportingPreference.dsn != nil {
-                Toggle("Share crash and error reports", isOn: $sharesReports)
+                Toggle("Share crash and error reports", isOn: Binding(
+                    get: { sharesReports },
+                    set: { enabled in
+                        if enabled {
+                            // Clear any envelope written asynchronously right after a prior opt-out
+                            // before re-enabling network retries.
+                            ReportingPreference.purgeQueuedReports()
+                            sharesReports = true
+                        } else {
+                            sharesReports = false
+                            ReportingPreference.purgeQueuedReports()
+                        }
+                    }
+                ))
                 Text("Reports contain error types and stack traces, never reminder text. After turning this on, reopen Riso Todos to start sharing.")
                     .font(.caption).fixedSize(horizontal: false, vertical: true)
             }

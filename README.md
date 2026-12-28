@@ -69,7 +69,7 @@ scripts/release.sh 1.1 --dry-run        # checks the process without credentials
 
 The version comes from the command and the build number from the commit count. Test the disk image before publishing the draft. To confirm macOS still asks for Reminders access, run `tccutil reset Reminders com.hbmartin.TodosSync`, open the app and choose **Grant access**. Moving from a development build to a release can prompt again for Reminders, Full Disk Access and Keychain access.
 
-The **Release** workflow drafts the same release from `main`. It builds in one job without secrets, then signs in another. Add the secrets to a GitHub environment named `release` and the variables to the repository:
+The **Release** workflow drafts the same release from `main`. It builds in one job without secrets, then signs in another. Restrict the GitHub `release` environment’s deployment branches to `main` (if you add required reviewers, approve within 24 hours before the archive artifact expires), add the secrets to the `release` environment, and add the variables to the repository:
 
 | Environment secrets | Repository variables |
 | --- | --- |
