@@ -896,8 +896,17 @@ public struct BridgeStatus: Equatable, Sendable {
         }
         var sizes = [String: Int]()
         let currentIDs = Set(reminders.map(\.identifier))
+        // A failed export can leave only the identifier and the original
+        // list. Keep a missing row held when either end is disconnecting.
+        func disconnecting(_ id: String) -> Bool {
+            guard let current = remote.todos[id] else { return false }
+            let original = shadow.journal?[id] ?? recovery.todos[id]
+            return shadow.unlinking.contains(current.listId)
+                || original.map { shadow.unlinking.contains($0.listId) } == true
+        }
         var ids = shadow.identifiers.filter { id, identifier in
-            shadow.snapshot.todos[id] != nil || currentIDs.contains(identifier) || gateway.resolves(identifier, list: false)
+            shadow.snapshot.todos[id] != nil || currentIDs.contains(identifier)
+                || disconnecting(id) || gateway.resolves(identifier, list: false)
         }
         // Older shadows kept the only surviving local identifier in heldMoves.
         for (id, identifier) in shadow.heldMoves ?? [:] where remote.todos[id] != nil &&
@@ -910,10 +919,8 @@ public struct BridgeStatus: Equatable, Sendable {
         // A refused cross-list match must stay held after the other
         // calendar leaves the fetch set, including across a restart.
         var held = (shadow.heldMoves ?? [:]).filter { id, identifier in
-            guard let item = remote.todos[id], !currentIDs.contains(identifier) else { return false }
-            // A missing held reminder during disconnect may have been deleted.
-            // Retry may match a returned row, but must never recreate it.
-            return shadow.unlinking.contains(item.listId) || gateway.resolves(identifier, list: false)
+            guard remote.todos[id] != nil, !currentIDs.contains(identifier) else { return false }
+            return disconnecting(id) || gateway.resolves(identifier, list: false)
         }
         // A still-resolvable interrupted save outside the fetch set belongs
         // to an unshared calendar. Saving by ID would move it back.
