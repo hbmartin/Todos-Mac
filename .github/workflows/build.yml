@@ -1,0 +1,38 @@
+name: Build
+
+on:
+  pull_request:
+    paths-ignore:
+      - "**.md"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: swift test
+
+  app:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: brew install xcodegen
+      - name: Package an unsigned release
+        run: scripts/release.sh 0.0.0 --dry-run
+      - name: Test crash report scrubbing
+        run: >-
+          xcodebuild test -quiet -project TodosSync.xcodeproj -scheme TodosSync
+          -destination platform=macOS -skipMacroValidation CODE_SIGNING_ALLOWED=NO
