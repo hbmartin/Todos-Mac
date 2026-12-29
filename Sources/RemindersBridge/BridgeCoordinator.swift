@@ -1336,6 +1336,7 @@ public struct BridgeStatus: Equatable, Sendable {
         var ownershipReviews = [OwnershipReview]()
         var awaitingOwner = Set<String>()
         var ownershipBlockedLists = Set<String>()
+        let initialIDs = ids
         var exactDeletes = Set<String>()
         for value in reminders {
             guard let list = shadow.calendars.first(where: { $0.value == value.item.listId })?.key else {
@@ -1355,7 +1356,7 @@ public struct BridgeStatus: Equatable, Sendable {
             if key == nil, !newCopies, let external = item.externalID, let candidates = externalIDs[external] {
                 // An exact identifier still wins regardless of fetch order. Every
                 // other candidate could own this row, including synced siblings.
-                let unmatched = candidates.map(\.1).filter { !currentIDs.contains(ids[$0] ?? "") }
+                let unmatched = candidates.map(\.1).filter { !currentIDs.contains(initialIDs[$0] ?? "") }
                 let hasKept = unmatched.contains { shadow.keptMoves?.contains($0) == true }
                 let remaining = unmatchedCounts[external, default: 0]
                 // Two synced siblings can lose their local identifiers together.
