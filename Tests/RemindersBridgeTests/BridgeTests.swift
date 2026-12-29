@@ -3693,7 +3693,8 @@ extension BridgeTests {
         let bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
         bridge.toggles["inbox"] = false
         try await bridge.pass()
-        bridge.approvedUnlink = try #require(bridge.status.unlinkReview)
+        let approval = try #require(bridge.status.unlinkReview)
+        bridge.approvedUnlink = approval
         await #expect(throws: BridgeError.self) { try await bridge.pass() }
         fake.lists.append(AppleList(id: "work", name: "Work"))
         try await bridge.pass()
