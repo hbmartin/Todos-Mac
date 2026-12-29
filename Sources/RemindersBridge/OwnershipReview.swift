@@ -84,16 +84,15 @@ enum SurvivorOwner: Equatable {
         }
         let matched = Set(matches.values)
         guard matched.count == matches.count else { return [:] }
-        if matches.count == rows.count - 1, let last = rows.first(where: { matches[$0.identifier] == nil }) {
-            matches[last.identifier] = baselines.first { !matched.contains($0.id) }?.id
-        }
-        // A complete field assignment can still describe a replacement.
-        // Never let elimination override a known, different creation date.
-        for row in rows {
-            guard let id = matches[row.identifier], let base = baselines.first(where: { $0.id == id }) else { return [:] }
-            if base.createdAt != .distantPast, row.item.createdAt != .distantPast,
-                created(base) != created(row.item) { return [:] }
-        }
+        // Exported todos can predate their Apple reminders. Only rely on
+        // elimination when the remaining pair has no conflicting date.
+        if matches.count == rows.count { return matches }
+        guard matches.count == rows.count - 1,
+            let last = rows.first(where: { matches[$0.identifier] == nil }),
+            let base = baselines.first(where: { !matched.contains($0.id) }),
+            base.createdAt == .distantPast || last.item.createdAt == .distantPast || created(base) == created(last.item)
+        else { return [:] }
+        matches[last.identifier] = base.id
         return matches
     }
 

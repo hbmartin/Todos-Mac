@@ -1318,15 +1318,24 @@ public struct BridgeStatus: Equatable, Sendable {
                 // Never choose by fetch order, including after a private sibling
                 // has left the snapshot and only one candidate remains.
                 if remaining > 1, unmatched.contains(where: { shadow.snapshot.todos[$0] != nil }) {
-                    // Deleting one calendar cannot identify a duplicate in
-                    // another. Retire the missing owners together and import
-                    // the remaining copies independently on this same pass.
+                    // Only retire owners from deleted calendars. Preserve
+                    // explicit deletions elsewhere until the next fetch can
+                    // identify the remaining reminder without guessing.
                     guard deletedCopies.contains(external), unmatched.allSatisfy({ remote.todos[$0] == nil }) else {
                         reserved.insert(value.identifier)
                         ambiguous.formUnion(unmatched)
                         continue
                     }
                     if deletedCalendars.contains(value.item.listId) { continue }
+                    let retained = unmatched.filter { id in
+                        guard let baseline = shadow.snapshot.todos[id] else { return false }
+                        return remote.lists[baseline.listId] != nil
+                    }
+                    if !retained.isEmpty {
+                        reserved.insert(value.identifier)
+                        ambiguous.formUnion(retained)
+                        continue
+                    }
                     if unmatched.contains(item.id) { item.id = newID() }
                 } else if unmatched.count == 1, let only = unmatched.first, !recoveringIDs.contains(only),
                     remaining == 1 {
