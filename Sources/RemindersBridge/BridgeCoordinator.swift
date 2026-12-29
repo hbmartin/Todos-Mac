@@ -1233,7 +1233,11 @@ public struct BridgeStatus: Equatable, Sendable {
         }
         // Recovered rows may have moved between linked lists. Match
         // external IDs only when the association is unambiguous.
-        var knownItems = shadow.snapshot.todos
+        // After a calendar delete, a restart can see new copies that were
+        // absent from the reviewed fetch. Retire the removed list's owners.
+        var knownItems = shadow.snapshot.todos.filter { id, item in
+            shadow.calendars[item.listId] != nil || remote.todos[id] != nil
+        }
         let recoveringIDs = (shadow.recoveredItems ?? []).union(held.keys)
             .union((shadow.heldMoves ?? [:]).keys)
             .union((shadow.awaitingChoice ?? [:]).keys)
