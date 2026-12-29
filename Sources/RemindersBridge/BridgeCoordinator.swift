@@ -969,6 +969,19 @@ public struct BridgeStatus: Equatable, Sendable {
             for item in shadow.snapshot.todos.values where item.listId == id {
                 shadow.identifiers[item.id] = nil
             }
+            // Discard can remove one side of a cross-list ownership review.
+            // A peer deletion on the other side still needs an exact Apple
+            // identifier. Losing a candidate cannot prove who owned the row.
+            if shadow.ownershipBlockedLists?.contains(id) == true {
+                let discarded = Set(affected.compactMap { key in
+                    remaining.todos[key] == nil ? previous[key]?.externalID : nil
+                })
+                for row in shadow.snapshot.todos.values where row.listId != id && remaining.todos[row.id] == nil {
+                    if let external = row.externalID, discarded.contains(external) {
+                        shadow.snapshot.todos[row.id]?.externalID = nil
+                    }
+                }
+            }
             shadow.snapshot.unlink(id)
             shadow.calendars[id] = nil
             shadow.linked[id] = nil

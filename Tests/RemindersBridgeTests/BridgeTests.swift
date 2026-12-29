@@ -3889,14 +3889,14 @@ extension BridgeTests {
         #expect(fake.rows.count == initial.count)
     }
 
-    @Test(arguments: ["external", "private", "matching", "multiple", "crossList"])
+    @Test(arguments: ["external", "private", "matching", "multiple", "crossList", "discardUnavailable"])
     func sharedSiblingsKeepOwnershipEvidence(scenario: String) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
         let document = try TodoDocument()
         let store = ShadowStore(url: file)
         var bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
-        let crossList = scenario == "crossList"
+        let crossList = scenario == "crossList" || scenario == "discardUnavailable"
         var first = TodoItem(title: "First", listId: crossList ? "work" : "inbox")
         first.externalID = "shared"
         var second = TodoItem(title: "Second", listId: "inbox")
@@ -3950,6 +3950,18 @@ extension BridgeTests {
                 }
             }
             bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        }
+        if scenario == "discardUnavailable" {
+            fake.lists.removeAll { $0.id == "work" }
+            try await bridge.pass()
+            let review = try #require(bridge.status.unlinkReview)
+            bridge.discardAndUnlink(review)
+            for _ in 0..<2 {
+                try await bridge.pass()
+                #expect(bridge.status.disconnecting.isEmpty)
+                #expect(fake.rows.contains { $0.identifier == "new" })
+                #expect(try document.snapshot().todos.values.contains { $0.title == "Changed" })
+            }
         }
     }
 
