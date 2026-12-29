@@ -4031,14 +4031,15 @@ extension BridgeTests {
         }
     }
 
-    @Test func heldExportKeepsAppleDate() async throws {
+    @Test(arguments: [false, true])
+    func heldExportRetriesDeletionAfterIdentifierChange(rejected: Bool) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
         fake.exportSiblings = true
         fake.lists.append(AppleList(id: "work", name: "Work"))
         let document = try TodoDocument()
         let store = ShadowStore(url: file)
-        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        var bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
         bridge.toggles = ["inbox": true, "work": true]
         try await bridge.pass()
         let inbox = try #require(bridge.documentList(for: "inbox"))
@@ -4056,8 +4057,16 @@ extension BridgeTests {
         try await bridge.pass()
         #expect(try store.load().appleCreatedAt?[item.id] == edited.createdAt)
         try document.edit { $0.unlink(inbox) }
-
+        if rejected { fake.rejected.insert("changed") }
         try await bridge.pass()
+        #expect(try document.snapshot().todos.isEmpty)
+        if rejected {
+            fake.rejected.removeAll()
+            edited.id = newID()
+            fake.rows = [AppleItem(identifier: "rotated", item: edited)]
+            bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+            try await bridge.pass()
+        }
         #expect(fake.rows.isEmpty)
         #expect(try document.snapshot().todos.isEmpty)
     }

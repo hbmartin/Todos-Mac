@@ -1248,12 +1248,29 @@ public struct BridgeStatus: Equatable, Sendable {
                 knownItems[id]?.externalID = externalID
             }
         }
-        // Retried deletions can still use the exact local identifier via
-        // inverse, even when the other copies have already disappeared.
-        for id in shadow.exactDeletes ?? [] where remote.todos[id] == nil {
-            knownItems[id] = nil
-        }
         let occurrences = Dictionary(grouping: reminders, by: { $0.item.externalID })
+        // A failed delete may retry under a new identifier. Require both
+        // the recorded Apple date and the last observed contents. External
+        // ID alone could transfer the deletion to a surviving copy.
+        var deletionMatches = [String: [String]]()
+        for id in shadow.exactDeletes ?? [] where remote.todos[id] == nil {
+            guard let base = knownItems.removeValue(forKey: id),
+                let identifier = ids[id], !currentIDs.contains(identifier),
+                gateway.reminderCalendar(identifier) == nil,
+                let date = shadow.appleCreatedAt?[id], date != .distantPast,
+                let external = base.externalID, let rows = occurrences[external] else { continue }
+            let matches = rows.filter { row in
+                guard row.item.listId == shadow.calendars[base.listId],
+                    SurvivorOwner.created(row.item.createdAt) == SurvivorOwner.created(date) else { return false }
+                var item = row.item
+                item.listId = base.listId
+                return base.sameFields(as: item)
+            }
+            if matches.count == 1, let match = matches.first,
+                inverse[match.identifier] == nil, recovered[match.identifier] == nil {
+                deletionMatches[match.identifier, default: []].append(id)
+            }
+        }
         let unmatchedCounts = occurrences.mapValues { rows in
             rows.count { inverse[$0.identifier] == nil && recovered[$0.identifier] == nil }
         }
@@ -1287,7 +1304,7 @@ public struct BridgeStatus: Equatable, Sendable {
         // EventKit can rotate every local identifier in a group together.
         // Match only complete groups of live synced todos. Unique field
         // matches may leave one edited reminder identifiable by elimination.
-        var rotated = [String: String]()
+        var rotated = deletionMatches.compactMapValues { $0.count == 1 ? $0.first : nil }
         for (external, siblings) in externalIDs where unmatchedCounts[external, default: 0] > 1 {
             let missing = siblings.map(\.1).filter { !currentIDs.contains(ids[$0] ?? "") }
             guard missing.count == unmatchedCounts[external],
