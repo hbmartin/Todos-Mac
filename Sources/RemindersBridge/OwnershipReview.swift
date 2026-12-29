@@ -55,6 +55,41 @@ enum SurvivorOwner: Equatable {
         let matches: Bool
     }
 
+    /// Both sides must have the same number of live siblings. Return only a
+    /// complete one-to-one assignment, independent of EventKit fetch order.
+    static func matchSiblings(
+        _ rows: [AppleItem], baselines: [TodoItem], calendars: [String: String]
+    ) -> [String: String] {
+        guard rows.count == baselines.count, rows.count > 1 else { return [:] }
+        // Creation dates survive edits. Automerge stores milliseconds, and
+        // EventKit supplies no useful timestamp when creationDate is absent.
+        func created(_ item: TodoItem) -> Double {
+            (item.createdAt.timeIntervalSince1970 * 1000).rounded(.towardZero)
+        }
+        let dates = Dictionary(grouping: baselines, by: created)
+        if dates.count == rows.count, rows.allSatisfy({ $0.item.createdAt != .distantPast }),
+            Set(rows.map { created($0.item) }) == Set(dates.keys) {
+            var result = [String: String]()
+            for row in rows { result[row.identifier] = dates[created(row.item)]?.first?.id }
+            return result
+        }
+
+        var matches = [String: String]()
+        for row in rows {
+            var item = row.item
+            guard let list = calendars.first(where: { $0.value == item.listId })?.key else { return [:] }
+            item.listId = list
+            let candidates = baselines.filter { $0.sameFields(as: item) }
+            if candidates.count == 1 { matches[row.identifier] = candidates[0].id }
+        }
+        let matched = Set(matches.values)
+        guard matched.count == matches.count else { return [:] }
+        if matches.count == rows.count - 1, let last = rows.first(where: { matches[$0.identifier] == nil }) {
+            matches[last.identifier] = baselines.first { !matched.contains($0.id) }?.id
+        }
+        return matches.count == rows.count ? matches : [:]
+    }
+
     static func decide(_ candidates: [Candidate]) -> SurvivorOwner {
         let exact = candidates.filter(\.matches).sorted { $0.id < $1.id }
         let atRisk = candidates.filter { $0.synced && $0.present }

@@ -144,8 +144,9 @@ public struct Shadow: Codable {
     }
 
     fileprivate func isCompatible(with document: TodoDocument.Reader) -> Bool {
+        guard hasMappings else { return true }
         if let importHeads, !document.containsRevision(importHeads) { return false }
-        return !hasMappings || (!hasSnapshot && heads.isEmpty) || document.containsRevision(heads)
+        return (!hasSnapshot && heads.isEmpty) || document.containsRevision(heads)
     }
 
     // The original shadow can include deletions still awaiting approval.
@@ -424,6 +425,7 @@ public struct BridgeStatus: Equatable, Sendable {
                 shadow.requiresRelinking = true
             }
             shadow.heads = Data()
+            shadow.importHeads = nil
         }
         // Earlier upgrades archived the rejected record without leaving a
         // review flag. Catch these before the first sync can create calendars.
@@ -788,7 +790,9 @@ public struct BridgeStatus: Equatable, Sendable {
                         mayLoseOnlyCopy: available == nil || affected.contains { key in
                             shadow.heldMoves?[key] != nil && remote.todos[key]?.listId == id
                         },
-                        hasAmbiguousCreate: shadow.ambiguousCreates?.contains { remote.todos[$0]?.listId == id } == true,
+                        hasAmbiguousCreate: shadow.ambiguousCreates?.contains {
+                            (remote.todos[$0] ?? previous[$0])?.listId == id
+                        } == true,
                         heads: heads)
                     if approval?.confirms(review, in: document) != true {
                         if calendar.writable, approval?.calendar.id != identifier, !awaitingReview {
@@ -987,6 +991,7 @@ public struct BridgeStatus: Equatable, Sendable {
             shadow.linked[id] = nil
             shadow.unlinking.remove(id)
             shadow.rejectedUnlinks?.remove(id)
+            if !shadow.hasMappings { shadow.importHeads = nil }
             try store.save(shadow)
         }
         return fallback
@@ -1238,6 +1243,23 @@ public struct BridgeStatus: Equatable, Sendable {
                 return selected.contains(calendar)
             }
         }
+        // EventKit can rotate every local identifier in a group together.
+        // Match only complete groups of live synced todos. Unique field
+        // matches may leave one edited reminder identifiable by elimination.
+        var rotated = [String: String]()
+        for (external, siblings) in externalIDs where unmatchedCounts[external, default: 0] > 1 {
+            let missing = siblings.map(\.1).filter { !currentIDs.contains(ids[$0] ?? "") }
+            guard missing.count == unmatchedCounts[external],
+                missing.allSatisfy({ shadow.snapshot.todos[$0] != nil && remote.todos[$0] != nil }),
+                let rows = occurrences[external] else { continue }
+            let unmatched = rows.filter {
+                inverse[$0.identifier] == nil && recovered[$0.identifier] == nil && !reserved.contains($0.identifier)
+            }
+            guard unmatched.count == missing.count else { continue }
+            let baselines = missing.compactMap { shadow.snapshot.todos[$0] }
+            let matches = SurvivorOwner.matchSiblings(unmatched, baselines: baselines, calendars: shadow.calendars)
+            rotated.merge(matches) { existing, _ in existing }
+        }
         var recoveryBase = recovery
         // An exact interrupted-create match proves what Apple received.
         // The checkpoint may already include later edits from a peer.
@@ -1263,7 +1285,7 @@ public struct BridgeStatus: Equatable, Sendable {
             if reserved.contains(value.identifier) { continue }
             var item = value.item
             item.listId = list
-            var key = inverse[value.identifier]?.first ?? recovered[value.identifier]
+            var key = inverse[value.identifier]?.first ?? recovered[value.identifier] ?? rotated[value.identifier]
             if key == nil, let external = item.externalID, let candidates = externalIDs[external],
                 candidates.count == 1, let previous = candidates.first?.1,
                 occurrences[external]?.count == 1,
@@ -1283,6 +1305,9 @@ public struct BridgeStatus: Equatable, Sendable {
                 // Never choose by fetch order, including after a private sibling
                 // has left the snapshot and only one candidate remains.
                 if remaining > 1, unmatched.contains(where: { shadow.snapshot.todos[$0] != nil }) {
+                    // When the entire list and its todos were deleted, normal
+                    // calendar deletion (including batch approval) covers them.
+                    if remote.lists[list] == nil && unmatched.allSatisfy({ remote.todos[$0] == nil }) { continue }
                     reserved.insert(value.identifier)
                     ambiguous.formUnion(unmatched)
                     continue
@@ -1483,6 +1508,15 @@ public struct BridgeStatus: Equatable, Sendable {
                     apple.todos[key] = base
                 } else if let base, apple.todos[key]?.sameFields(as: base) != true,
                     apple.todos[key]?.sameFields(as: current) != true {
+                    // A retry cannot reach the discard prompt until the owner
+                    // is known. Show that choice first and resume on its answer.
+                    if ownershipBlockedLists.contains(id) {
+                        try store.save(shadow)
+                        status.healthy = false
+                        status.error = nil
+                        notify()
+                        return
+                    }
                     // This review is saved before the final sync checkpoint.
                     let duplicates = ambiguous.subtracting(awaitingOwner)
                     shadow.ambiguousCreates = duplicates.isEmpty ? nil : duplicates
@@ -1956,7 +1990,7 @@ public struct BridgeStatus: Equatable, Sendable {
         let writes = pendingWrites.count + pendingLists.count
         // Count only calendars that will actually retry together. Approval may
         // have bypassed several timers at different stages of backoff.
-        let ambiguousLists = Set(duplicates.compactMap { remote.todos[$0]?.listId })
+        let ambiguousLists = Set(duplicates.compactMap { remote.todos[$0]?.listId ?? ambiguousBaselines[$0]?.listId })
         var retryDelays = [String: Duration]()
         for id in shadow.unlinking.intersection(retry.failedCalendars).subtracting(ambiguousLists) {
             let attempt = unlinkRetries[id]?.attempt ?? 0
@@ -1993,7 +2027,7 @@ public struct BridgeStatus: Equatable, Sendable {
             let failures = pendingWrites.contains {
                 remote.todos[$0]?.listId == id || apple.todos[$0]?.listId == id
             }
-            guard failures || pendingLists.contains(id) else {
+            guard failures || pendingLists.contains(id) || ambiguousLists.contains(id) else {
                 if ownershipBlockedLists.contains(id) { continue }
                 // Review only after fetching returned reminders and exporting
                 // the other edits. Retry clears this flag for a fresh pass.
