@@ -1360,7 +1360,20 @@ public struct BridgeStatus: Equatable, Sendable {
                 let syncedAtRisk = unmatched.contains { shadow.snapshot.todos[$0] != nil && remote.todos[$0] != nil }
                 // Never choose by fetch order, including after a private sibling
                 // has left the snapshot and only one candidate remains.
-                if remaining > 1, unmatched.contains(where: { shadow.snapshot.todos[$0] != nil }) {
+                if unmatched.count > 1, unmatched.allSatisfy({
+                    remote.todos[$0] == nil && shadow.exactDeletes?.contains($0) == true
+                }), !deletedCopies.contains(external) {
+                    let copies = (occurrences[external] ?? []).filter {
+                        inverse[$0.identifier] == nil && recovered[$0.identifier] == nil
+                    }
+                    key = SurvivorOwner.deletionOwner(value, list: list, siblings: copies,
+                        baselines: unmatched.compactMap { appleBaseline($0) }, observedDates: shadow.appleCreatedAt)
+                    guard key != nil else {
+                        reserved.insert(value.identifier)
+                        ambiguous.formUnion(unmatched)
+                        continue
+                    }
+                } else if remaining > 1, unmatched.contains(where: { shadow.snapshot.todos[$0] != nil }) {
                     // Compare before deleting the calendar. On the next
                     // fetch an unrelated copy could be the sole survivor.
                     guard deletedCopies.contains(external), unmatched.allSatisfy({ remote.todos[$0] == nil }) else {
