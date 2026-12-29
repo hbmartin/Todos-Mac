@@ -2028,11 +2028,9 @@ public struct BridgeStatus: Equatable, Sendable {
             if shadow.protectedCopies == nil { shadow.protectedCopies = [:] }
             for id in exactDeletes {
                 guard let external = observed[id]?.externalID, let identifier = ids[id] else { continue }
-                // Rows removed with their entire calendar are expected to
-                // disappear and cannot establish a missing held copy.
-                let others = (occurrences[external] ?? []).compactMap { row in
-                    row.identifier != identifier && !deletedCalendars.contains(row.item.listId) ? row.identifier : nil
-                }
+                // A copy can move before its calendar is removed. Protect it
+                // until EventKit confirms the calendar deletion.
+                let others = (occurrences[external] ?? []).map(\.identifier).filter { $0 != identifier }
                 shadow.protectedCopies?[id, default: []].formUnion(others)
             }
             for (id, row) in observed {
@@ -2138,7 +2136,10 @@ public struct BridgeStatus: Equatable, Sendable {
         for id in retry.lists { shadow.snapshot.lists[id] = apple.lists[id] }
         shadow.identifiers = imported
         shadow.exactDeletes?.formIntersection(retry.items.union(ambiguousBaselines.keys))
+        let removedCalendars = deletedCalendars.subtracting(shadow.calendars.values)
+        let removedCopies = reminders.filter { removedCalendars.contains($0.item.listId) }.map(\.identifier)
         shadow.protectedCopies = shadow.protectedCopies?.filter { shadow.exactDeletes?.contains($0.key) == true }
+            .mapValues { $0.subtracting(removedCopies) }
         // Observations bridge an interrupted write only. A committed retry
         // already has the current Apple row in its new snapshot.
         shadow.deletionObservations = nil
