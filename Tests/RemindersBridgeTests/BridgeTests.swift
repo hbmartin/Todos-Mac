@@ -3879,8 +3879,9 @@ extension BridgeTests {
     // Another review can stop the pass right after the choice. The choice is
     // saved by then, so a restart neither asks again nor forgets the owner,
     // even while a third todo with the same external ID keeps its reminder.
-    @Test(arguments: [false, true], [false, true], [false, true])
-    func ownerChoiceSurvivesRestartBehindDeletionReview(separate: Bool, restart: Bool, apply: Bool) async throws {
+    @Test(arguments: [false, true], [(false, false), (false, true), (true, false), (true, true)])
+    func ownerChoiceSurvivesRestartBehindDeletionReview(separate: Bool, scenario: (Bool, Bool)) async throws {
+        let (restart, apply) = scenario
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
         let document = try TodoDocument()
