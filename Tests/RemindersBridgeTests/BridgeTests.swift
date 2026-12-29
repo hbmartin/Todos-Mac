@@ -3965,32 +3965,49 @@ extension BridgeTests {
         }
     }
 
-    @Test(arguments: [false, true])
-    func retainedDuplicateSurvivesCalendarDeletion(reverse: Bool) async throws {
+    @Test(arguments: [false, true], [(0, false), (1, true), (1, false), (2, false)])
+    func retainedDuplicateSurvivesCalendarDeletion(reverse: Bool, scenario: (Int, Bool)) async throws {
+        let (deletedCount, matchesDeleted) = scenario
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
         fake.lists.append(AppleList(id: "work", name: "Work"))
         let document = try TodoDocument()
         let store = ShadowStore(url: file)
         var bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
-        var item = TodoItem(title: "Original", listId: "inbox")
+        var item = TodoItem(title: "Original", listId: deletedCount > 0 ? "work" : "inbox")
         item.externalID = "shared"
         fake.rows = [AppleItem(identifier: "old", item: item)]
+        var second = TodoItem(title: "Second", listId: "work")
+        second.externalID = "shared"
+        if deletedCount == 2 { fake.rows.append(AppleItem(identifier: "second", item: second)) }
         bridge.toggles = ["inbox": true, "work": true]
         try await bridge.pass()
         let inbox = try #require(bridge.documentList(for: "inbox"))
-        try document.edit { $0.unlink(inbox) }
-        var kept = TodoItem(title: "Keep this", listId: "work")
+        try document.edit {
+            $0.unlink(inbox)
+            if deletedCount > 0 { $0.todos[item.id] = nil }
+            if deletedCount == 2 { $0.todos[second.id] = nil }
+        }
+        item.listId = "inbox"
+        var kept = TodoItem(title: matchesDeleted ? "Original" : "Keep this", listId: "work")
         kept.externalID = "shared"
         item.id = newID()
         fake.rows = [AppleItem(identifier: "one", item: item), AppleItem(identifier: "two", item: kept)]
+        if deletedCount == 2 {
+            var original = item
+            original.listId = "work"
+            original.id = newID()
+            second.id = newID()
+            fake.rows.append(AppleItem(identifier: "third", item: original))
+            fake.rows.append(AppleItem(identifier: "fourth", item: second))
+        }
         if reverse { fake.rows.reverse() }
         try await bridge.pass()
         bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
         for _ in 0..<2 {
             try await bridge.pass()
-            #expect(fake.rows.map(\.identifier) == ["two"])
-            #expect(try document.snapshot().todos.values.map(\.title) == ["Keep this"])
+            #expect(fake.rows.map(\.identifier) == (matchesDeleted ? [] : ["two"]))
+            #expect(try document.snapshot().todos.values.map(\.title) == (matchesDeleted ? [] : ["Keep this"]))
             #expect(bridge.status.healthy)
         }
     }
@@ -4003,6 +4020,18 @@ extension BridgeTests {
         var rows = [AppleItem(identifier: "one", item: first), AppleItem(identifier: "two", item: replacement)]
         if reverse { rows.reverse() }
         #expect(SurvivorOwner.matchSiblings(rows, baselines: [first, second], calendars: ["inbox": "inbox"]).isEmpty)
+    }
+
+    @Test func uniqueFieldMatchesAllowLaterAppleCreationDates() {
+        let first = TodoItem(title: "First", listId: "inbox", now: Date(timeIntervalSince1970: 100))
+        let second = TodoItem(title: "Second", listId: "inbox", now: Date(timeIntervalSince1970: 200))
+        let rows = [first, second].map { todo in
+            var reminder = todo
+            reminder.createdAt.addTimeInterval(500)
+            return AppleItem(identifier: todo.title, item: reminder)
+        }
+        let matches = SurvivorOwner.matchSiblings(rows, baselines: [first, second], calendars: ["inbox": "inbox"])
+        #expect(matches == ["First": first.id, "Second": second.id])
     }
 
     @Test func duplicateDeletionWaitsForOwnerWithoutPolling() async throws {
