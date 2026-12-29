@@ -1383,11 +1383,20 @@ public struct BridgeStatus: Equatable, Sendable {
                         inverse[$0.identifier] == nil && recovered[$0.identifier] == nil
                             && !reserved.contains($0.identifier)
                     }
+                    let reservedCopies = (occurrences[external] ?? []).count { reserved.contains($0.identifier) }
                     func possibleOwners(_ row: AppleItem) -> [String] {
                         SurvivorOwner.retryCandidates(row, baselines: owners, observedDates: shadow.appleCreatedAt,
                             rejected: copies.count == 1 ? shadow.rejectedExactDeletes ?? [] : [])
-                            .filter { !missingHeldCopies.contains($0) &&
-                                shadow.protectedCopies?[$0]?.contains(row.identifier) != true
+                            .filter { id in
+                                let protected = shadow.protectedCopies?[id] ?? []
+                                guard !protected.contains(row.identifier) else { return false }
+                                if !missingHeldCopies.contains(id) { return true }
+                                // A confirmed rejection left the original in place.
+                                // Only retry if the other copies are accounted for.
+                                let missing = protected.subtracting(currentIDs)
+                                return shadow.rejectedExactDeletes?.contains(id) == true &&
+                                    copies.count == 1 && reservedCopies >= missing.count &&
+                                    knownItems[id].flatMap { shadow.calendars[$0.listId] } == row.item.listId
                             }
                     }
                     let matches = possibleOwners(value)

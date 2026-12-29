@@ -3973,9 +3973,11 @@ extension BridgeTests {
         }
     }
 
-    @Test(arguments: [(false, false), (true, false), (true, true)], [false, true])
+    @Test(arguments: [(false, false), (false, true), (true, false), (true, true)], [false, true])
     func interruptedDuplicateDeletion(scenario: (Bool, Bool), edited: Bool) async throws {
-        let (afterCalendar, lateCopy) = scenario
+        let (afterCalendar, changedCopy) = scenario
+        let lateCopy = afterCalendar && changedCopy
+        let movedCopy = !afterCalendar && changedCopy
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
         fake.lists[0].sourceIdentifier = "local"
@@ -4021,6 +4023,10 @@ extension BridgeTests {
         fake.lists = lists
         for checkpointed in afterCalendar ? [false, true] : [false] {
             fake.rows = rows
+            if movedCopy {
+                fake.rows.removeAll { $0.identifier == "doomed" }
+                fake.rows.append(AppleItem(identifier: "moved", item: original))
+            }
             if lateCopy { fake.rows.append(AppleItem(identifier: "late", item: copy)) }
             var interrupted = try #require(checkpoint)
             if checkpointed {
@@ -4031,8 +4037,13 @@ extension BridgeTests {
             let retry = try restored.fork()
             bridge = try BridgeCoordinator(gateway: fake, document: retry, store: store)
             try await bridge.pass()
-            #expect(fake.rows.map(\.identifier) == [lateCopy ? "late" : "copy"])
-            #expect(try retry.snapshot().todos.values.map(\.title) == ["Copy"])
+            if movedCopy {
+                #expect(Set(fake.rows.map(\.identifier)) == ["copy", "moved"])
+                #expect(try retry.snapshot().todos.count == 2)
+            } else {
+                #expect(fake.rows.map(\.identifier) == [lateCopy ? "late" : "copy"])
+                #expect(try retry.snapshot().todos.values.map(\.title) == ["Copy"])
+            }
         }
     }
 
@@ -5506,7 +5517,7 @@ extension BridgeTests {
 }
 
 extension BridgeTests {
-    @Test(arguments: ["same", "moved", "both"])
+    @Test(arguments: ["same", "moved", "both", "rejected"])
     func heldCopiesSurviveInterruptedDelete(scenario: String) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
@@ -5532,6 +5543,17 @@ extension BridgeTests {
         for key in ["a", "b"] {
             original.id = newID()
             fake.rows.append(AppleItem(identifier: key, item: original))
+        }
+        if scenario == "rejected" {
+            fake.rejected.insert("original")
+            try await bridge.pass()
+            fake.rejected.removeAll()
+            fake.rows = fake.rows.map { AppleItem(identifier: newID(), item: $0.item) }
+            bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+            try await bridge.pass()
+            #expect(fake.rows.count == 2)
+            #expect(try document.snapshot().todos.count == 1)
+            return
         }
         var checkpoint: Shadow?
         fake.afterDelete = { _ in checkpoint = try store.load() }
