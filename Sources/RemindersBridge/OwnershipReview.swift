@@ -55,22 +55,47 @@ enum SurvivorOwner: Equatable {
         let matches: Bool
     }
 
+    // Creation dates survive edits. Automerge stores milliseconds, and
+    // EventKit supplies no useful timestamp when creationDate is absent.
+    static func created(_ date: Date) -> Double {
+        (date.timeIntervalSince1970 * 1000).rounded(.towardZero)
+    }
+
+    /// Bind a deletion only to a unique reminder in the owner's list.
+    /// A dated match still works after an edit or a local identifier change.
+    static func deletionOwner(
+        _ row: AppleItem, list: String, siblings: [AppleItem], baselines: [TodoItem]
+    ) -> String? {
+        let owners = baselines.filter { $0.listId == list }
+        let copies = siblings.filter { $0.item.listId == row.item.listId }
+        func datedCopy(_ owner: TodoItem) -> String? {
+            let date = created(owner.createdAt)
+            guard owner.createdAt != .distantPast,
+                owners.count(where: { created($0.createdAt) == date }) == 1 else { return nil }
+            let matches = copies.filter { created($0.item.createdAt) == date }
+            return matches.count == 1 ? matches.first?.identifier : nil
+        }
+        if let owner = owners.first(where: { datedCopy($0) == row.identifier }) { return owner.id }
+
+        var item = row.item
+        item.listId = list
+        let matching = owners.filter { $0.sameFields(as: item) }
+        guard matching.count == 1, let owner = matching.first, datedCopy(owner) == nil,
+            copies.count(where: { $0.item.sameFields(as: row.item) }) == 1 else { return nil }
+        return owner.id
+    }
+
     /// Both sides must have the same number of live siblings. Return only a
     /// complete one-to-one assignment, independent of EventKit fetch order.
     static func matchSiblings(
         _ rows: [AppleItem], baselines: [TodoItem], calendars: [String: String]
     ) -> [String: String] {
         guard rows.count == baselines.count, rows.count > 1 else { return [:] }
-        // Creation dates survive edits. Automerge stores milliseconds, and
-        // EventKit supplies no useful timestamp when creationDate is absent.
-        func created(_ item: TodoItem) -> Double {
-            (item.createdAt.timeIntervalSince1970 * 1000).rounded(.towardZero)
-        }
-        let dates = Dictionary(grouping: baselines, by: created)
+        let dates = Dictionary(grouping: baselines) { created($0.createdAt) }
         if dates.count == rows.count, rows.allSatisfy({ $0.item.createdAt != .distantPast }),
-            Set(rows.map { created($0.item) }) == Set(dates.keys) {
+            Set(rows.map { created($0.item.createdAt) }) == Set(dates.keys) {
             var result = [String: String]()
-            for row in rows { result[row.identifier] = dates[created(row.item)]?.first?.id }
+            for row in rows { result[row.identifier] = dates[created(row.item.createdAt)]?.first?.id }
             return result
         }
 
@@ -90,7 +115,7 @@ enum SurvivorOwner: Equatable {
         guard matches.count == rows.count - 1,
             let last = rows.first(where: { matches[$0.identifier] == nil }),
             let base = baselines.first(where: { !matched.contains($0.id) }),
-            base.createdAt == .distantPast || last.item.createdAt == .distantPast || created(base) == created(last.item)
+            base.createdAt == .distantPast || last.item.createdAt == .distantPast || created(base.createdAt) == created(last.item.createdAt)
         else { return [:] }
         matches[last.identifier] = base.id
         return matches

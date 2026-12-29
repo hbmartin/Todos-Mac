@@ -13,6 +13,11 @@ public struct Shadow: Codable {
     var importHeads: Data?
     var calendars: [String: String] = [:]
     var identifiers: [String: String] = [:]
+    // EventKit creates exported reminders later than the source todos.
+    var appleCreatedAt: [String: Date]?
+    // A partially applied batch may leave a single unrelated survivor.
+    var exactDeletes: Set<String>?
+    var deletingCalendar: String?
     var linked: [String: Date] = [:]
     var marks: [String: Int64] = [:]
     var rows: [String: String] = [:]
@@ -1056,6 +1061,14 @@ public struct BridgeStatus: Equatable, Sendable {
             status.requiresRelinking = false
             status.relinkReview = nil
         }
+        if let id = shadow.deletingCalendar {
+            if let key = shadow.calendars[id], !calendars.contains(where: { $0.id == key }),
+                try document.snapshot().lists[id] == nil {
+                shadow.calendars[id] = nil
+            }
+            shadow.deletingCalendar = nil
+            try store.save(shadow)
+        }
         let requests = toggles
         for (identifier, enabled) in requests {
             if let id = shadow.calendars.first(where: { $0.value == identifier })?.key {
@@ -1231,6 +1244,11 @@ public struct BridgeStatus: Equatable, Sendable {
                 knownItems[id]?.externalID = externalID
             }
         }
+        // Retried deletions can still use the exact local identifier via
+        // inverse, even when the other copies have already disappeared.
+        for id in shadow.exactDeletes ?? [] where remote.todos[id] == nil {
+            knownItems[id] = nil
+        }
         let occurrences = Dictionary(grouping: reminders, by: { $0.item.externalID })
         let unmatchedCounts = occurrences.mapValues { rows in
             rows.count { inverse[$0.identifier] == nil && recovered[$0.identifier] == nil }
@@ -1241,9 +1259,10 @@ public struct BridgeStatus: Equatable, Sendable {
             }, by: { $0.0 })
         // Exclude private siblings before both automatic matching and review.
         // A sole interrupted save can still recover by its unique external ID.
-        for (external, siblings) in externalIDs where siblings.count > 1 && occurrences[external] != nil {
+        for (external, siblings) in externalIDs where occurrences[external] != nil {
             externalIDs[external] = siblings.filter { _, id in
-                guard let identifier = ids[id], !currentIDs.contains(identifier),
+                guard siblings.count > 1 || (remote.todos[id] == nil && shadow.snapshot.todos[id] != nil),
+                    let identifier = ids[id], !currentIDs.contains(identifier),
                     let calendar = gateway.reminderCalendar(identifier) else { return true }
                 return selected.contains(calendar)
             }
@@ -1256,6 +1275,11 @@ public struct BridgeStatus: Equatable, Sendable {
                 recovered[row.identifier] == nil, !reserved.contains(row.identifier) else { return nil }
             return row.item.externalID
         })
+        func appleBaseline(_ id: String) -> TodoItem? {
+            guard var item = shadow.snapshot.todos[id] else { return nil }
+            if let date = shadow.appleCreatedAt?[id] { item.createdAt = date }
+            return item
+        }
         // EventKit can rotate every local identifier in a group together.
         // Match only complete groups of live synced todos. Unique field
         // matches may leave one edited reminder identifiable by elimination.
@@ -1269,8 +1293,15 @@ public struct BridgeStatus: Equatable, Sendable {
                 inverse[$0.identifier] == nil && recovered[$0.identifier] == nil && !reserved.contains($0.identifier)
             }
             guard unmatched.count == missing.count else { continue }
-            let baselines = missing.compactMap { shadow.snapshot.todos[$0] }
+            let baselines = missing.compactMap { appleBaseline($0) }
             let matches = SurvivorOwner.matchSiblings(unmatched, baselines: baselines, calendars: shadow.calendars)
+            // Older snapshots may only have the todo's creation date. Once
+            // observed, an Apple timestamp also guards complete field matches.
+            guard unmatched.allSatisfy({ row in
+                guard let id = matches[row.identifier], let date = shadow.appleCreatedAt?[id],
+                    date != .distantPast, row.item.createdAt != .distantPast else { return true }
+                return SurvivorOwner.created(date) == SurvivorOwner.created(row.item.createdAt)
+            }) else { continue }
             rotated.merge(matches) { existing, _ in existing }
         }
         var recoveryBase = recovery
@@ -1290,6 +1321,7 @@ public struct BridgeStatus: Equatable, Sendable {
         var ownershipReviews = [OwnershipReview]()
         var awaitingOwner = Set<String>()
         var ownershipBlockedLists = Set<String>()
+        var exactDeletes = Set<String>()
         for value in reminders {
             guard let list = shadow.calendars.first(where: { $0.value == value.item.listId })?.key else {
                 throw BridgeError.incompleteSnapshot
@@ -1299,13 +1331,20 @@ public struct BridgeStatus: Equatable, Sendable {
             var item = value.item
             item.listId = list
             var key = inverse[value.identifier]?.first ?? recovered[value.identifier] ?? rotated[value.identifier]
-            if key == nil, let external = item.externalID, let candidates = externalIDs[external],
+            // A newly shared calendar has no synced baseline. Its existing
+            // copies cannot prove the identity of a deleted todo elsewhere.
+            let newCopies = shadow.snapshot.lists[list] == nil && remote.lists[list] == nil &&
+                item.externalID.flatMap { externalIDs[$0] }?.allSatisfy {
+                    remote.todos[$0.1] == nil && shadow.snapshot.todos[$0.1] != nil
+                } == true
+            if key == nil, !newCopies,
+                let external = item.externalID, let candidates = externalIDs[external],
                 candidates.count == 1, let previous = candidates.first?.1,
                 occurrences[external]?.count == 1,
                 !currentIDs.contains(ids[previous] ?? ""), apple.todos[previous] == nil
             {
                 key = previous
-            } else if key == nil, let external = item.externalID, let candidates = externalIDs[external],
+            } else if key == nil, !newCopies, let external = item.externalID, let candidates = externalIDs[external],
                 candidates.count > 1 || (occurrences[external]?.count ?? 0) > 1
             {
                 // An exact identifier still wins regardless of fetch order. Every
@@ -1325,15 +1364,10 @@ public struct BridgeStatus: Equatable, Sendable {
                         ambiguous.formUnion(unmatched)
                         continue
                     }
+                    exactDeletes.formUnion(unmatched)
                     if deletedCalendars.contains(value.item.listId) { continue }
-                    let owners = unmatched.filter { shadow.snapshot.todos[$0]?.sameFields(as: item) == true }
-                    if owners.count == 1, occurrences[external]?.count(where: {
-                        $0.item.sameFields(as: value.item)
-                    }) == 1 {
-                        key = owners.first
-                    } else if unmatched.contains(item.id) {
-                        item.id = newID()
-                    }
+                    key = SurvivorOwner.deletionOwner(value, list: list,
+                        siblings: occurrences[external] ?? [], baselines: unmatched.compactMap { appleBaseline($0) })
                 } else if unmatched.count == 1, let only = unmatched.first, !recoveringIDs.contains(only),
                     remaining == 1 {
                     key = only
@@ -1425,6 +1459,7 @@ public struct BridgeStatus: Equatable, Sendable {
                 ids[match] = value.identifier
                 continue
             }
+            if key == nil, shadow.snapshot.todos[item.id] != nil { item.id = newID() }
             let id = key ?? item.id
             guard apple.todos[id] == nil else { throw BridgeError.ambiguousCreate }
             // Freeze every matched row without a snapshot, including a
@@ -1893,6 +1928,24 @@ public struct BridgeStatus: Equatable, Sendable {
             }
             waiting.subtract(forced.intersection(requestedUnlinks))
         }
+        for item in apple.todos.values where remote.todos[item.id] == nil && shadow.snapshot.todos[item.id] != nil {
+            if let external = item.externalID, (occurrences[external]?.count ?? 0) > 1,
+                plan.deleteTodos.contains(item.id) || plan.deleteLists.contains(item.listId) {
+                exactDeletes.insert(item.id)
+            }
+        }
+        if !exactDeletes.isEmpty {
+            // Checkpoint before any delete can change external-ID cardinality.
+            shadow.exactDeletes = (shadow.exactDeletes ?? []).union(exactDeletes)
+            for id in exactDeletes { shadow.identifiers[id] = ids[id] }
+            try store.save(shadow)
+        }
+        // Capture fetched dates before apply replaces them with any new
+        // EventKit save results. This also upgrades older snapshots.
+        if shadow.appleCreatedAt == nil { shadow.appleCreatedAt = [:] }
+        for (id, row) in apple.todos where row.createdAt != .distantPast {
+            shadow.appleCreatedAt?[id] = row.createdAt
+        }
         retry.deferredFields = deferredFields
         try apply(&plan, apple: apple, remote: remote, identifiers: &ids, retry: &retry, waiting: waiting,
             approved: approved)
@@ -1985,6 +2038,8 @@ public struct BridgeStatus: Equatable, Sendable {
         }
         for id in retry.lists { shadow.snapshot.lists[id] = apple.lists[id] }
         shadow.identifiers = imported
+        shadow.exactDeletes?.formIntersection(retry.items)
+        shadow.appleCreatedAt = shadow.appleCreatedAt?.filter { imported[$0.key] != nil }
         shadow.calendars = shadow.calendars.filter { shadow.snapshot.lists[$0.key] != nil }
         shadow.linked = shadow.linked.filter { shadow.snapshot.lists[$0.key] != nil }
         // Unconfirmed creates remain document-only. Treating them as synced
@@ -2293,6 +2348,7 @@ public struct BridgeStatus: Equatable, Sendable {
             var actual = saved.item
             actual.id = item.id
             actual.listId = item.listId
+            shadow.appleCreatedAt?[item.id] = actual.createdAt
             actual.createdAt = item.createdAt
             if shadow.snapshot.todos[item.id] == nil, let before = remote.todos[item.id] {
                 shadow.record(before, apple: actual, sent: item)
@@ -2326,6 +2382,8 @@ public struct BridgeStatus: Equatable, Sendable {
         for id in plan.deleteLists {
             guard let key = shadow.calendars[id] else { continue }
             if !protectedLists.contains(id) && (approved || !waiting.contains(id)) {
+                shadow.deletingCalendar = id
+                try store.save(shadow)
                 do {
                     try gateway.delete(key, list: true)
                     shadow.calendars[id] = nil
@@ -2336,6 +2394,7 @@ public struct BridgeStatus: Equatable, Sendable {
                     retry.errors.append(error.localizedDescription)
                     retry.listDeletionFailures[id] = error.localizedDescription
                 }
+                shadow.deletingCalendar = nil
                 if shadow.calendars[id] == nil {
                     try store.save(shadow)
                     continue

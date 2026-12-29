@@ -15,6 +15,8 @@ import TodoModel
     var onReject: (() -> Void)?
     var missingOnDelete = false
     var normalizedTitle: String?
+    var afterDelete: ((String) throws -> Void)?
+    var exportSiblings = false
     var crash = false
     var writes = 0
     var attempts = 0
@@ -45,7 +47,8 @@ import TodoModel
         var saved = item
         if let normalizedTitle { saved.title = normalizedTitle }
         saved.listId = calendar
-        saved.externalID = key
+        saved.externalID = exportSiblings ? "shared" : key
+        if exportSiblings { saved.createdAt.addTimeInterval(500) }
         let row = AppleItem(identifier: key, item: saved)
         rows.append(row)
         if crash { throw BridgeError.access }
@@ -56,6 +59,7 @@ import TodoModel
         if rejected.contains(identifier) { throw CocoaError(.fileWriteUnknown) }
         if list { lists.removeAll { $0.id == identifier } }
         rows.removeAll { list ? $0.item.listId == identifier : $0.identifier == identifier }
+        try afterDelete?(identifier)
         if missingOnDelete { throw BridgeError.missingObject }
     }
     func reminderCalendar(_ identifier: String) -> String? {
@@ -3963,6 +3967,130 @@ extension BridgeTests {
                 #expect(try document.snapshot().todos.values.contains { $0.title == "Changed" })
             }
         }
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func interruptedDuplicateDeletion(afterCalendar: Bool, edited: Bool) async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        fake.lists.append(AppleList(id: "work", name: "Work"))
+        let document = try TodoDocument()
+        let store = ShadowStore(url: file)
+        var bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        var original = TodoItem(title: "Original", listId: afterCalendar ? "inbox" : "work", now: Date(timeIntervalSince1970: 100))
+        original.externalID = "shared"
+        fake.rows = [AppleItem(identifier: "old", item: original)]
+        bridge.toggles = ["inbox": true, "work": true]
+        try await bridge.pass()
+        let inbox = try #require(bridge.documentList(for: "inbox"))
+        try document.edit {
+            $0.unlink(inbox)
+            $0.todos[original.id] = nil
+        }
+        var copy = TodoItem(title: "Copy", listId: "work")
+        copy.externalID = "shared"
+        original.id = newID()
+        var doomed = original
+        doomed.listId = "inbox"
+        if edited {
+            original.notes = "Edited before peer deletion"
+            if !afterCalendar { doomed.createdAt.addTimeInterval(100) }
+        }
+        fake.rows = [AppleItem(identifier: "doomed", item: doomed), AppleItem(identifier: "copy", item: copy)]
+        if !afterCalendar { fake.rows.append(AppleItem(identifier: "rotated", item: original)) }
+        let restored = try document.fork()
+        var checkpoint: Shadow?
+        var rows = [AppleItem]()
+        var lists = [AppleList]()
+        fake.afterDelete = { [unowned fake] identifier in
+            if identifier == (afterCalendar ? "inbox" : "rotated") {
+                checkpoint = try store.load()
+                rows = fake.rows
+                lists = fake.lists
+            }
+        }
+        try await bridge.pass()
+        fake.afterDelete = nil
+        fake.rows = rows
+        fake.lists = lists
+        for checkpointed in afterCalendar ? [false, true] : [false] {
+            var interrupted = try #require(checkpoint)
+            if checkpointed {
+                interrupted.calendars[inbox] = nil
+                interrupted.deletingCalendar = nil
+            }
+            try store.save(interrupted)
+            let retry = try restored.fork()
+            bridge = try BridgeCoordinator(gateway: fake, document: retry, store: store)
+            try await bridge.pass()
+            #expect(fake.rows.map(\.identifier) == ["copy"])
+            #expect(try retry.snapshot().todos.values.map(\.title) == ["Copy"])
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func deletedOwnerDoesNotClaimNewCopies(privateOriginal: Bool) async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        fake.lists.append(AppleList(id: "work", name: "Work"))
+        let document = try TodoDocument()
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: .init(url: file))
+        var original = TodoItem(title: "Original", listId: "inbox")
+        original.externalID = "shared"
+        fake.rows = [AppleItem(identifier: "old", item: original)]
+        bridge.toggles["inbox"] = true
+        try await bridge.pass()
+        try document.edit { $0.todos[original.id] = nil }
+        original.listId = privateOriginal ? "inbox" : "work"
+        original.id = newID()
+        fake.rows = [AppleItem(identifier: "copy", item: original)]
+        original.id = newID()
+        if privateOriginal {
+            original.listId = "private"
+            fake.rows.append(AppleItem(identifier: "old", item: original))
+        } else {
+            bridge.toggles["work"] = true
+            fake.rows.append(AppleItem(identifier: "another", item: original))
+        }
+        try await bridge.pass()
+        #expect(bridge.status.healthy)
+        #expect(try document.snapshot().todos.count == (privateOriginal ? 1 : 2))
+        fake.rows.removeAll { $0.identifier == "another" }
+        try await bridge.pass()
+        #expect(fake.rows.contains { $0.identifier == "copy" })
+    }
+
+    @Test(arguments: [false, true])
+    func exportedDatesSurviveRestartAndSiblingRotation(replacement: Bool) async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        fake.exportSiblings = true
+        let document = try TodoDocument()
+        let store = ShadowStore(url: file)
+        var bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        bridge.toggles["inbox"] = true
+        try await bridge.pass()
+        let list = try #require(bridge.documentList(for: "inbox"))
+        let first = TodoItem(title: "First", listId: list, now: Date(timeIntervalSince1970: 100))
+        let second = TodoItem(title: "Second", listId: list, now: Date(timeIntervalSince1970: 200))
+        try document.edit {
+            $0.todos[first.id] = first
+            $0.todos[second.id] = second
+        }
+        try await bridge.pass()
+        fake.rows = fake.rows.map { row in
+            var item = row.item
+            item.id = newID()
+            if item.title == "Second" {
+                if replacement { item.createdAt.addTimeInterval(100) }
+                else { item.notes = "Edited" }
+            }
+            return AppleItem(identifier: newID(), item: item)
+        }
+        bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        try await bridge.pass()
+        #expect(bridge.status.healthy == !replacement)
+        #expect(try document.snapshot().todos[second.id]?.notes == (replacement ? "" : "Edited"))
     }
 
     @Test(arguments: [false, true], [(0, false), (1, true), (1, false), (2, false)])
