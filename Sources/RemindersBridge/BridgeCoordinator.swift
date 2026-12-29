@@ -1226,17 +1226,13 @@ public struct BridgeStatus: Equatable, Sendable {
                         ambiguous.formUnion(unmatched)
                         continue
                     }
-                    // Either reminder may be the one that was removed. Compare the
-                    // survivor with what each row last held, then by title alone.
-                    func owners(_ matches: (TodoItem) -> Bool) -> [String] {
-                        unmatched.filter { id in
-                            let known = id == synced ? base
-                                : shadow.appleJournal?[id] ?? shadow.journal?[id] ?? remote.todos[id]
-                            return known.map(matches) == true
-                        }
+                    // Either reminder may be the one that was removed. A match can
+                    // delete the other row, so it needs every field to agree.
+                    let matching = unmatched.filter { id in
+                        let known = id == synced ? base
+                            : shadow.appleJournal?[id] ?? shadow.journal?[id] ?? remote.todos[id]
+                        return known?.sameFields(as: item) == true
                     }
-                    var matching = owners { $0.sameFields(as: item) }
-                    if matching.isEmpty { matching = owners { $0.title == item.title } }
                     if matching.count == 1 {
                         key = matching.first
                     } else if remote.todos[synced] != nil {

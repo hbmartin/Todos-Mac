@@ -3616,19 +3616,62 @@ extension BridgeTests {
         }
         bridge.shadow.keptMoves = [kept.id]
         bridge.shadow.journal = [kept.id: kept]
-        // The synced reminder was the duplicate removed in Reminders. The
-        // survivor has a note that only Apple knows about.
+        // The synced reminder was the duplicate removed in Reminders.
         var survivor = kept
         survivor.listId = "inbox"
-        survivor.notes = "Added in Reminders"
-        survivor.updatedAt = Date().addingTimeInterval(60)
         fake.rows = [AppleItem(identifier: "survivor", item: survivor)]
         try await bridge.pass()
         #expect(bridge.status.healthy)
         #expect(fake.rows.map(\.identifier) == ["survivor"])
-        #expect(fake.rows.first?.item.notes == "Added in Reminders")
         #expect(try document.snapshot().todos.keys.sorted() == [kept.id])
-        #expect(try document.snapshot().todos[kept.id]?.notes == "Added in Reminders")
+    }
+
+    // The reminder that is left has the kept title but also an edit made in
+    // Reminders, so it could be either one. Nothing may be lost.
+    @Test(arguments: [false, true]) func partialMatchRemovesNothing(deleted: Bool) async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        let document = try TodoDocument()
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: .init(url: file))
+        var synced = TodoItem(title: "Book hotel", listId: "inbox")
+        synced.notes = "Reservation"
+        synced.externalID = "shared"
+        fake.rows = [AppleItem(identifier: "old", item: synced)]
+        bridge.toggles["inbox"] = true
+        try await bridge.pass()
+        let id = try #require(try document.snapshot().todos.keys.first)
+        let inbox = try #require(bridge.documentList(for: "inbox"))
+        var kept = TodoItem(title: "Confirm hotel", listId: inbox)
+        kept.notes = "Parking"
+        kept.externalID = synced.externalID
+        try document.edit {
+            $0.todos[kept.id] = kept
+            if deleted { $0.todos[id] = nil } else { $0.todos[id]?.priority = .high }
+        }
+        bridge.shadow.keptMoves = [kept.id]
+        bridge.shadow.journal = [kept.id: kept]
+        var survivor = synced
+        survivor.title = kept.title
+        survivor.updatedAt = Date().addingTimeInterval(60)
+        if deleted { survivor.notes = "Added in Reminders" }
+        fake.rows = [AppleItem(identifier: "survivor", item: survivor)]
+        try await bridge.pass()
+        #expect(bridge.status.healthy)
+        let todos = try document.snapshot().todos
+        let row = try #require(fake.rows.first { $0.identifier == "survivor" })
+        if deleted {
+            #expect(fake.rows.count == 1)
+            #expect(todos.keys.sorted() == [kept.id])
+            #expect(todos[kept.id]?.notes == "Added in Reminders")
+            #expect(row.item.notes == "Added in Reminders")
+        } else {
+            #expect(todos[id]?.title == "Confirm hotel")
+            #expect(todos[id]?.notes == "Reservation")
+            #expect(todos[id]?.priority == .high)
+            #expect(row.item.priority == .high)
+            #expect(todos[kept.id]?.notes == "Parking")
+            #expect(Set(fake.rows.map(\.item.notes)) == ["Reservation", "Parking"])
+        }
     }
 
     // Neither row matches the reminder that is left, or both do. A deletion of
