@@ -3477,7 +3477,7 @@ extension BridgeTests {
         }
     }
 
-    @Test func discardUnavailableSourceDoesNotResurrectDeletedSibling() async throws {
+    @Test(arguments: [false, true]) func discardUnavailableSourcePreservesUnsyncedSibling(interrupt: Bool) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
         fake.lists.append(AppleList(id: "work", name: "Work"))
@@ -3488,11 +3488,16 @@ extension BridgeTests {
             AppleItem(identifier: "sib", item: deletedSibling),
         ]
         let document = try TodoDocument()
-        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: .init(url: file))
+        var stopAfterMerge = false
+        var bridge = try BridgeCoordinator(gateway: fake, document: document, store: .init(url: file)) {
+            if stopAfterMerge { throw CocoaError(.fileWriteOutOfSpace) }
+        }
         bridge.toggles = ["inbox": true, "work": true]
         try await bridge.pass()
         let work = try #require(bridge.documentList(for: "work"))
         let inbox = try #require(bridge.documentList(for: "inbox"))
+        let unsynced = TodoItem(title: "Phone only", listId: work)
+        try document.edit { $0.todos[unsynced.id] = unsynced }
         bridge.shadow.recoveredItems = Set(bridge.shadow.snapshot.todos.keys)
         bridge.shadow.recoveryHeads = document.heads
         bridge.shadow.snapshot = DocumentSnapshot()
@@ -3509,14 +3514,48 @@ extension BridgeTests {
         try await bridge.pass()
         let approval = try #require(bridge.status.unlinkReview)
         bridge.approvedUnlink = approval
+        if interrupt {
+            stopAfterMerge = true
+            await #expect(throws: CocoaError.self) { try await bridge.pass() }
+            bridge = try BridgeCoordinator(gateway: fake, document: document, store: .init(url: file))
+        }
         await #expect(throws: BridgeError.self) { try await bridge.pass() }
         #expect(bridge.shadow.unlinking.isEmpty)
         // When Work returns, the deleted sibling must stay absent instead of being recreated.
         fake.lists.append(AppleList(id: "work", name: "Work"))
         try await bridge.pass()
-        #expect(fake.rows.map(\.identifier) == ["a"])
+        #expect(fake.rows.count == 2)
+        #expect(fake.rows.contains { $0.item.title == unsynced.title })
+        #expect(try document.snapshot().todos[unsynced.id]?.listId == work)
         #expect(try document.snapshot().todos[deletedSibling.id] == nil)
         #expect(try document.snapshot().todos[item.id]?.listId == work)
+    }
+
+    @Test func ambiguousKeptMoveProtectsSyncedCandidateAcrossRestart() async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        let document = try TodoDocument()
+        let store = ShadowStore(url: file)
+        var synced = TodoItem(title: "Synced", listId: "inbox")
+        synced.externalID = "shared"
+        fake.rows = [AppleItem(identifier: "old", item: synced)]
+        var bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        bridge.toggles["inbox"] = true
+        try await bridge.pass()
+        let inbox = try #require(bridge.documentList(for: "inbox"))
+        var kept = TodoItem(title: "Kept", listId: inbox)
+        kept.externalID = synced.externalID
+        try document.edit { $0.todos[kept.id] = kept }
+        bridge.shadow.keptMoves = [kept.id]
+        fake.rows = [AppleItem(identifier: "changed", item: synced)]
+        for _ in 0..<2 {
+            try await bridge.pass()
+            #expect(try document.snapshot().todos[synced.id]?.title == "Synced")
+            #expect(try document.snapshot().todos[kept.id]?.title == "Kept")
+            #expect(fake.rows.count == 1)
+            #expect(bridge.shadow.snapshot.todos[synced.id] != nil)
+            bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        }
     }
 
     @Test func ambiguousKeptMovePreservesDocumentRowUntilResolved() async throws {

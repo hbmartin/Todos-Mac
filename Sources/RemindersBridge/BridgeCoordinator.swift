@@ -73,6 +73,7 @@ public struct Shadow: Codable {
     struct Publication: Codable {
         let heads: Data
         let rows: [String: TodoItem]
+        var restoredBaselines: [String: TodoItem]?
     }
     var publication: Publication?
     var heldMoves: [String: String]?
@@ -101,6 +102,10 @@ public struct Shadow: Codable {
     fileprivate mutating func finishPublication(in document: TodoDocument.Reader) {
         guard let publication else { return }
         if document.containsRevision(publication.heads) {
+            for (id, baseline) in publication.restoredBaselines ?? [:] {
+                snapshot.todos[id] = baseline
+                recoveredItems?.remove(id)
+            }
             for row in publication.rows.values { record(row, apple: row) }
         }
         self.publication = nil
@@ -799,7 +804,9 @@ public struct BridgeStatus: Equatable, Sendable {
             var unavailableBaselines = [String: TodoItem]()
             for row in sourceCandidates.values where unavailableSources.contains(row.listId) {
                 siblings[row.id] = row
-                if shadow.snapshot.todos[row.id] == nil,
+                // A checkpoint alone does not prove a phone-only row reached Apple.
+                if shadow.identifiers[row.id] != nil, shadow.pending[row.id] == nil,
+                    shadow.snapshot.todos[row.id] == nil,
                     shadow.journal?[row.id] == nil,
                     shadow.awaitingChoice?[row.id] == nil
                 {
@@ -890,7 +897,14 @@ public struct BridgeStatus: Equatable, Sendable {
             publishingUnlink = id
             defer { publishingUnlink = nil }
             let remaining = try branch.snapshot()
+            // Stage deletion evidence before the document can become durable.
+            let baselines = unavailableBaselines.filter { remaining.todos[$0.key] != nil }
+            if !baselines.isEmpty {
+                shadow.publication = Shadow.Publication(heads: branch.heads, rows: [:], restoredBaselines: baselines)
+                try store.save(shadow)
+            }
             try await publish(branch, heads)
+            shadow.finishPublication(in: document)
             unlinkRetries[id] = nil
             // Removing a list locally does not authorize Apple deletes.
             var removed = Set(affected).union((shadow.awaitingChoice ?? [:]).values
@@ -901,12 +915,6 @@ public struct BridgeStatus: Equatable, Sendable {
             for key in removed where remaining.todos[key] == nil {
                 shadow.forgetRecovery(key)
                 shadow.identifiers[key] = nil
-            }
-            // Record a merge baseline for unavailable-source checkpoint rows so
-            // any reminder already deleted in Apple isn't recreated on return.
-            for (key, baseline) in unavailableBaselines where remaining.todos[key] != nil {
-                shadow.snapshot.todos[key] = baseline
-                shadow.recoveredItems?.remove(key)
             }
             if shadow.recoveryHeads != nil {
                 let restoredRecovery = siblings.values.compactMap { sibling -> String? in
@@ -1202,9 +1210,11 @@ public struct BridgeStatus: Equatable, Sendable {
             } else if key == nil, let external = item.externalID, let candidates = externalIDs[external],
                 candidates.count > 1 || (occurrences[external]?.count ?? 0) > 1
             {
-                let keptMatches = candidates.map(\.1).filter { shadow.keptMoves?.contains($0) == true }
-                if !keptMatches.isEmpty {
-                    ambiguous.formUnion(keptMatches)
+                // An exact identifier still wins regardless of fetch order. Every
+                // other candidate could own this row, including synced siblings.
+                let unmatched = candidates.map(\.1).filter { !currentIDs.contains(ids[$0] ?? "") }
+                if unmatched.contains(where: { shadow.keptMoves?.contains($0) == true }) {
+                    ambiguous.formUnion(unmatched)
                     continue
                 }
             }
@@ -1279,7 +1289,10 @@ public struct BridgeStatus: Equatable, Sendable {
         }
         shadow.keptMoves = remainingKept.isEmpty ? nil : remainingKept
         shadow.heldMoves = held.isEmpty ? nil : held
+        let ambiguousBaselines = shadow.snapshot.todos.filter { ambiguous.contains($0.key) }
         var planningBase = shadow.snapshot
+        // A skipped Apple row is not evidence of deletion.
+        for id in ambiguousBaselines.keys { planningBase.todos[id] = nil }
         // Freeze imports for disconnecting lists. If both sides changed a row,
         // pause for review before a merge could expose new Apple content.
         for id in shadow.unlinking {
@@ -1661,7 +1674,7 @@ public struct BridgeStatus: Equatable, Sendable {
         // import but before the final snapshot and heads reach disk.
         let imported = ids.filter { plan.target.todos[$0.key] != nil || retry.items.contains($0.key) }
         let publishing = plan.target.todos.filter { id, _ in
-            imported[id] != nil && shadow.snapshot.todos[id] == nil &&
+            imported[id] != nil && shadow.snapshot.todos[id] == nil && !retry.ambiguous.contains(id) &&
                 held[id] == nil && !deferredFields.contains(id) && disconnectExports[id] == nil && !retry.items.contains(id)
         }
         if !publishing.isEmpty || imported != shadow.identifiers {
@@ -1731,6 +1744,9 @@ public struct BridgeStatus: Equatable, Sendable {
         // would turn their absence in EventKit into a deletion on the next pass.
         shadow.snapshot.todos = shadow.snapshot.todos.filter {
             imported[$0.key] != nil && held[$0.key] == nil && !deferredFields.contains($0.key) && !retry.ambiguous.contains($0.key)
+        }
+        for (id, baseline) in ambiguousBaselines where retry.ambiguous.contains(id) {
+            shadow.snapshot.todos[id] = baseline
         }
         shadow.snapshot.lists = shadow.snapshot.lists.filter { shadow.calendars[$0.key] != nil }
         shadow.pending = shadow.pending.filter { plan.target.todos[$0.key] != nil && imported[$0.key] == nil }
