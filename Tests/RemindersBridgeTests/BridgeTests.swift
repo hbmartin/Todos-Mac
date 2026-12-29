@@ -3547,15 +3547,89 @@ extension BridgeTests {
         kept.externalID = synced.externalID
         try document.edit { $0.todos[kept.id] = kept }
         bridge.shadow.keptMoves = [kept.id]
-        fake.rows = [AppleItem(identifier: "changed", item: synced)]
+        fake.rows = ["changed", "copy"].map { AppleItem(identifier: $0, item: synced) }
         for _ in 0..<2 {
             try await bridge.pass()
+            #expect(!bridge.status.healthy)
             #expect(try document.snapshot().todos[synced.id]?.title == "Synced")
             #expect(try document.snapshot().todos[kept.id]?.title == "Kept")
-            #expect(fake.rows.count == 1)
+            #expect(fake.rows.count == 2)
             #expect(bridge.shadow.snapshot.todos[synced.id] != nil)
             bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
         }
+        // Following the advice to remove a duplicate must let sync finish.
+        fake.rows.removeLast()
+        try await bridge.pass()
+        #expect(bridge.status.healthy)
+        #expect(try document.snapshot().todos.count == 2)
+        #expect(bridge.shadow.identifiers[synced.id] == "changed")
+        #expect(Set(fake.rows.map(\.item.title)) == ["Synced", "Kept"])
+    }
+
+    @Test(arguments: [false, true]) func singleReminderBelongsToSyncedCandidate(deleted: Bool) async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        let document = try TodoDocument()
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: .init(url: file))
+        var synced = TodoItem(title: "Synced", listId: "inbox")
+        synced.externalID = "shared"
+        fake.rows = [AppleItem(identifier: "old", item: synced)]
+        bridge.toggles["inbox"] = true
+        try await bridge.pass()
+        let id = try #require(try document.snapshot().todos.keys.first)
+        let inbox = try #require(bridge.documentList(for: "inbox"))
+        var kept = TodoItem(title: "Kept", listId: inbox)
+        kept.externalID = synced.externalID
+        // An edit or deletion made while the identifier changed must still reach Apple.
+        try document.edit {
+            $0.todos[kept.id] = kept
+            if deleted { $0.todos[id] = nil } else { $0.todos[id]?.title = "Edited" }
+        }
+        bridge.shadow.keptMoves = [kept.id]
+        fake.rows = [AppleItem(identifier: "changed", item: synced)]
+        try await bridge.pass()
+        #expect(bridge.status.healthy)
+        #expect(bridge.shadow.keptMoves == nil)
+        #expect(try document.snapshot().todos[kept.id]?.title == "Kept")
+        #expect(try document.snapshot().todos[id]?.title == (deleted ? nil : "Edited"))
+        #expect(Set(fake.rows.map(\.item.title)) == (deleted ? ["Kept"] : ["Edited", "Kept"]))
+        #expect(fake.rows.contains { $0.identifier == "changed" } == !deleted)
+    }
+
+    @Test func discardKeepsRelinkedRowsMissingFromUnavailableSource() async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        let document = try TodoDocument()
+        let store = ShadowStore(url: file)
+        let inbox = TodoList(name: "Inbox")
+        let work = TodoList(name: "Work")
+        let item = TodoItem(title: "Moved", listId: work.id)
+        // An external ID can come from the account used before relinking. It
+        // doesn't prove that the calendar chosen now ever held the reminder.
+        var sibling = TodoItem(title: "Sibling", listId: work.id)
+        sibling.externalID = "previous-account"
+        try document.edit {
+            $0.lists = [inbox.id: inbox, work.id: work]
+            $0.todos = [item.id: item, sibling.id: sibling]
+        }
+        var saved = Shadow(calendars: [inbox.id: "inbox", work.id: "work"])
+        saved.recoveredItems = [item.id, sibling.id]
+        saved.recoveryHeads = document.heads
+        try store.save(saved)
+        try document.edit {
+            $0.todos[item.id]?.listId = inbox.id
+            $0.unlink(work.id)
+        }
+        fake.lists[0].writable = false
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        bridge.toggles["inbox"] = false
+        try await bridge.pass()
+        bridge.approvedUnlink = try #require(bridge.status.unlinkReview)
+        await #expect(throws: BridgeError.self) { try await bridge.pass() }
+        fake.lists.append(AppleList(id: "work", name: "Work"))
+        try await bridge.pass()
+        #expect(try document.snapshot().todos[sibling.id]?.listId == work.id)
+        #expect(Set(fake.rows.map(\.item.title)) == ["Moved", "Sibling"])
     }
 
     @Test func ambiguousKeptMovePreservesDocumentRowUntilResolved() async throws {

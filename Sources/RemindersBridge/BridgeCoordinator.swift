@@ -1214,8 +1214,18 @@ public struct BridgeStatus: Equatable, Sendable {
                 // other candidate could own this row, including synced siblings.
                 let unmatched = candidates.map(\.1).filter { !currentIDs.contains(ids[$0] ?? "") }
                 if unmatched.contains(where: { shadow.keptMoves?.contains($0) == true }) {
-                    ambiguous.formUnion(unmatched)
-                    continue
+                    // No duplicate is left to resolve when a single reminder remains.
+                    // Give it to the synced row. A kept row is saved again below.
+                    let others = unmatched.filter { shadow.keptMoves?.contains($0) != true }
+                    let remaining = occurrences[external]?.filter {
+                        inverse[$0.identifier] == nil && recovered[$0.identifier] == nil
+                    }
+                    guard remaining?.count == 1, others.count == 1, let synced = others.first,
+                        shadow.snapshot.todos[synced] != nil, apple.todos[synced] == nil else {
+                        ambiguous.formUnion(unmatched)
+                        continue
+                    }
+                    key = synced
                 }
             }
             if let match = key, recoveringIDs.contains(match), !canMatch(match, in: list) {
