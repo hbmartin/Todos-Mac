@@ -4031,6 +4031,34 @@ extension BridgeTests {
         }
     }
 
+    @Test func rotatedLiveSiblingSurvivesInterruptedDelete() async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        let document = try TodoDocument()
+        let store = ShadowStore(url: file)
+        var bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        var first = TodoItem(title: "Same", listId: "inbox")
+        first.externalID = "shared"
+        var second = first
+        second.id = newID()
+        fake.rows = [AppleItem(identifier: "first", item: first), AppleItem(identifier: "second", item: second)]
+        bridge.toggles["inbox"] = true
+        try await bridge.pass()
+        try document.edit { $0.todos[first.id] = nil }
+        var checkpoint: Shadow?
+        fake.afterDelete = { _ in checkpoint = try store.load() }
+        try await bridge.pass()
+        fake.afterDelete = nil
+        try store.save(#require(checkpoint))
+        var survivor = second
+        survivor.id = newID()
+        fake.rows = [AppleItem(identifier: "rotated", item: survivor)]
+        bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        try await bridge.pass()
+        #expect(fake.rows.map(\.identifier) == ["rotated"])
+        #expect(try document.snapshot().todos[second.id] != nil)
+    }
+
     @Test(arguments: [false, true])
     func heldExportRetriesDeletionAfterIdentifierChange(rejected: Bool) async throws {
         defer { try? FileManager.default.removeItem(at: file) }

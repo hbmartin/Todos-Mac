@@ -1252,13 +1252,20 @@ public struct BridgeStatus: Equatable, Sendable {
         // A failed delete may retry under a new identifier. Require both
         // the recorded Apple date and the last observed contents. External
         // ID alone could transfer the deletion to a surviving copy.
+        // A surviving sibling may have rotated too, even if its fields
+        // and date are identical to the row that was already deleted.
+        let missingLive = Set(knownItems.values.compactMap { item -> String? in
+            guard remote.todos[item.id] != nil, !currentIDs.contains(ids[item.id] ?? "") else { return nil }
+            return item.externalID
+        })
         var deletionMatches = [String: [String]]()
         for id in shadow.exactDeletes ?? [] where remote.todos[id] == nil {
             guard let base = knownItems.removeValue(forKey: id),
                 let identifier = ids[id], !currentIDs.contains(identifier),
                 gateway.reminderCalendar(identifier) == nil,
                 let date = shadow.appleCreatedAt?[id], date != .distantPast,
-                let external = base.externalID, let rows = occurrences[external] else { continue }
+                let external = base.externalID, !missingLive.contains(external),
+                let rows = occurrences[external] else { continue }
             let matches = rows.filter { row in
                 guard row.item.listId == shadow.calendars[base.listId],
                     SurvivorOwner.created(row.item.createdAt) == SurvivorOwner.created(date) else { return false }
