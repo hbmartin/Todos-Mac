@@ -1268,6 +1268,7 @@ public struct BridgeStatus: Equatable, Sendable {
                 // Never choose by fetch order, including after a private sibling
                 // has left the snapshot and only one candidate remains.
                 if remaining > 1, unmatched.contains(where: { shadow.snapshot.todos[$0] != nil }) {
+                    reserved.insert(value.identifier)
                     ambiguous.formUnion(unmatched)
                     continue
                 }
@@ -1278,6 +1279,7 @@ public struct BridgeStatus: Equatable, Sendable {
                     // Duplicates can only be resolved in Reminders. No duplicate
                     // is left to resolve when a single reminder remains.
                     guard remaining == 1, unmatched.allSatisfy({ apple.todos[$0] == nil }) else {
+                        reserved.insert(value.identifier)
                         ambiguous.formUnion(unmatched)
                         continue
                     }
@@ -1541,7 +1543,11 @@ public struct BridgeStatus: Equatable, Sendable {
         // A calendar deletion would also remove a reminder that waits for its
         // owner. A todo that was moved out of the list may still own it, so
         // ask first. The choice then decides whether the reminder moves.
-        if ownershipReviews.contains(where: { plan.deleteLists.contains($0.reminder.listId) }) {
+        let blockedByDuplicates = reminders.contains { row in
+            reserved.contains(row.identifier) && plan.deleteLists.contains { shadow.calendars[$0] == row.item.listId }
+        }
+        if blockedByDuplicates || ownershipReviews.contains(where: { plan.deleteLists.contains($0.reminder.listId) }) {
+            status.error = blockedByDuplicates ? "Resolve duplicate reminders in Reminders, then refresh." : nil
             hideDeletionReview()
             status.healthy = false
             notify()

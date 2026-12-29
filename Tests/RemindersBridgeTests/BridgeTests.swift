@@ -3953,6 +3953,35 @@ extension BridgeTests {
         }
     }
 
+    @Test func duplicateSurvivorsBlockSourceDeletion() async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        fake.lists.append(AppleList(id: "work", name: "Work"))
+        let document = try TodoDocument()
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: .init(url: file))
+        var item = TodoItem(title: "Original", listId: "inbox")
+        item.externalID = "shared"
+        fake.rows = [AppleItem(identifier: "old", item: item)]
+        bridge.toggles = ["inbox": true, "work": true]
+        try await bridge.pass()
+        let inbox = try #require(bridge.documentList(for: "inbox"))
+        let work = try #require(bridge.documentList(for: "work"))
+        try document.edit {
+            $0.todos[item.id]?.listId = work
+            $0.lists[inbox] = nil
+        }
+        item.notes = "Only in Reminders"
+        fake.rows = [AppleItem(identifier: "one", item: item), AppleItem(identifier: "two", item: item)]
+        try await bridge.pass()
+        #expect(fake.calendarDeleteAttempts == 0)
+        try #require(fake.rows.count == 2)
+        #expect(bridge.status.error != nil)
+        fake.rows.removeLast()
+        try await bridge.pass()
+        #expect(fake.rows.first?.item.listId == "work")
+        #expect(fake.rows.first?.item.notes == "Only in Reminders")
+    }
+
     @Test func disconnectWaitsQuietlyForKeptOwner() async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let state = try await unprovenSurvivor(title: "Edited")
