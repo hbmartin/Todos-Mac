@@ -69,7 +69,11 @@ public enum Reconciler {
                 }
                 merged.priority = choose(\.priority)
                 merged.listId = choose(\.listId)
-                if base == nil, a.listId != d.listId {
+                // A move in Reminders can point at a calendar deleted by a peer.
+                // Move the reminder to the surviving list before deleting its calendar.
+                if plan.deleteLists.contains(a.listId), plan.target.lists[d.listId] != nil {
+                    merged.listId = d.listId
+                } else if base == nil, a.listId != d.listId {
                     // A journaled export supersedes the pre-recovery list.
                     // Compare placement directly so unrelated edits cannot undo a move.
                     if plan.target.lists[a.listId] == nil {

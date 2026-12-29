@@ -36,7 +36,7 @@ load() {
                 fi
             done
         else
-            echo "error at line $_env_number${_env_reason:+: $_env_reason}"
+            echo "error at $(env_error)"
         fi
     )
 }
@@ -119,6 +119,11 @@ check "only a draft release looks up the GitHub token" $'GH_TOKEN=\nA=one' full 
 check "dry run skips the GitHub token" $'GITHUB_TOKEN=\nA=one' dry-run "$github" GITHUB_TOKEN A
 check "a draft release looks up the GitHub token" "error at line 1: $failed" draft "$github" A
 check "a draft release reads the GitHub token" "GH_TOKEN=token" draft 'GH_TOKEN=$(printf token)' GH_TOKEN
+
+check "reserved reason cannot replace the diagnostic" 'error at line 1: the _env_ prefix is reserved' full $'_env_reason=CANARY\nbadline' A
+check "reserved line number" 'error at line 1: the _env_ prefix is reserved' full 'export _env_number=CANARY' A
+check "backticks remain literal" 'A=`printf token`' full 'A=`printf token`' A
+check "outer command supplies the status" 'A=' full 'A=$(printf "%s" "$(false)")' A
 
 # A failure must not print the line. It can hold a credential.
 load full $'TOKEN=hunter2-$MISSING_SETTING\nB="hunter2' TOKEN >"$work/stdout"

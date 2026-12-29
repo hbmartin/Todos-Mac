@@ -3815,10 +3815,73 @@ extension BridgeTests {
         }
     }
 
+    @Test(arguments: [false, true])
+    func ownershipRegressionAppleMovedToDeletedList(rejectMove: Bool) async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let state = try await unprovenSurvivor(title: "Book a hotel room")
+        state.fake.lists.append(AppleList(id: "home", name: "Home"))
+        state.bridge.toggles["home"] = true
+        state.fake.rows[0].item.listId = "home"
+        var bridge = state.bridge
+        try await bridge.pass()
+        let home = try #require(bridge.documentList(for: "home"))
+        let before = try #require(bridge.status.ownershipReview)
+        #expect(before.deletingList == nil)
+        try state.document.edit { $0.lists[home] = nil }
+        bridge.resolveOwnership(before, owner: nil)
+        try await bridge.pass()
+        let review = try #require(bridge.status.ownershipReview)
+        #expect(review.deletingList == "Home")
+        if rejectMove { state.fake.rejected.insert(state.synced) }
+        bridge.resolveOwnership(review, owner: state.synced)
+        try await bridge.pass()
+        if rejectMove {
+            #expect(state.fake.calendarDeleteAttempts == 0)
+            #expect(state.fake.rows.contains { $0.identifier == "survivor" && $0.item.listId == "home" })
+            state.fake.rejected.removeAll()
+            bridge = try BridgeCoordinator(gateway: state.fake, document: state.document, store: state.store)
+            try await bridge.pass()
+        }
+        #expect(state.fake.rows.contains { $0.identifier == "survivor" && $0.item.listId == "inbox" })
+        #expect(state.fake.calendarDeleteAttempts == 1)
+        #expect(try state.document.snapshot().todos[state.synced]?.title == "Book a hotel room")
+    }
+
+    @Test func ownershipRegressionSyncedOnly() async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        let document = try TodoDocument()
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: .init(url: file))
+        var first = TodoItem(title: "First", listId: "inbox")
+        first.externalID = "shared"
+        var second = TodoItem(title: "Second", listId: "inbox")
+        second.externalID = "shared"
+        fake.rows = [first, second].map { AppleItem(identifier: $0.id, item: $0) }
+        bridge.toggles["inbox"] = true
+        try await bridge.pass()
+        #expect(try document.snapshot().todos.count == 2)
+        var survivor = TodoItem(title: "Edited", listId: "inbox")
+        survivor.externalID = "shared"
+        fake.rows = [AppleItem(identifier: "new", item: survivor)]
+        try await bridge.pass()
+        let titles = Set(try document.snapshot().todos.values.map(\.title))
+        #expect(titles == ["First", "Second"])
+        let review = try #require(bridge.status.ownershipReview)
+        #expect(review.candidates.map(\.title) == ["First", "Second"])
+        bridge.resolveOwnership(review, owner: first.id)
+        try await bridge.pass()
+        let todos = try document.snapshot().todos
+        #expect(todos[first.id]?.title == "Edited")
+        #expect(todos[second.id]?.title == "Second")
+        #expect(fake.rows.count == 2)
+    }
+
     // Another review can stop the pass right after the choice. The choice is
     // saved by then, so a restart neither asks again nor forgets the owner,
     // even while a third todo with the same external ID keeps its reminder.
-    @Test func ownerChoiceSurvivesRestartBehindDeletionReview() async throws {
+    @Test(arguments: [false, true], [(false, false), (false, true), (true, false), (true, true)])
+    func ownerChoiceSurvivesRestartBehindDeletionReview(separate: Bool, scenario: (Bool, Bool)) async throws {
+        let (restart, apply) = scenario
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
         let document = try TodoDocument()
@@ -3840,27 +3903,76 @@ extension BridgeTests {
         bridge.shadow.journal = [kept.id: kept]
         var survivor = TodoItem(title: "Edited in Reminders", listId: "inbox")
         survivor.externalID = "shared"
+        if separate {
+            survivor.completed = true
+            survivor.completedAt = Date(timeIntervalSinceNow: -7200)
+            survivor.updatedAt = Date(timeIntervalSinceNow: -3600)
+        }
         fake.rows.removeAll { $0.identifier == synced.id }
         fake.rows.append(AppleItem(identifier: "survivor", item: survivor))
         try await bridge.pass()
         let review = try #require(bridge.status.ownershipReview)
         #expect(review.candidates.map(\.title) == ["Kept", "Synced"])
-        bridge.resolveOwnership(review, owner: kept.id)
+        bridge.resolveOwnership(review, owner: separate ? nil : kept.id)
         try document.edit { for other in others { $0.todos[other.id] = nil } }
         try await bridge.pass()
         #expect(bridge.status.hasDeletionReview)
         #expect(fake.rows.count == 8)
-        bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        // Real EventKit rows get a new model ID on each fetch.
+        fake.rows[fake.rows.count - 1].item.id = newID()
+        if restart { bridge = try BridgeCoordinator(gateway: fake, document: document, store: store) }
         try await bridge.pass()
         #expect(bridge.status.hasDeletionReview)
         #expect(bridge.status.ownershipReview == nil)
-        bridge.resolve(apply: true)
+        bridge.resolve(apply: apply)
         try await bridge.pass()
         #expect(bridge.status.healthy)
-        #expect(bridge.shadow.identifiers[kept.id] == "survivor")
-        #expect(Set(try document.snapshot().todos.values.map(\.title)) == ["Edited in Reminders", "Sibling", "Synced"])
-        #expect(Set(fake.rows.map(\.item.title)) == ["Edited in Reminders", "Sibling", "Synced"])
-        #expect(fake.rows.count == 3)
+        #expect(bridge.shadow.separateImports == nil)
+        if !separate { #expect(bridge.shadow.identifiers[kept.id] == "survivor") }
+        var expected = ["Edited in Reminders", "Sibling", "Synced"]
+        if separate { expected.append("Kept") }
+        if !apply { expected += others.map(\.title) }
+        #expect(try document.snapshot().todos.values.map(\.title).sorted() == expected.sorted())
+        #expect(fake.rows.map(\.item.title).sorted() == expected.sorted())
+    }
+
+    @Test(arguments: [false, true])
+    func separateImportRetriesAfterFailedPublication(restoreList: Bool) async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let state = try await unprovenSurvivor(title: "Completed before sharing")
+        state.fake.rows[0].item.completed = true
+        state.fake.rows[0].item.completedAt = Date(timeIntervalSinceNow: -7200)
+        state.fake.rows[0].item.updatedAt = Date(timeIntervalSinceNow: -3600)
+        try await state.bridge.pass()
+        let failing = try BridgeCoordinator(gateway: state.fake, document: state.document.reader, store: state.store) { _, _ in
+            throw CocoaError(.fileWriteOutOfSpace)
+        }
+        let review = try #require(state.bridge.status.ownershipReview)
+        await #expect(throws: CocoaError.self) { try await failing.pass() }
+        failing.resolveOwnership(review, owner: nil)
+        await #expect(throws: CocoaError.self) { try await failing.pass() }
+        #expect(try state.store.load().separateImports?["survivor"] == "shared")
+        state.fake.rows[0].item.id = newID()
+        if restoreList {
+            let list = try #require(failing.documentList(for: "inbox"))
+            try state.document.edit { $0.unlink(list) }
+            for index in 0..<6 {
+                let other = TodoItem(title: "Other \(index)", listId: "inbox")
+                state.fake.rows.append(AppleItem(identifier: other.id, item: other))
+            }
+        }
+        let resumed = try BridgeCoordinator(gateway: state.fake, document: state.document, store: state.store)
+        try await resumed.pass()
+        if restoreList {
+            #expect(resumed.status.hasDeletionReview)
+            resumed.resolve(apply: false)
+            try await resumed.pass()
+        }
+        try await resumed.pass()
+        let todos = try state.document.snapshot().todos
+        #expect(todos.values.filter { $0.completed }.count == 1)
+        if !restoreList { #expect(todos.count == 3) }
+        #expect(try state.store.load().separateImports == nil)
     }
 
     // The review describes the reminder that the user saw. A choice made for

@@ -76,7 +76,7 @@ _env_exports=
 if [ -f Config/Release.env ]; then
     # Shell diagnostics can include the entire assignment, including credentials.
     load_env Config/Release.env 2>/dev/null ||
-        die "invalid Config/Release.env at line $_env_number${_env_reason:+: $_env_reason}"
+        die "invalid Config/Release.env at $(env_error)"
 fi
 
 # Package macros and build tools run during the build. Keep secrets out of

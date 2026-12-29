@@ -8,6 +8,19 @@
 # with the line in $_env_number and the cause in $_env_reason. Neither holds any
 # text from the file, so both are safe to print.
 
+# Only fixed diagnostics may reach the caller. The input can contain credentials.
+env_error() {
+    local message=
+    case "$_env_reason" in
+        unclosed) message='a $( has no closing )' ;;
+        command) message='a $(...) command failed. Run it in a terminal to see why' ;;
+        unset) message='a $NAME is not set. Use single quotes for a literal $' ;;
+        expansion) message='only ${NAME} is supported. Use single quotes for a literal ${' ;;
+        reserved) message='the _env_ prefix is reserved' ;;
+    esac
+    printf 'line %s%s' "$_env_number" "${message:+: $message}"
+}
+
 # Expand references once, without evaluating the assignment or reinterpreting
 # secrets returned by a substitution. Only explicit $(...) runs shell commands.
 expand_value() {
@@ -63,7 +76,7 @@ expand_value() {
             # A quoted, escaped or nested ')' need not close the substitution.
             while :; do
                 [[ "$_env_rest" == *')'* ]] || {
-                    _env_reason='a $( has no closing )'
+                    _env_reason=unclosed
                     return 1
                 }
                 _env_command+=${_env_rest%%)*}
@@ -73,10 +86,10 @@ expand_value() {
                 if [ $((${#_env_slashes} % 2)) -eq 0 ] && /bin/bash -n <<<"$_env_command"; then break; fi
                 _env_command+=')'
             done
-            # Stop at the first command that fails. Newer Bash ignores errexit in a
+            # Apply Bash errexit rules to the command list. Newer Bash ignores errexit in a
             # substitution that an || list contains, but not in a pipeline's subshell.
             _env_output=$(set -e; eval "$_env_command" </dev/null | /bin/cat; exit "${PIPESTATUS[0]}") || {
-                _env_reason='a $(...) command failed. Run it in a terminal to see why'
+                _env_reason=command
                 return 1
             }
             _env_result+=$_env_output
@@ -84,14 +97,14 @@ expand_value() {
             _env_name=${BASH_REMATCH[1]:-${BASH_REMATCH[2]}}
             [ -n "${!_env_name+x}" ] || {
                 # A password with a $ in it can look like a name. Don't print it.
-                _env_reason='a $NAME is not set. Use single quotes for a literal $'
+                _env_reason=unset
                 return 1
             }
             _env_result+=${!_env_name}
             _env_rest=${_env_rest:${#BASH_REMATCH[0]}-1}
         elif [[ "$_env_rest" == '{'* ]]; then
             # Kept as text, ${NAME:-default} would become the value unnoticed.
-            _env_reason='only ${NAME} is supported. Use single quotes for a literal ${'
+            _env_reason=expansion
             return 1
         else
             _env_result+='$'
@@ -123,6 +136,10 @@ load_env() {
         _env_value=${_env_line#*=}
         _env_key=${_env_key%"${_env_key##*[![:space:]]}"}
         [[ $_env_key =~ $_env_re ]] || return 1
+        if [[ $_env_key == _env_* ]]; then
+            _env_reason=reserved
+            return 1
+        fi
         _env_value=${_env_value#"${_env_value%%[![:space:]]*}"}
         _env_quote=
         case "$_env_value" in

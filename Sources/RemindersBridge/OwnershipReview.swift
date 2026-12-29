@@ -9,6 +9,8 @@ public struct OwnershipReview: Equatable, Sendable {
     public let reminder: TodoItem
     /// The todos still in the document that could own the reminder.
     public let candidates: [TodoItem]
+    /// Included in choice validation so a new list deletion requires fresh consent.
+    public let deletingList: String?
 
     var identifier: String { reminder.id }
 
@@ -25,7 +27,8 @@ public struct OwnershipReview: Equatable, Sendable {
         return parts.joined(separator: " · ")
     }
 
-    init(reminder: TodoItem, identifier: String, candidates: [TodoItem]) {
+    init(reminder: TodoItem, identifier: String, candidates: [TodoItem], deletingList: String?) {
+        self.deletingList = deletingList
         var shown = reminder
         shown.id = identifier
         self.reminder = shown
