@@ -73,21 +73,15 @@ cd "$(dirname "$0")/.."
 # Expand references once, without evaluating the assignment or reinterpreting
 # secrets returned by a substitution. Only explicit $(...) runs shell commands.
 expand_value() {
-    local _env_rest=$1 _env_result= _env_name _env_command _env_output
+    local _env_rest=$1 _env_result= _env_prefix _env_name _env_command _env_output _env_slashes
     local _env_variable='^\$([A-Za-z_][A-Za-z0-9_]*)|^\$\{([A-Za-z_][A-Za-z0-9_]*)\}'
     while :; do
-        local _env_prefix=${_env_rest%%\$*}
         # Inspect only literal text outside substitutions. A comment may
         # contain quotes or dollars, and a command may contain literal #s.
         if [ -n "$_env_quote" ]; then
-            if [[ "$_env_prefix" == *"$_env_quote"* ]]; then
-                _env_result+=${_env_prefix%%"$_env_quote"*}
-                _env_rest=${_env_rest#*"$_env_quote"}
-                _env_rest=${_env_rest#"${_env_rest%%[![:space:]]*}"}
-                [[ -z "$_env_rest" || "$_env_rest" == '#'* ]] || return 1
-                break
-            fi
+            _env_prefix=${_env_rest%%[\\\$\"]*}
         else
+            _env_prefix=${_env_rest%%[\\\$]*}
             if [[ "$_env_prefix" == *[[:space:]]'#'* ]]; then
                 _env_prefix=${_env_prefix%%[[:space:]]\#*}
                 _env_prefix=${_env_prefix%"${_env_prefix##*[![:space:]]}"}
@@ -95,27 +89,47 @@ expand_value() {
                 break
             fi
         fi
-        if [[ "$_env_rest" != *'$'* ]]; then
-            [ -z "$_env_quote" ] || return 1
-            _env_result+=$_env_rest
-            break
-        fi
-        if [[ "$_env_prefix" == *\\ ]]; then
-            _env_result+=${_env_prefix%?}'$'
-            _env_rest=${_env_rest#*\$}
-            continue
-        fi
         _env_result+=$_env_prefix
-        _env_rest=${_env_rest#*\$}
+        _env_rest=${_env_rest:${#_env_prefix}}
+        case "$_env_rest" in
+            "")
+                [ -z "$_env_quote" ] || return 1
+                break
+                ;;
+            \"*)
+                _env_rest=${_env_rest#?}
+                _env_rest=${_env_rest#"${_env_rest%%[![:space:]]*}"}
+                [[ -z "$_env_rest" || "$_env_rest" == '#'* ]] || return 1
+                break
+                ;;
+            '\'$'\n'*)
+                _env_rest=${_env_rest:2}
+                continue
+                ;;
+            # Bash keeps a backslash before any other character in double quotes.
+            '\$'* | '\"'* | '\`'* | '\\'*)
+                _env_result+=${_env_rest:1:1}
+                _env_rest=${_env_rest:2}
+                continue
+                ;;
+            \\*)
+                _env_result+=\\
+                _env_rest=${_env_rest#?}
+                continue
+                ;;
+        esac
+        _env_rest=${_env_rest#?}
         if [[ "$_env_rest" == '('* ]]; then
             _env_rest=${_env_rest#?}
             _env_command=
-            # A quoted or nested ')' need not close the substitution.
+            # A quoted, escaped or nested ')' need not close the substitution.
             while :; do
                 [[ "$_env_rest" == *')'* ]] || return 1
                 _env_command+=${_env_rest%%)*}
                 _env_rest=${_env_rest#*)}
-                if /bin/bash -n <<<"$_env_command"; then break; fi
+                # bash -n accepts a trailing backslash as a line continuation.
+                _env_slashes=${_env_command##*[!\\]}
+                if [ $((${#_env_slashes} % 2)) -eq 0 ] && /bin/bash -n <<<"$_env_command"; then break; fi
                 _env_command+=')'
             done
             _env_output=$(set -e; eval "$_env_command" </dev/null) || return 1
@@ -133,7 +147,7 @@ expand_value() {
 }
 
 load_env() {
-    local _env_file=$1 _env_line _env_key _env_value _env_quote _env_rest _env_cont _env_export
+    local _env_file=$1 _env_line _env_key _env_value _env_quote _env_rest _env_cont _env_export _env_skip
     local _env_re='^[A-Za-z_][A-Za-z0-9_]*$'
     while IFS= read -r _env_line || [ -n "$_env_line" ]; do
         _env_number=$((_env_number + 1))
@@ -159,7 +173,11 @@ load_env() {
             \"* | \'*)
                 _env_quote=${_env_value:0:1}
                 _env_value=${_env_value#?}
-                while [[ "$_env_value" != *"$_env_quote"* ]]; do
+                while :; do
+                    _env_rest=$_env_value
+                    # An escaped quote does not close the value.
+                    if [ "$_env_quote" = '"' ]; then _env_rest=${_env_rest//\\?/}; fi
+                    [[ "$_env_rest" != *"$_env_quote"* ]] || break
                     IFS= read -r _env_cont || [ -n "$_env_cont" ] || return 1
                     _env_number=$((_env_number + 1))
                     _env_cont=${_env_cont%$'\r'}
@@ -179,7 +197,16 @@ load_env() {
         esac
         # Never clobber an explicit environment setting with Config/Release.env.
         if [ -z "${!_env_key:-}" ]; then
-            if [ "$_env_quote" != "'" ]; then
+            _env_skip=false
+            case "$_env_key" in
+                # Looking up a credential can fail in modes that don't need one.
+                SENTRY_AUTH_TOKEN | GH_TOKEN | GITHUB_TOKEN | NOTARY_*)
+                    if $dry_run || ! $signing; then _env_skip=true; fi
+                    ;;
+            esac
+            if $_env_skip; then
+                _env_value=
+            elif [ "$_env_quote" != "'" ]; then
                 local _env_home='^~($|/|[[:space:]]+#)'
                 if [ -z "$_env_quote" ] && [[ $_env_value =~ $_env_home ]]; then
                     _env_value=$HOME${_env_value#?}
@@ -187,10 +214,16 @@ load_env() {
                 expand_value "$_env_value" || return 1
             fi
             printf -v "$_env_key" '%s' "$_env_value" || return 1
+            _env_loaded+=" $_env_key "
         fi
-        if $_env_export; then export "$_env_key" || return 1; fi
+        if $_env_export; then
+            export "$_env_key" || return 1
+            if [[ "$_env_loaded" == *" $_env_key "* ]]; then _env_exports+=" $_env_key"; fi
+        fi
     done <"$_env_file"
 }
+_env_loaded=
+_env_exports=
 if [ -f Config/Release.env ]; then
     _env_number=0
     # Shell diagnostics can include the entire assignment, including credentials.
@@ -208,6 +241,15 @@ notary_key_id=${NOTARY_KEY_ID:-}
 notary_issuer_id=${NOTARY_ISSUER_ID:-}
 export -n sentry_token github_token notary_profile notary_key notary_key_path notary_key_id notary_issuer_id
 unset SENTRY_AUTH_TOKEN GH_TOKEN GITHUB_TOKEN NOTARY_PROFILE NOTARY_KEY NOTARY_KEY_PATH NOTARY_KEY_ID NOTARY_ISSUER_ID
+# The file may also export a secret for its own lookups, such as a password
+# manager token. Pass on only the exports that Xcode needs to build.
+build_env=(env)
+for name in $_env_exports; do
+    case "$name" in
+        DEVELOPER_DIR | TOOLCHAINS | *_PROXY | *_proxy) ;;
+        *) build_env+=(-u "$name") ;;
+    esac
+done
 
 tag="v$version"
 commit=$(git rev-parse HEAD)
@@ -286,7 +328,7 @@ if $building; then
     step "Generating the Xcode project"
     generated() { cat App/Info.plist "$entitlements"; }
     before=$(generated)
-    xcodegen generate
+    "${build_env[@]}" xcodegen generate
     [ "$before" = "$(generated)" ] || {
         git --no-pager diff -- App/Info.plist "$entitlements"
         die "XcodeGen changed files in App. Commit them first"
@@ -300,7 +342,7 @@ if $building; then
     rm -rf "$out"
     mkdir -p "$out"
     # Xcode asks before running package macros, which a script can't answer.
-    xcodebuild archive -quiet \
+    "${build_env[@]}" xcodebuild archive -quiet \
         -project TodosSync.xcodeproj -scheme TodosSync -configuration Release \
         -destination "generic/platform=macOS" \
         -archivePath "$archive" -derivedDataPath "$out/DerivedData" \
