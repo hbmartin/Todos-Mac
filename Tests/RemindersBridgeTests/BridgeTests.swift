@@ -3982,7 +3982,8 @@ extension BridgeTests {
         #expect(fake.rows.first?.item.notes == "Only in Reminders")
     }
 
-    @Test func disconnectWaitsQuietlyForKeptOwner() async throws {
+    @Test(arguments: [false, true])
+    func disconnectWaitsQuietlyForKeptOwner(unavailable: Bool) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let state = try await unprovenSurvivor(title: "Edited")
         state.bridge.toggles["inbox"] = false
@@ -3993,6 +3994,17 @@ extension BridgeTests {
         let resumed = try BridgeCoordinator(gateway: state.fake, document: state.document, store: state.store)
         try await resumed.pass()
         #expect(!resumed.scheduled)
+        if unavailable {
+            state.fake.lists = []
+            try await resumed.pass()
+            let unlink = try #require(resumed.status.unlinkReview)
+            #expect(unlink.unavailable)
+            resumed.discardAndUnlink(unlink)
+            try await resumed.pass()
+            #expect(resumed.status.disconnecting.isEmpty)
+            #expect(state.fake.rows.map(\.identifier) == ["survivor"])
+            return
+        }
         let review = try #require(resumed.status.ownershipReview)
         resumed.resolveOwnership(review, owner: nil)
         try await resumed.pass()

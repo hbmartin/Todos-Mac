@@ -732,7 +732,9 @@ public struct BridgeStatus: Equatable, Sendable {
             let remote = try branch.snapshot(dueFallback: shadow.documentBaselines)
             // Re-fetch before unlinking any side of an unresolved cross-list
             // match. Removing a baseline could assign the reminder by default.
-            if remote.lists[id] != nil, shadow.ownershipBlockedLists?.contains(id) == true { continue }
+            // Unavailable calendars need the explicit discard flow below.
+            if remote.lists[id] != nil, shadow.ownershipBlockedLists?.contains(id) == true,
+                calendars.contains(where: { $0.id == shadow.calendars[id] }) { continue }
             var previous = shadow.documentBaselines
             for key in shadow.recoveredItems ?? [] where previous[key] == nil {
                 if let original = recovery.todos[key], let current = remote.todos[key],
