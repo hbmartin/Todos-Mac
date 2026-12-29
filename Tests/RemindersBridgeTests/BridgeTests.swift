@@ -1778,6 +1778,7 @@ import TodoModel
         let fake = Fake()
         fake.lists.append(AppleList(id: "home", name: "Home"))
         fake.rows = (0..<6).map { AppleItem(identifier: String($0), item: TodoItem(title: "Task", listId: "inbox")) }
+        for index in fake.rows.indices { fake.rows[index].item.externalID = "shared" }
         let document = try TodoDocument()
         let store = ShadowStore(url: file)
         let bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
@@ -1798,6 +1799,7 @@ import TodoModel
         try await bridge.pass()
         #expect(bridge.status.reviewingFailedClear)
         #expect(try store.load().rejectedClears?.count == 6)
+        #expect(try store.load().rejectedExactDeletes?.count == 6)
         if disconnect {
             fake.rows.append(AppleItem(identifier: "new", item: TodoItem(title: "New", listId: "home")))
             try await bridge.pass()

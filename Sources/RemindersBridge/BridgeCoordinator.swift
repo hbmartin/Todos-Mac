@@ -2140,7 +2140,11 @@ public struct BridgeStatus: Equatable, Sendable {
         // Observations bridge an interrupted write only. A committed retry
         // already has the current Apple row in its new snapshot.
         shadow.deletionObservations = nil
-        shadow.rejectedExactDeletes = retry.rejectedDeletes.intersection(shadow.exactDeletes ?? [])
+        // A failed Clear review pauses writes. Its last rejection remains
+        // evidence until the bridge actually attempts another deletion.
+        let pausedRejections = (shadow.rejectedExactDeletes ?? []).subtracting(plan.deleteTodos)
+        shadow.rejectedExactDeletes = pausedRejections.union(retry.rejectedDeletes)
+            .intersection(shadow.exactDeletes ?? [])
         shadow.appleCreatedAt = shadow.appleCreatedAt?.filter {
             imported[$0.key] != nil || ambiguousBaselines[$0.key] != nil
         }
