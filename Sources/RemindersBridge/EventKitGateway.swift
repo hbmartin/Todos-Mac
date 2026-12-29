@@ -26,6 +26,7 @@ enum BridgeError: Error {
     func saveList(_ name: String, identifier: String?) throws -> String
     func save(_ item: TodoItem, calendar: String, identifier: String?) throws -> AppleItem
     func delete(_ identifier: String, list: Bool) throws
+    func reminderCalendar(_ identifier: String) -> String?
     func resolves(_ identifier: String, list: Bool) -> Bool
 }
 
@@ -41,6 +42,12 @@ enum BridgeError: Error {
             AppleList(id: $0.calendarIdentifier, name: $0.title, writable: $0.allowsContentModifications,
                 color: $0.cgColor, account: $0.source?.title)
         }
+    }
+
+    func reminderCalendar(_ identifier: String) -> String? {
+        guard let reminder = store.calendarItem(withIdentifier: identifier) as? EKReminder,
+            reminder.calendarItemIdentifier == identifier else { return nil }
+        return reminder.calendar?.calendarIdentifier
     }
 
     func resolves(_ identifier: String, list: Bool) -> Bool {
