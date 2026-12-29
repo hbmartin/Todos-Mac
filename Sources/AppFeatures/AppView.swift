@@ -228,8 +228,13 @@ private struct OwnershipChoices: View {
     }
 
     let review: OwnershipReview
+    let lists: [TodoList]
     let apply: (String?) -> Void
     @State private var owner: Owner?
+
+    private func summary(_ item: TodoItem) -> String {
+        OwnershipReview.summary(of: item, list: lists.first { $0.id == item.listId }?.name)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -237,10 +242,10 @@ private struct OwnershipChoices: View {
             Text("Whose reminder is “\(title)”?").font(.headline)
             Text("One reminder is left in Apple Reminders for these todos, and it was changed there. Choose the todo it belongs to. The other todos stay here and are added to Reminders again.")
                 .font(.caption).fixedSize(horizontal: false, vertical: true)
-            Text("Reminders · " + OwnershipReview.summary(of: review.reminder)).font(.caption).lineLimit(2)
+            Text("Reminders · " + summary(review.reminder)).font(.caption).lineLimit(2)
             Picker("Belongs to", selection: $owner) {
                 ForEach(review.candidates) { todo in
-                    Text(OwnershipReview.summary(of: todo)).lineLimit(2).tag(Optional(Owner.todo(todo.id)))
+                    Text(summary(todo)).lineLimit(2).tag(Optional(Owner.todo(todo.id)))
                 }
                 Text("None of these · Keep it as a separate todo").tag(Optional(Owner.separate))
             }.pickerStyle(.radioGroup)
@@ -446,7 +451,7 @@ public struct AppView: View {
         } else if let review = store.bridge.recoveryReview {
             RecoveryChoices(review: review) { store.send(.bridge(.resolveRecovery(review, $0))) }
         } else if let review = store.bridge.ownershipReview {
-            OwnershipChoices(review: review) { store.send(.bridge(.resolveOwnership(review, $0))) }
+            OwnershipChoices(review: review, lists: store.lists) { store.send(.bridge(.resolveOwnership(review, $0))) }
         }
         ForEach(Array(store.failedWrites.enumerated()), id: \.offset) { _, mutation in
             if case let .text(_, field, value, _) = mutation {

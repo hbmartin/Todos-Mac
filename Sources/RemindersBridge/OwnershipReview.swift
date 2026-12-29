@@ -12,13 +12,16 @@ public struct OwnershipReview: Equatable, Sendable {
 
     var identifier: String { reminder.id }
 
-    /// One line that tells todos with the same title apart.
-    public static func summary(of item: TodoItem) -> String {
+    /// One line that tells todos with the same title apart. The notes come
+    /// last, because a view may cut the line short.
+    public static func summary(of item: TodoItem, list: String? = nil) -> String {
         var parts = [RecoveryReview.Field.title.value(in: item)]
-        if let notes = item.notes.split(whereSeparator: \.isNewline).first { parts.append(String(notes)) }
+        if let list { parts.append("In " + list) }
         if item.due != nil { parts.append("Due " + RecoveryReview.Field.due.value(in: item)) }
         if item.priority != Priority.none { parts.append(RecoveryReview.Field.priority.value(in: item) + " priority") }
         if item.completed { parts.append("Completed") }
+        let notes = item.notes.split(whereSeparator: \.isNewline).joined(separator: " ")
+        if !notes.isEmpty { parts.append(notes) }
         return parts.joined(separator: " · ")
     }
 

@@ -3998,7 +3998,8 @@ extension BridgeTests {
         second.priority = .high
         second.completed = true
         #expect(OwnershipReview.summary(of: first) == "Pay invoice · Due 2026-05-01")
-        #expect(OwnershipReview.summary(of: second) == "Pay invoice · Acme · High priority · Completed")
+        #expect(OwnershipReview.summary(of: first, list: "Home") == "Pay invoice · In Home · Due 2026-05-01")
+        #expect(OwnershipReview.summary(of: second) == "Pay invoice · High priority · Completed · Acme Net 30")
         #expect(OwnershipReview.summary(of: TodoItem(title: "", listId: "inbox")) == "Untitled")
     }
 
