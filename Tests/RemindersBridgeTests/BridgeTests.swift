@@ -4059,8 +4059,9 @@ extension BridgeTests {
         #expect(try document.snapshot().todos[second.id] != nil)
     }
 
-    @Test(arguments: [false, true])
-    func heldExportRetriesDeletionAfterIdentifierChange(rejected: Bool) async throws {
+    @Test(arguments: [(false, false), (true, false), (true, true)])
+    func heldExportRetriesDeletionAfterIdentifierChange(scenario: (Bool, Bool)) async throws {
+        let (rejected, movedPrivate) = scenario
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
         fake.exportSiblings = true
@@ -4092,11 +4093,16 @@ extension BridgeTests {
             fake.rejected.removeAll()
             edited.id = newID()
             fake.rows = [AppleItem(identifier: "rotated", item: edited)]
+            if movedPrivate {
+                // The shared copy even has the original's date and fields.
+                edited.listId = "private"
+                fake.rows.append(AppleItem(identifier: "changed", item: edited))
+            }
             bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
             try await bridge.pass()
         }
-        #expect(fake.rows.isEmpty)
-        #expect(try document.snapshot().todos.isEmpty)
+        #expect(Set(fake.rows.map(\.identifier)) == (movedPrivate ? ["changed", "rotated"] : []))
+        #expect(try document.snapshot().todos.count == (movedPrivate ? 1 : 0))
     }
 
     @Test(arguments: [false, true])
