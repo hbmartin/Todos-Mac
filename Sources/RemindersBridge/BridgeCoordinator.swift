@@ -1213,19 +1213,44 @@ public struct BridgeStatus: Equatable, Sendable {
                 // An exact identifier still wins regardless of fetch order. Every
                 // other candidate could own this row, including synced siblings.
                 let unmatched = candidates.map(\.1).filter { !currentIDs.contains(ids[$0] ?? "") }
-                if unmatched.contains(where: { shadow.keptMoves?.contains($0) == true }) {
+                let kept = unmatched.filter { shadow.keptMoves?.contains($0) == true }
+                if !kept.isEmpty {
                     // No duplicate is left to resolve when a single reminder remains.
-                    // Give it to the synced row. A kept row is saved again below.
-                    let others = unmatched.filter { shadow.keptMoves?.contains($0) != true }
+                    let others = unmatched.filter { !kept.contains($0) }
                     let remaining = occurrences[external]?.filter {
                         inverse[$0.identifier] == nil && recovered[$0.identifier] == nil
                     }
                     guard remaining?.count == 1, others.count == 1, let synced = others.first,
-                        shadow.snapshot.todos[synced] != nil, apple.todos[synced] == nil else {
+                        let base = shadow.snapshot.todos[synced],
+                        unmatched.allSatisfy({ apple.todos[$0] == nil }) else {
                         ambiguous.formUnion(unmatched)
                         continue
                     }
-                    key = synced
+                    // Either reminder may be the one that was removed. Compare the
+                    // survivor with what each row last held, then by title alone.
+                    func owners(_ matches: (TodoItem) -> Bool) -> [String] {
+                        unmatched.filter { id in
+                            let known = id == synced ? base
+                                : shadow.appleJournal?[id] ?? shadow.journal?[id] ?? remote.todos[id]
+                            return known.map(matches) == true
+                        }
+                    }
+                    var matching = owners { $0.sameFields(as: item) }
+                    if matching.isEmpty { matching = owners { $0.title == item.title } }
+                    if matching.count == 1 {
+                        key = matching.first
+                    } else if remote.todos[synced] != nil {
+                        // Without proof, matching the synced row removes nothing.
+                        // A kept row is saved again below.
+                        key = synced
+                    } else if kept.count == 1 {
+                        // The synced row was deleted. Matching it would delete a
+                        // reminder that the kept row may own.
+                        key = kept.first
+                    } else {
+                        ambiguous.formUnion(unmatched)
+                        continue
+                    }
                 }
             }
             if let match = key, recoveringIDs.contains(match), !canMatch(match, in: list) {
