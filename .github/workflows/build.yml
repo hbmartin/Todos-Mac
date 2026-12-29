@@ -30,6 +30,8 @@ jobs:
         with:
           persist-credentials: false
       - run: scripts/ci-tools.sh xcodegen
+      - name: Test the release settings loader
+        run: /bin/bash scripts/test-release-env.sh
       - name: Check the release build and packaging
         run: scripts/release.sh 0.0.0 --dry-run
       - name: Test crash report scrubbing
