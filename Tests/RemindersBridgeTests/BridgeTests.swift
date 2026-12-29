@@ -5306,8 +5306,8 @@ extension BridgeTests {
         #expect(try restored.snapshot().todos.count == 1)
     }
 
-    @Test(arguments: [false, true], [false, true])
-    func rejectedDeletesStayOutOfDocument(distinct: Bool, single: Bool) async throws {
+    @Test(arguments: ["identical", "distinct", "partial"], [false, true])
+    func rejectedDeletesStayOutOfDocument(group: String, single: Bool) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
         let document = try TodoDocument()
@@ -5316,7 +5316,7 @@ extension BridgeTests {
         var item = TodoItem(title: "Same", listId: "inbox")
         item.externalID = "shared"
         fake.rows = ["one", "two"].map { identifier in
-            if distinct { item.createdAt.addTimeInterval(10) }
+            if group != "identical" { item.createdAt.addTimeInterval(10) }
             item.id = newID()
             return AppleItem(identifier: identifier, item: item)
         }
@@ -5326,13 +5326,19 @@ extension BridgeTests {
         fake.rejected = ["one", "two"]
         try await bridge.pass()
         fake.rejected.removeAll()
-        if single { fake.rows.removeLast() }
+        if group == "partial" {
+            fake.rows[1].item.createdAt.addTimeInterval(20)
+            if single { fake.rows.reverse() }
+        } else if single {
+            fake.rows.removeLast()
+        }
         fake.rows = fake.rows.map { AppleItem(identifier: newID(), item: $0.item) }
         bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
         try await bridge.pass()
         #expect(try document.snapshot().todos.isEmpty)
         #expect(fake.rows.isEmpty || !bridge.status.healthy)
-        if distinct { #expect(fake.rows.isEmpty) }
+        if group == "distinct" { #expect(fake.rows.isEmpty) }
+        if group == "partial" { #expect(fake.rows.count == 1) }
     }
 }
 

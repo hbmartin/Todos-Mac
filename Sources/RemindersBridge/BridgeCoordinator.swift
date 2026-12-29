@@ -1568,6 +1568,9 @@ public struct BridgeStatus: Equatable, Sendable {
         }
         shadow.keptMoves = remainingKept.isEmpty ? nil : remainingKept
         shadow.heldMoves = held.isEmpty ? nil : held
+        // A partially matched retry group can contain both skipped rows
+        // and proven deletions. Keep the latter in the three-way merge.
+        ambiguous.subtract((shadow.exactDeletes ?? []).intersection(apple.todos.keys))
         let ambiguousBaselines = shadow.snapshot.todos.filter { ambiguous.contains($0.key) }
         var planningBase = shadow.snapshot
         // A skipped Apple row is not evidence of deletion.
