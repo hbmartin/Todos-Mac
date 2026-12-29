@@ -231,22 +231,16 @@ private struct OwnershipChoices: View {
     let apply: (String?) -> Void
     @State private var owner: Owner?
 
-    private func label(_ item: TodoItem) -> String {
-        let title = item.title.isEmpty ? "Untitled" : item.title
-        guard let notes = item.notes.split(whereSeparator: \.isNewline).first else { return title }
-        return title + " · " + String(notes)
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             let title = review.reminder.title.isEmpty ? "Untitled" : review.reminder.title
             Text("Whose reminder is “\(title)”?").font(.headline)
             Text("One reminder is left in Apple Reminders for these todos, and it was changed there. Choose the todo it belongs to. The other todos stay here and are added to Reminders again.")
                 .font(.caption).fixedSize(horizontal: false, vertical: true)
-            Text("Reminders · " + label(review.reminder)).font(.caption).lineLimit(2)
+            Text("Reminders · " + OwnershipReview.summary(of: review.reminder)).font(.caption).lineLimit(2)
             Picker("Belongs to", selection: $owner) {
                 ForEach(review.candidates) { todo in
-                    Text(label(todo)).lineLimit(2).tag(Optional(Owner.todo(todo.id)))
+                    Text(OwnershipReview.summary(of: todo)).lineLimit(2).tag(Optional(Owner.todo(todo.id)))
                 }
                 Text("None of these · Keep it as a separate todo").tag(Optional(Owner.separate))
             }.pickerStyle(.radioGroup)

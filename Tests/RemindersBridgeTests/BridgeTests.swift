@@ -3907,6 +3907,101 @@ extension BridgeTests {
         #expect(todos[state.kept.id]?.notes == "Parking")
     }
 
+    // Deleting a calendar deletes the reminder under review with it. A todo
+    // that was moved out of the list could still own that reminder, so the
+    // deletion waits for the choice.
+    @Test(arguments: ["synced", "kept", "separate"])
+    func listDeletionWaitsForOwner(owner: String) async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let state = try await unprovenSurvivor(title: "Book a hotel room")
+        state.fake.lists.append(AppleList(id: "home", name: "Home"))
+        state.bridge.toggles["home"] = true
+        try await state.bridge.pass()
+        #expect(state.bridge.status.ownershipReview != nil)
+        let inbox = try #require(state.bridge.documentList(for: "inbox"))
+        let home = try #require(state.bridge.documentList(for: "home"))
+        try state.document.edit {
+            $0.todos[state.synced]?.listId = home
+            $0.todos[state.kept.id]?.listId = home
+            $0.lists[inbox] = nil
+        }
+        var bridge = state.bridge
+        for restart in [false, false, true] {
+            if restart { bridge = try BridgeCoordinator(gateway: state.fake, document: state.document, store: state.store) }
+            try await bridge.pass()
+            #expect(!bridge.status.healthy)
+            #expect(!bridge.status.hasDeletionReview)
+            #expect(state.fake.calendarDeleteAttempts == 0)
+            #expect(state.fake.lists.map(\.id) == ["inbox", "home"])
+            #expect(state.fake.rows.map(\.identifier) == ["survivor"])
+            #expect(state.fake.rows.first?.item.notes == "Added in Reminders")
+            #expect(try state.document.snapshot().todos.count == 2)
+        }
+        let review = try #require(bridge.status.ownershipReview)
+        #expect(Set(review.candidates.map(\.id)) == [state.synced, state.kept.id])
+        let chosen: String? = owner == "synced" ? state.synced : owner == "kept" ? state.kept.id : nil
+        bridge.resolveOwnership(review, owner: chosen)
+        for _ in 0..<2 {
+            try await bridge.pass()
+            #expect(bridge.status.healthy)
+            #expect(bridge.status.ownershipReview == nil)
+            #expect(state.fake.lists.map(\.id) == ["home"])
+            let todos = try state.document.snapshot().todos
+            #expect(todos.count == 2)
+            #expect(todos.values.allSatisfy { $0.listId == home })
+            #expect(state.fake.rows.count == 2)
+            #expect(state.fake.rows.allSatisfy { $0.item.listId == "home" })
+            #expect(Set(state.fake.rows.map(\.item.notes)) == Set(todos.values.map(\.notes)))
+            let synced = try #require(todos[state.synced])
+            let kept = try #require(todos[state.kept.id])
+            // The owner's reminder moves with it. A reminder that belongs to
+            // neither todo goes with the list that the user deleted.
+            #expect(synced.notes == (chosen == state.synced ? "Added in Reminders" : "Reservation"))
+            #expect(kept.notes == (chosen == state.kept.id ? "Added in Reminders" : "Parking"))
+            #expect((state.fake.rows.first { $0.identifier == "survivor" } != nil) == (chosen != nil))
+        }
+    }
+
+    // A reminder completed before its list was shared is history, which isn't
+    // imported. The user's choice to keep it as a todo overrides that.
+    @Test(arguments: [false, true])
+    func separateChoiceImportsCompletedHistory(reviewed: Bool) async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let state = try await unprovenSurvivor(title: "Book a hotel room", deleted: !reviewed)
+        state.fake.rows[0].item.completed = true
+        state.fake.rows[0].item.completedAt = Date(timeIntervalSinceNow: -7200)
+        state.fake.rows[0].item.updatedAt = Date(timeIntervalSinceNow: -3600)
+        try await state.bridge.pass()
+        if reviewed {
+            let review = try #require(state.bridge.status.ownershipReview)
+            #expect(review.reminder.completed)
+            state.bridge.resolveOwnership(review, owner: nil)
+        }
+        for _ in 0..<2 {
+            try await state.bridge.pass()
+            #expect(state.bridge.status.healthy)
+            #expect(state.bridge.status.ownershipReview == nil)
+            let todos = try state.document.snapshot().todos
+            let imported = todos.values.filter { $0.title == "Book a hotel room" && $0.completed }
+            #expect(imported.count == (reviewed ? 1 : 0))
+            #expect(todos.count == (reviewed ? 3 : 1))
+            #expect(state.fake.rows.contains { $0.identifier == "survivor" && $0.item.notes == "Added in Reminders" })
+            #expect(state.fake.rows.count == (reviewed ? 3 : 2))
+        }
+    }
+
+    @Test func ownerReviewTellsSimilarTodosApart() {
+        var first = TodoItem(title: "Pay invoice", listId: "inbox")
+        var second = first
+        first.due = DueDate(rawValue: "2026-05-01")
+        second.notes = "Acme\nNet 30"
+        second.priority = .high
+        second.completed = true
+        #expect(OwnershipReview.summary(of: first) == "Pay invoice · Due 2026-05-01")
+        #expect(OwnershipReview.summary(of: second) == "Pay invoice · Acme · High priority · Completed")
+        #expect(OwnershipReview.summary(of: TodoItem(title: "", listId: "inbox")) == "Untitled")
+    }
+
     // Two synced rows can also share the reminder that is left. The one that
     // isn't chosen must not be removed as if its reminder had been deleted.
     @Test func ownerReviewCoversEverySyncedCandidate() async throws {

@@ -1205,6 +1205,7 @@ public struct BridgeStatus: Equatable, Sendable {
         var disconnectExports = [String: TodoItem]()
         var ownershipReviews = [OwnershipReview]()
         var awaitingOwner = Set<String>()
+        var keptSeparate = Set<String>()
         for value in reminders {
             guard let list = shadow.calendars.first(where: { $0.value == value.item.listId })?.key else {
                 throw BridgeError.incompleteSnapshot
@@ -1275,7 +1276,11 @@ public struct BridgeStatus: Equatable, Sendable {
                             ids[id] = nil
                             held[id] = nil
                         }
-                        if let owner = choice.1 { shadow.identifiers[owner] = value.identifier }
+                        if let owner = choice.1 {
+                            shadow.identifiers[owner] = value.identifier
+                        } else {
+                            keptSeparate.insert(value.identifier)
+                        }
                         try store.save(shadow)
                         key = choice.1
                     }
@@ -1407,6 +1412,11 @@ public struct BridgeStatus: Equatable, Sendable {
             for (key, row) in disconnectExports where result.target.lists[row.listId] != nil {
                 result.target.todos[key] = row
             }
+            // The user chose to keep this reminder as a todo. Without that, a
+            // reminder completed before its list was shared stays out as history.
+            for (key, identifier) in ids where keptSeparate.contains(identifier) && result.target.todos[key] == nil {
+                if let row = apple.todos[key], result.target.lists[row.listId] != nil { result.target.todos[key] = row }
+            }
             return result
         }
         var plan = reconcileItems(in: remote)
@@ -1454,6 +1464,15 @@ public struct BridgeStatus: Equatable, Sendable {
                 notify()
                 return
             }
+        }
+        // A calendar deletion would also remove a reminder that waits for its
+        // owner. A todo that was moved out of the list may still own it, so
+        // ask first. The choice then decides whether the reminder moves.
+        if ownershipReviews.contains(where: { plan.deleteLists.contains($0.reminder.listId) }) {
+            hideDeletionReview()
+            status.healthy = false
+            notify()
+            return
         }
         var contents = [String: ListContents]()
         var unapprovedCount = plan.deletionCount
