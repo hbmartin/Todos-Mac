@@ -1318,25 +1318,22 @@ public struct BridgeStatus: Equatable, Sendable {
                 // Never choose by fetch order, including after a private sibling
                 // has left the snapshot and only one candidate remains.
                 if remaining > 1, unmatched.contains(where: { shadow.snapshot.todos[$0] != nil }) {
-                    // Only retire owners from deleted calendars. Preserve
-                    // explicit deletions elsewhere until the next fetch can
-                    // identify the remaining reminder without guessing.
+                    // Compare before deleting the calendar. On the next
+                    // fetch an unrelated copy could be the sole survivor.
                     guard deletedCopies.contains(external), unmatched.allSatisfy({ remote.todos[$0] == nil }) else {
                         reserved.insert(value.identifier)
                         ambiguous.formUnion(unmatched)
                         continue
                     }
                     if deletedCalendars.contains(value.item.listId) { continue }
-                    let retained = unmatched.filter { id in
-                        guard let baseline = shadow.snapshot.todos[id] else { return false }
-                        return remote.lists[baseline.listId] != nil
+                    let owners = unmatched.filter { shadow.snapshot.todos[$0]?.sameFields(as: item) == true }
+                    if owners.count == 1, occurrences[external]?.count(where: {
+                        $0.item.sameFields(as: value.item)
+                    }) == 1 {
+                        key = owners.first
+                    } else if unmatched.contains(item.id) {
+                        item.id = newID()
                     }
-                    if !retained.isEmpty {
-                        reserved.insert(value.identifier)
-                        ambiguous.formUnion(retained)
-                        continue
-                    }
-                    if unmatched.contains(item.id) { item.id = newID() }
                 } else if unmatched.count == 1, let only = unmatched.first, !recoveringIDs.contains(only),
                     remaining == 1 {
                     key = only
