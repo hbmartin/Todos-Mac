@@ -1339,6 +1339,12 @@ public struct BridgeStatus: Equatable, Sendable {
         var ownershipReviews = [OwnershipReview]()
         var awaitingOwner = Set<String>()
         var ownershipBlockedLists = Set<String>()
+        // A held copy may move and acquire a new local identifier. If its
+        // old identifier has no owner, a rotated row in another list could
+        // be that copy even when its fields and creation date are identical.
+        let missingHeldCopies = Set((shadow.protectedCopies ?? [:]).compactMap { id, copies in
+            copies.contains { !currentIDs.contains($0) && inverse[$0] == nil } ? id : nil
+        })
         let initialIDs = ids
         var exactDeletes = Set<String>()
         for value in reminders {
@@ -1380,7 +1386,11 @@ public struct BridgeStatus: Equatable, Sendable {
                     func possibleOwners(_ row: AppleItem) -> [String] {
                         SurvivorOwner.retryCandidates(row, baselines: owners, observedDates: shadow.appleCreatedAt,
                             rejected: copies.count == 1 ? shadow.rejectedExactDeletes ?? [] : [])
-                            .filter { shadow.protectedCopies?[$0]?.contains(row.identifier) != true }
+                            .filter { id in
+                                guard shadow.protectedCopies?[id]?.contains(row.identifier) != true else { return false }
+                                return !missingHeldCopies.contains(id) ||
+                                    knownItems[id].flatMap { shadow.calendars[$0.listId] } == row.item.listId
+                            }
                     }
                     let matches = possibleOwners(value)
                     if let owner = matches.first, matches.count == 1,

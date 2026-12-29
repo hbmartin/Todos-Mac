@@ -5504,16 +5504,18 @@ extension BridgeTests {
 }
 
 extension BridgeTests {
-    @Test func heldCopiesSurviveInterruptedDelete() async throws {
+    @Test(arguments: [false, true])
+    func heldCopiesSurviveInterruptedDelete(moved: Bool) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
+        fake.lists.append(AppleList(id: "work", name: "Work"))
         let document = try TodoDocument()
         let store = ShadowStore(url: file)
         var bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
         var original = TodoItem(title: "Same", listId: "inbox")
         original.externalID = "shared"
         fake.rows = [AppleItem(identifier: "original", item: original)]
-        bridge.toggles["inbox"] = true
+        bridge.toggles = ["inbox": true, "work": true]
         try await bridge.pass()
         let list = try #require(bridge.documentList(for: "inbox"))
         original.notes = "Pending edit"
@@ -5536,8 +5538,12 @@ extension BridgeTests {
         try store.save(#require(checkpoint))
         fake.rows.removeAll { $0.identifier == "b" }
         fake.rows[0].item.notes = ""
+        if moved {
+            fake.rows[0].item.listId = "work"
+            fake.rows[0] = AppleItem(identifier: "moved", item: fake.rows[0].item)
+        }
         bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
         try await bridge.pass()
-        #expect(fake.rows.contains { $0.identifier == "a" })
+        #expect(fake.rows.contains { $0.identifier == (moved ? "moved" : "a") })
     }
 }
