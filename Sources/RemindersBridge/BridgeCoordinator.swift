@@ -1345,6 +1345,7 @@ public struct BridgeStatus: Equatable, Sendable {
         let missingHeldCopies = Set((shadow.protectedCopies ?? [:]).compactMap { id, copies in
             copies.contains { !currentIDs.contains($0) && inverse[$0] == nil } ? id : nil
         })
+        let reservedCreates = reserved
         let initialIDs = ids
         var exactDeletes = Set<String>()
         for value in reminders {
@@ -1383,7 +1384,7 @@ public struct BridgeStatus: Equatable, Sendable {
                         inverse[$0.identifier] == nil && recovered[$0.identifier] == nil
                             && !reserved.contains($0.identifier)
                     }
-                    let reservedCopies = (occurrences[external] ?? []).count { reserved.contains($0.identifier) }
+                    let reservedCopies = Set((occurrences[external] ?? []).map(\.identifier)).intersection(reservedCreates)
                     func possibleOwners(_ row: AppleItem) -> [String] {
                         SurvivorOwner.retryCandidates(row, baselines: owners, observedDates: shadow.appleCreatedAt,
                             rejected: copies.count == 1 ? shadow.rejectedExactDeletes ?? [] : [])
@@ -1395,7 +1396,7 @@ public struct BridgeStatus: Equatable, Sendable {
                                 // Only retry if the other copies are accounted for.
                                 let missing = protected.subtracting(currentIDs)
                                 return shadow.rejectedExactDeletes?.contains(id) == true &&
-                                    copies.count == 1 && reservedCopies >= missing.count &&
+                                    copies.count == 1 && reservedCopies.subtracting(protected).count == missing.count &&
                                     knownItems[id].flatMap { shadow.calendars[$0.listId] } == row.item.listId
                             }
                     }

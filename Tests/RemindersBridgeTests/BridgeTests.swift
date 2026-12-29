@@ -5517,7 +5517,7 @@ extension BridgeTests {
 }
 
 extension BridgeTests {
-    @Test(arguments: ["same", "moved", "both", "rejected"])
+    @Test(arguments: ["same", "moved", "both", "rejected", "survivor"])
     func heldCopiesSurviveInterruptedDelete(scenario: String) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
@@ -5543,6 +5543,21 @@ extension BridgeTests {
         for key in ["a", "b"] {
             original.id = newID()
             fake.rows.append(AppleItem(identifier: key, item: original))
+        }
+        if scenario == "survivor" {
+            var copy = original
+            copy.id = newID()
+            fake.rows.append(AppleItem(identifier: "third", item: copy))
+            fake.rejected.insert("original")
+            try await bridge.pass()
+            fake.rejected.removeAll()
+            fake.rows.removeAll { ["third", "original"].contains($0.identifier) }
+            copy.notes = ""
+            fake.rows.append(AppleItem(identifier: "rotated", item: copy))
+            bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+            try await bridge.pass()
+            #expect(fake.rows.contains { $0.identifier == "rotated" })
+            return
         }
         if scenario == "rejected" {
             fake.rejected.insert("original")
