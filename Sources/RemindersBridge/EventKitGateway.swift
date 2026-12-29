@@ -8,6 +8,7 @@ public struct AppleList: Equatable, Sendable {
     public var writable = true
     var color: CGColor?
     public var account: String?
+    var sourceIdentifier: String?
 }
 
 struct AppleItem: Sendable {
@@ -22,6 +23,7 @@ enum BridgeError: Error {
 @MainActor protocol RemindersGateway: AnyObject {
     var authorized: Bool { get }
     func calendars() throws -> [AppleList]
+    func hasSource(_ identifier: String) -> Bool
     func fetch(_ calendars: [String]) async throws -> [AppleItem]
     func saveList(_ name: String, identifier: String?) throws -> String
     func save(_ item: TodoItem, calendar: String, identifier: String?) throws -> AppleItem
@@ -40,8 +42,12 @@ enum BridgeError: Error {
         guard authorized else { throw BridgeError.access }
         return store.calendars(for: .reminder).map {
             AppleList(id: $0.calendarIdentifier, name: $0.title, writable: $0.allowsContentModifications,
-                color: $0.cgColor, account: $0.source?.title)
+                color: $0.cgColor, account: $0.source?.title, sourceIdentifier: $0.source?.sourceIdentifier)
         }
+    }
+
+    func hasSource(_ identifier: String) -> Bool {
+        store.sources.contains { $0.sourceIdentifier == identifier }
     }
 
     func reminderCalendar(_ identifier: String) -> String? {

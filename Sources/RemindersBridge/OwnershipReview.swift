@@ -57,23 +57,34 @@ enum SurvivorOwner: Equatable {
 
     // Creation dates survive edits. Automerge stores milliseconds, and
     // EventKit supplies no useful timestamp when creationDate is absent.
-    static func created(_ date: Date) -> Double {
+    private static func created(_ date: Date) -> Double {
         (date.timeIntervalSince1970 * 1000).rounded(.towardZero)
+    }
+
+    // iCalendar CREATED has whole-second precision (RFC 5545 §3.8.7.1).
+    // Preserve subsecond distinctions when both sides still have them.
+    static func sameCreation(_ lhs: Date, _ rhs: Date) -> Bool {
+        let a = lhs.timeIntervalSince1970
+        let b = rhs.timeIntervalSince1970
+        if a == floor(a) || b == floor(b) { return floor(a) == floor(b) }
+        return created(lhs) == created(rhs)
     }
 
     /// Bind a deletion only to a unique reminder in the owner's list.
     /// A dated match still works after an edit or a local identifier change.
     static func deletionOwner(
-        _ row: AppleItem, list: String, siblings: [AppleItem], baselines: [TodoItem]
+        _ row: AppleItem, list: String, siblings: [AppleItem], baselines: [TodoItem],
+        observedDates: [String: Date]?
     ) -> String? {
         let owners = baselines.filter { $0.listId == list }
         let copies = siblings.filter { $0.item.listId == row.item.listId }
         func datedCopy(_ owner: TodoItem) -> String? {
-            let date = created(owner.createdAt)
-            guard owner.createdAt != .distantPast,
-                owners.count(where: { created($0.createdAt) == date }) == 1 else { return nil }
-            let matches = copies.filter { created($0.item.createdAt) == date }
-            return matches.count == 1 ? matches.first?.identifier : nil
+            let date = owner.createdAt
+            guard date != .distantPast else { return nil }
+            let matches = copies.filter { sameCreation($0.item.createdAt, date) }
+            guard matches.count == 1, let copy = matches.first,
+                owners.count(where: { sameCreation($0.createdAt, copy.item.createdAt) }) == 1 else { return nil }
+            return copy.identifier
         }
         if let owner = owners.first(where: { datedCopy($0) == row.identifier }) { return owner.id }
 
@@ -82,6 +93,8 @@ enum SurvivorOwner: Equatable {
         let matching = owners.filter { $0.sameFields(as: item) }
         guard matching.count == 1, let owner = matching.first, datedCopy(owner) == nil,
             copies.count(where: { $0.item.sameFields(as: row.item) }) == 1 else { return nil }
+        if let recorded = observedDates?[owner.id], recorded != .distantPast, item.createdAt != .distantPast,
+            !sameCreation(recorded, item.createdAt) { return nil }
         return owner.id
     }
 
@@ -115,7 +128,7 @@ enum SurvivorOwner: Equatable {
         guard matches.count == rows.count - 1,
             let last = rows.first(where: { matches[$0.identifier] == nil }),
             let base = baselines.first(where: { !matched.contains($0.id) }),
-            base.createdAt == .distantPast || last.item.createdAt == .distantPast || created(base.createdAt) == created(last.item.createdAt)
+            base.createdAt == .distantPast || last.item.createdAt == .distantPast || sameCreation(base.createdAt, last.item.createdAt)
         else { return [:] }
         matches[last.identifier] = base.id
         return matches
