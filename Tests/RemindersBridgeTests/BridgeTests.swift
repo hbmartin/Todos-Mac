@@ -5337,7 +5337,8 @@ extension BridgeTests {
 }
 
 extension BridgeTests {
-    @Test func interruptedCalendarDeleteWaitsForSource() async throws {
+    @Test(arguments: [false, true])
+    func interruptedCalendarDeleteWaitsForSource(legacy: Bool) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
         fake.lists[0].sourceIdentifier = "local"
@@ -5349,7 +5350,7 @@ extension BridgeTests {
         let inbox = try #require(bridge.documentList(for: "inbox"))
         try document.edit { $0.unlink(inbox) }
         bridge.shadow.deletingCalendar = inbox
-        bridge.shadow.deletingSource = "local"
+        bridge.shadow.deletingSource = legacy ? nil : "local"
         try store.save(bridge.shadow)
         let lists = fake.lists
         fake.sources.removeAll()
@@ -5357,6 +5358,10 @@ extension BridgeTests {
         bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
         await #expect(throws: BridgeError.self) { try await bridge.pass() }
         #expect(try store.load().calendars[inbox] == "inbox")
+        if legacy {
+            #expect(bridge.shadow.deletingCalendar == nil)
+            #expect(bridge.status.lists.contains { $0.id == "inbox" })
+        }
         fake.sources.insert("local")
         fake.lists = lists
         fake.rejected.insert("inbox")

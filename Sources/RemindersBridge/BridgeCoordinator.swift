@@ -1068,10 +1068,12 @@ public struct BridgeStatus: Equatable, Sendable {
                 try document.snapshot().lists[id] == nil {
                 // An account still loading looks just like a successful
                 // delete. Keep the checkpoint until its source returns.
-                guard let source = shadow.deletingSource, gateway.hasSource(source) else {
-                    throw BridgeError.incompleteSnapshot
+                // Legacy checkpoints lack a source. Keep their mapping for
+                // the normal unavailable-list review and explicit disconnect.
+                if let source = shadow.deletingSource {
+                    guard gateway.hasSource(source) else { throw BridgeError.incompleteSnapshot }
+                    shadow.calendars[id] = nil
                 }
-                shadow.calendars[id] = nil
             }
             shadow.deletingCalendar = nil
             shadow.deletingSource = nil
