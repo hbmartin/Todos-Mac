@@ -1421,13 +1421,6 @@ public struct BridgeStatus: Equatable, Sendable {
             for (key, row) in disconnectExports where result.target.lists[row.listId] != nil {
                 result.target.todos[key] = row
             }
-            // The user chose to keep this reminder as a todo. Without that, a
-            // reminder completed before its list was shared stays out as history.
-            for (key, identifier) in ids where shadow.separateImports?[identifier] != nil {
-                guard let row = apple.todos[key], row.externalID == shadow.separateImports?[identifier],
-                    result.target.todos[key] == nil, result.target.lists[row.listId] != nil else { continue }
-                result.target.todos[key] = row
-            }
             return result
         }
         var plan = reconcileItems(in: remote)
@@ -1677,6 +1670,13 @@ public struct BridgeStatus: Equatable, Sendable {
                 plan.deleteTodos.removeAll()
                 plan.deleteLists.removeAll()
             }
+        }
+        // Resolve explicit imports after Restore has finalized list membership.
+        // A completed reminder from before sharing is otherwise omitted as history.
+        for (key, identifier) in ids where shadow.separateImports?[identifier] != nil {
+            guard let row = apple.todos[key], row.externalID == shadow.separateImports?[identifier],
+                plan.target.todos[key] == nil, plan.target.lists[row.listId] != nil else { continue }
+            plan.target.todos[key] = row
         }
         plan.deleteTodos.formUnion(independentDeletes)
         plan.deleteLists.formUnion(independentLists)
@@ -1937,7 +1937,11 @@ public struct BridgeStatus: Equatable, Sendable {
         let healthy = deferredFields.isEmpty && retry.errors.isEmpty && pending == 0 && shadow.unlinking.isEmpty && held.isEmpty
         var committed = shadow
         committed.publication = nil
-        committed.separateImports = nil
+        // A rejected calendar deletion may still be restored on a later pass.
+        let deferredImports = shadow.separateImports?.filter { identifier, _ in
+            survivingLists.contains { contents[$0]?.rows[identifier] != nil }
+        }
+        committed.separateImports = deferredImports?.isEmpty == false ? deferredImports : nil
         let keepChoice = deferredFields.union(retry.ambiguous)
         committed.choiceHeads = shadow.choiceHeads?.filter { keepChoice.contains($0.key) }
         committed.awaitingChoice = shadow.awaitingChoice?.filter { keepChoice.contains($0.key) }

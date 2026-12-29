@@ -3936,7 +3936,8 @@ extension BridgeTests {
         #expect(fake.rows.map(\.item.title).sorted() == expected.sorted())
     }
 
-    @Test func separateImportRetriesAfterFailedPublication() async throws {
+    @Test(arguments: [false, true])
+    func separateImportRetriesAfterFailedPublication(restoreList: Bool) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let state = try await unprovenSurvivor(title: "Completed before sharing")
         state.fake.rows[0].item.completed = true
@@ -3952,12 +3953,25 @@ extension BridgeTests {
         await #expect(throws: CocoaError.self) { try await failing.pass() }
         #expect(try state.store.load().separateImports?["survivor"] == "shared")
         state.fake.rows[0].item.id = newID()
+        if restoreList {
+            let list = try #require(failing.documentList(for: "inbox"))
+            try state.document.edit { $0.unlink(list) }
+            for index in 0..<6 {
+                let other = TodoItem(title: "Other \(index)", listId: "inbox")
+                state.fake.rows.append(AppleItem(identifier: other.id, item: other))
+            }
+        }
         let resumed = try BridgeCoordinator(gateway: state.fake, document: state.document, store: state.store)
         try await resumed.pass()
+        if restoreList {
+            #expect(resumed.status.hasDeletionReview)
+            resumed.resolve(apply: false)
+            try await resumed.pass()
+        }
         try await resumed.pass()
         let todos = try state.document.snapshot().todos
         #expect(todos.values.filter { $0.completed }.count == 1)
-        #expect(todos.count == 3)
+        if !restoreList { #expect(todos.count == 3) }
         #expect(try state.store.load().separateImports == nil)
     }
 
