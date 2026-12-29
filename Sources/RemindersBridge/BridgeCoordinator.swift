@@ -1226,30 +1226,24 @@ public struct BridgeStatus: Equatable, Sendable {
                         ambiguous.formUnion(unmatched)
                         continue
                     }
-                    // Either reminder may be the one that was removed. Compare the
-                    // survivor with what each row last held, then by title alone.
-                    func owners(_ matches: (TodoItem) -> Bool) -> [String] {
-                        unmatched.filter { id in
-                            let known = id == synced ? base
-                                : shadow.appleJournal?[id] ?? shadow.journal?[id] ?? remote.todos[id]
-                            return known.map(matches) == true
-                        }
+                    // Either reminder may be the one that was removed. A match can
+                    // delete or overwrite a row, so it needs every field to agree.
+                    let matching = unmatched.filter { id in
+                        let known = id == synced ? base
+                            : shadow.appleJournal?[id] ?? shadow.journal?[id] ?? remote.todos[id]
+                        return known?.sameFields(as: item) == true
                     }
-                    var matching = owners { $0.sameFields(as: item) }
-                    if matching.isEmpty { matching = owners { $0.title == item.title } }
                     if matching.count == 1 {
                         key = matching.first
                     } else if remote.todos[synced] != nil {
                         // Without proof, matching the synced row removes nothing.
                         // A kept row is saved again below.
                         key = synced
-                    } else if kept.count == 1 {
-                        // The synced row was deleted. Matching it would delete a
-                        // reminder that the kept row may own.
-                        key = kept.first
                     } else {
-                        ambiguous.formUnion(unmatched)
-                        continue
+                        // The synced row was deleted. An identical kept row can take
+                        // the reminder. Otherwise import it as a new row, so neither
+                        // the deletion nor the kept row can replace its content.
+                        key = matching.first { $0 != synced }
                     }
                 }
             }
