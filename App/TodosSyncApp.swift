@@ -417,6 +417,12 @@ private struct MenuContent: View {
                 case .resolveRecovery(let review, let useApple):
                     guard await self?.controller?.finishPendingEdits(in: review.document.listId) != false else { return }
                     bridge.resolveRecovery(review, useApple: useApple)
+                case .resolveOwnership(let review, let owner):
+                    // The choice is for the todos as shown. Save edits in progress first.
+                    for list in Set(review.candidates.map(\.listId)) {
+                        guard await self?.controller?.finishPendingEdits(in: list) != false else { return }
+                    }
+                    bridge.resolveOwnership(review, owner: owner)
                 case .discardAndUnlink(let review):
                     guard let list = bridge.documentList(for: review.calendar.id),
                         await self?.controller?.finishPendingEdits(in: list) != false else { return }

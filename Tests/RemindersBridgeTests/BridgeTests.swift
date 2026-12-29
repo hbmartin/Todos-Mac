@@ -3626,14 +3626,22 @@ extension BridgeTests {
         #expect(try document.snapshot().todos.keys.sorted() == [kept.id])
     }
 
-    // The reminder that is left was edited in Reminders, so it could belong to
-    // either row. Even a matching title proves nothing, and nothing may be lost.
-    @Test(arguments: [false, true], ["Book hotel", "Confirm parking"])
-    func partialMatchLosesNothing(deleted: Bool, title: String) async throws {
-        defer { try? FileManager.default.removeItem(at: file) }
+    private struct Unproven {
+        let fake: Fake
+        let document: TodoDocument
+        let store: ShadowStore
+        let bridge: BridgeCoordinator
+        let synced: String
+        let kept: TodoItem
+    }
+
+    // One reminder is left for a synced row and a kept row. It was edited in
+    // Reminders, so it could belong to either. Even a matching title proves nothing.
+    private func unprovenSurvivor(title: String, deleted: Bool = false) async throws -> Unproven {
         let fake = Fake()
         let document = try TodoDocument()
-        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: .init(url: file))
+        let store = ShadowStore(url: file)
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
         var synced = TodoItem(title: "Book hotel", listId: "inbox")
         synced.notes = "Reservation"
         synced.externalID = "shared"
@@ -3651,26 +3659,459 @@ extension BridgeTests {
         }
         bridge.shadow.keptMoves = [kept.id]
         bridge.shadow.journal = [kept.id: kept]
-        // EventKit rows get a new ID on every fetch.
         var survivor = TodoItem(title: title, listId: "inbox", now: Date().addingTimeInterval(60))
         survivor.notes = "Added in Reminders"
         survivor.externalID = synced.externalID
         fake.rows = [AppleItem(identifier: "survivor", item: survivor)]
+        return Unproven(fake: fake, document: document, store: store, bridge: bridge, synced: id, kept: kept)
+    }
+
+    // The synced row was deleted, so keeping the reminder as its own row
+    // removes nothing. Neither the deletion nor the kept row may replace it.
+    @Test(arguments: ["Book hotel", "Confirm parking"])
+    func unprovenReminderOfDeletedRowStaysSeparate(title: String) async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let state = try await unprovenSurvivor(title: title, deleted: true)
+        for _ in 0..<2 {
+            try await state.bridge.pass()
+            #expect(state.bridge.status.healthy)
+            #expect(state.bridge.status.ownershipReview == nil)
+            let todos = try state.document.snapshot().todos
+            #expect(todos.count == 2)
+            #expect(todos[state.kept.id]?.title == "Confirm parking")
+            #expect(todos[state.kept.id]?.notes == "Parking")
+            let other = try #require(todos.values.first { $0.id != state.kept.id })
+            #expect(other.id != state.synced)
+            #expect(other.title == title)
+            #expect(other.notes == "Added in Reminders")
+            #expect(state.fake.rows.count == 2)
+            #expect(state.fake.rows.first { $0.identifier == "survivor" }?.item.notes == "Added in Reminders")
+            #expect(Set(state.fake.rows.map(\.item.notes)) == ["Added in Reminders", "Parking"])
+        }
+    }
+
+    // While the synced row still exists, a guess would overwrite one row or
+    // remove the other. Nothing is written until the user says whose it is.
+    @Test(arguments: ["Book hotel", "Confirm parking"])
+    func unprovenReminderWaitsForOwner(title: String) async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let state = try await unprovenSurvivor(title: title)
+        var bridge = state.bridge
+        var shown: OwnershipReview?
+        for restart in [false, false, true] {
+            if restart { bridge = try BridgeCoordinator(gateway: state.fake, document: state.document, store: state.store) }
+            // EventKit rows get a new ID on every fetch.
+            state.fake.rows[0].item.id = newID()
+            try await bridge.pass()
+            #expect(!bridge.status.healthy)
+            #expect(bridge.status.error == nil)
+            #expect(bridge.status.pendingWrites == 0)
+            let review = try #require(bridge.status.ownershipReview)
+            if let shown { #expect(review == shown) }
+            shown = review
+            #expect(review.reminder.title == title)
+            #expect(review.reminder.notes == "Added in Reminders")
+            #expect(Set(review.candidates.map(\.id)) == [state.synced, state.kept.id])
+            let todos = try state.document.snapshot().todos
+            #expect(todos.count == 2)
+            #expect(todos[state.synced]?.title == "Book hotel")
+            #expect(todos[state.synced]?.notes == "Reservation")
+            #expect(todos[state.synced]?.priority == .high)
+            #expect(todos[state.kept.id]?.title == "Confirm parking")
+            #expect(todos[state.kept.id]?.notes == "Parking")
+            #expect(state.fake.rows.map(\.identifier) == ["survivor"])
+            #expect(state.fake.rows.first?.item.title == title)
+            #expect(state.fake.rows.first?.item.notes == "Added in Reminders")
+            #expect(bridge.shadow.snapshot.todos[state.synced]?.notes == "Reservation")
+            #expect(bridge.shadow.keptMoves == [state.kept.id])
+        }
+    }
+
+    // A choice isn't proof that another reminder was deleted on purpose. The
+    // todos that aren't chosen stay, and are saved to Reminders again.
+    @Test(arguments: ["synced", "kept", "separate"], [false, true])
+    func chosenOwnerTakesReminderAndNothingIsLost(owner: String, restart: Bool) async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let state = try await unprovenSurvivor(title: "Book a hotel room")
+        var bridge = state.bridge
+        try await bridge.pass()
+        if restart {
+            bridge = try BridgeCoordinator(gateway: state.fake, document: state.document, store: state.store)
+            try await bridge.pass()
+        }
+        let review = try #require(bridge.status.ownershipReview)
+        let chosen: String? = owner == "synced" ? state.synced : owner == "kept" ? state.kept.id : nil
+        bridge.resolveOwnership(review, owner: chosen)
         for _ in 0..<2 {
             try await bridge.pass()
             #expect(bridge.status.healthy)
-            let todos = try document.snapshot().todos
+            #expect(bridge.status.error == nil)
+            #expect(bridge.status.ownershipReview == nil)
+            #expect(bridge.shadow.keptMoves == nil)
+            let todos = try state.document.snapshot().todos
+            let synced = try #require(todos[state.synced])
+            let kept = try #require(todos[state.kept.id])
+            #expect(todos.count == (chosen == nil ? 3 : 2))
+            #expect(state.fake.rows.count == todos.count)
+            #expect(synced.priority == .high)
+            let survivor = try #require(state.fake.rows.first { $0.identifier == "survivor" }).item
+            #expect(survivor.title == "Book a hotel room")
+            #expect(survivor.notes == "Added in Reminders")
+            let saved = state.fake.rows.filter { $0.identifier != "survivor" }.map(\.item)
+            if chosen == state.synced {
+                // The reminder's edits reach the fields the todo left unchanged.
+                #expect(bridge.shadow.identifiers[state.synced] == "survivor")
+                #expect(synced.title == "Book a hotel room")
+                #expect(synced.notes == "Added in Reminders")
+                #expect(survivor.priority == .high)
+            } else {
+                #expect(synced.title == "Book hotel")
+                #expect(synced.notes == "Reservation")
+                #expect(saved.contains { $0.title == "Book hotel" && $0.notes == "Reservation" && $0.priority == .high })
+            }
+            if chosen == state.kept.id {
+                #expect(bridge.shadow.identifiers[state.kept.id] == "survivor")
+                #expect(kept.title == "Book a hotel room")
+                #expect(kept.notes == "Added in Reminders")
+            } else {
+                #expect(kept.title == "Confirm parking")
+                #expect(kept.notes == "Parking")
+                #expect(saved.contains { $0.title == "Confirm parking" && $0.notes == "Parking" })
+            }
+            if chosen == nil {
+                let separate = try #require(todos.values.first { $0.id != state.synced && $0.id != state.kept.id })
+                #expect(separate.title == "Book a hotel room")
+                #expect(separate.notes == "Added in Reminders")
+                #expect(bridge.shadow.identifiers[separate.id] == "survivor")
+            }
+        }
+    }
+
+    // The app can stop after the choice is saved and before the other rows
+    // are written. Their missing reminders must not turn into deletions.
+    @Test(arguments: ["synced", "kept", "separate"])
+    func interruptedOwnerChoiceLosesNothing(owner: String) async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let state = try await unprovenSurvivor(title: "Book a hotel room")
+        try await state.bridge.pass()
+        let review = try #require(state.bridge.status.ownershipReview)
+        let chosen: String? = owner == "synced" ? state.synced : owner == "kept" ? state.kept.id : nil
+        state.bridge.resolveOwnership(review, owner: chosen)
+        state.fake.crash = true
+        await #expect(throws: BridgeError.self) { try await state.bridge.pass() }
+        state.fake.crash = false
+        let bridge = try BridgeCoordinator(gateway: state.fake, document: state.document, store: state.store)
+        for _ in 0..<2 {
+            try await bridge.pass()
+            #expect(bridge.status.ownershipReview == nil)
+            let todos = try state.document.snapshot().todos
+            #expect(todos[state.synced] != nil)
+            #expect(todos[state.kept.id] != nil)
+            let notes = Set(state.fake.rows.map(\.item.notes))
+            #expect(notes.contains("Added in Reminders"))
+            #expect(chosen == state.synced || notes.contains("Reservation"))
+            #expect(chosen == state.kept.id || notes.contains("Parking"))
+            #expect(Set(todos.values.map(\.notes)) == notes)
+        }
+    }
+
+    // Another review can stop the pass right after the choice. The choice is
+    // saved by then, so a restart neither asks again nor forgets the owner,
+    // even while a third todo with the same external ID keeps its reminder.
+    @Test func ownerChoiceSurvivesRestartBehindDeletionReview() async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        let document = try TodoDocument()
+        let store = ShadowStore(url: file)
+        var bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        var synced = TodoItem(title: "Synced", listId: "inbox")
+        synced.externalID = "shared"
+        var sibling = TodoItem(title: "Sibling", listId: "inbox")
+        sibling.externalID = "shared"
+        let others = (0..<6).map { TodoItem(title: "Other \($0)", listId: "inbox") }
+        fake.rows = ([synced, sibling] + others).map { AppleItem(identifier: $0.id, item: $0) }
+        bridge.toggles["inbox"] = true
+        try await bridge.pass()
+        let inbox = try #require(bridge.documentList(for: "inbox"))
+        var kept = TodoItem(title: "Kept", listId: inbox)
+        kept.externalID = "shared"
+        try document.edit { $0.todos[kept.id] = kept }
+        bridge.shadow.keptMoves = [kept.id]
+        bridge.shadow.journal = [kept.id: kept]
+        var survivor = TodoItem(title: "Edited in Reminders", listId: "inbox")
+        survivor.externalID = "shared"
+        fake.rows.removeAll { $0.identifier == synced.id }
+        fake.rows.append(AppleItem(identifier: "survivor", item: survivor))
+        try await bridge.pass()
+        let review = try #require(bridge.status.ownershipReview)
+        #expect(review.candidates.map(\.title) == ["Kept", "Synced"])
+        bridge.resolveOwnership(review, owner: kept.id)
+        try document.edit { for other in others { $0.todos[other.id] = nil } }
+        try await bridge.pass()
+        #expect(bridge.status.hasDeletionReview)
+        #expect(fake.rows.count == 8)
+        bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        try await bridge.pass()
+        #expect(bridge.status.hasDeletionReview)
+        #expect(bridge.status.ownershipReview == nil)
+        bridge.resolve(apply: true)
+        try await bridge.pass()
+        #expect(bridge.status.healthy)
+        #expect(bridge.shadow.identifiers[kept.id] == "survivor")
+        #expect(Set(try document.snapshot().todos.values.map(\.title)) == ["Edited in Reminders", "Sibling", "Synced"])
+        #expect(Set(fake.rows.map(\.item.title)) == ["Edited in Reminders", "Sibling", "Synced"])
+        #expect(fake.rows.count == 3)
+    }
+
+    // The review describes the reminder that the user saw. A choice made for
+    // an older state, or for a todo that isn't a candidate, changes nothing.
+    @Test func staleOwnerChoiceIsIgnored() async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let state = try await unprovenSurvivor(title: "Book a hotel room")
+        try await state.bridge.pass()
+        let review = try #require(state.bridge.status.ownershipReview)
+        state.fake.rows[0].item.notes = "Changed again"
+        state.bridge.resolveOwnership(review, owner: state.kept.id)
+        try await state.bridge.pass()
+        let fresh = try #require(state.bridge.status.ownershipReview)
+        #expect(fresh != review)
+        #expect(fresh.reminder.notes == "Changed again")
+        state.bridge.resolveOwnership(fresh, owner: "not a candidate")
+        try await state.bridge.pass()
+        #expect(state.bridge.status.ownershipReview == fresh)
+        // The ignored choice must not apply once the reminder looks the same again.
+        state.fake.rows[0].item.notes = "Added in Reminders"
+        try await state.bridge.pass()
+        #expect(state.bridge.status.ownershipReview == review)
+        #expect(state.fake.rows.map(\.identifier) == ["survivor"])
+        let todos = try state.document.snapshot().todos
+        #expect(todos[state.synced]?.notes == "Reservation")
+        #expect(todos[state.kept.id]?.notes == "Parking")
+        #expect(todos.count == 2)
+    }
+
+    // Deleting the synced row during the review leaves no row that a guess
+    // could remove. The reminder then stays as its own row without a choice.
+    @Test func deletionDuringOwnerReviewEndsIt() async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let state = try await unprovenSurvivor(title: "Book a hotel room")
+        try await state.bridge.pass()
+        #expect(state.bridge.status.ownershipReview != nil)
+        try state.document.edit { $0.todos[state.synced] = nil }
+        try await state.bridge.pass()
+        #expect(state.bridge.status.healthy)
+        #expect(state.bridge.status.ownershipReview == nil)
+        let todos = try state.document.snapshot().todos
+        #expect(Set(todos.values.map(\.title)) == ["Book a hotel room", "Confirm parking"])
+        #expect(Set(state.fake.rows.map(\.item.title)) == ["Book a hotel room", "Confirm parking"])
+        #expect(todos[state.kept.id]?.notes == "Parking")
+    }
+
+    // Deleting a calendar deletes the reminder under review with it. A todo
+    // that was moved out of the list could still own that reminder, so the
+    // deletion waits for the choice.
+    @Test(arguments: ["synced", "kept", "separate"])
+    func listDeletionWaitsForOwner(owner: String) async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let state = try await unprovenSurvivor(title: "Book a hotel room")
+        state.fake.lists.append(AppleList(id: "home", name: "Home"))
+        state.bridge.toggles["home"] = true
+        try await state.bridge.pass()
+        #expect(state.bridge.status.ownershipReview != nil)
+        let inbox = try #require(state.bridge.documentList(for: "inbox"))
+        let home = try #require(state.bridge.documentList(for: "home"))
+        try state.document.edit {
+            $0.todos[state.synced]?.listId = home
+            $0.todos[state.kept.id]?.listId = home
+            $0.lists[inbox] = nil
+        }
+        var bridge = state.bridge
+        for restart in [false, false, true] {
+            if restart { bridge = try BridgeCoordinator(gateway: state.fake, document: state.document, store: state.store) }
+            try await bridge.pass()
+            #expect(!bridge.status.healthy)
+            #expect(!bridge.status.hasDeletionReview)
+            #expect(state.fake.calendarDeleteAttempts == 0)
+            #expect(state.fake.lists.map(\.id) == ["inbox", "home"])
+            #expect(state.fake.rows.map(\.identifier) == ["survivor"])
+            #expect(state.fake.rows.first?.item.notes == "Added in Reminders")
+            #expect(try state.document.snapshot().todos.count == 2)
+        }
+        let review = try #require(bridge.status.ownershipReview)
+        #expect(Set(review.candidates.map(\.id)) == [state.synced, state.kept.id])
+        let chosen: String? = owner == "synced" ? state.synced : owner == "kept" ? state.kept.id : nil
+        bridge.resolveOwnership(review, owner: chosen)
+        for _ in 0..<2 {
+            try await bridge.pass()
+            #expect(bridge.status.healthy)
+            #expect(bridge.status.ownershipReview == nil)
+            #expect(state.fake.lists.map(\.id) == ["home"])
+            let todos = try state.document.snapshot().todos
             #expect(todos.count == 2)
-            #expect(todos[kept.id]?.title == "Confirm parking")
-            #expect(todos[kept.id]?.notes == "Parking")
-            let other = try #require(todos.values.first { $0.id != kept.id })
-            #expect(other.title == title)
-            #expect(other.notes == "Added in Reminders")
-            #expect((other.id == id) == !deleted)
-            #expect(other.priority == (deleted ? .none : .high))
-            #expect(fake.rows.count == 2)
-            #expect(fake.rows.first { $0.identifier == "survivor" }?.item.notes == "Added in Reminders")
-            #expect(Set(fake.rows.map(\.item.notes)) == ["Added in Reminders", "Parking"])
+            #expect(todos.values.allSatisfy { $0.listId == home })
+            #expect(state.fake.rows.count == 2)
+            #expect(state.fake.rows.allSatisfy { $0.item.listId == "home" })
+            #expect(Set(state.fake.rows.map(\.item.notes)) == Set(todos.values.map(\.notes)))
+            let synced = try #require(todos[state.synced])
+            let kept = try #require(todos[state.kept.id])
+            // The owner's reminder moves with it. A reminder that belongs to
+            // neither todo goes with the list that the user deleted.
+            #expect(synced.notes == (chosen == state.synced ? "Added in Reminders" : "Reservation"))
+            #expect(kept.notes == (chosen == state.kept.id ? "Added in Reminders" : "Parking"))
+            #expect((state.fake.rows.first { $0.identifier == "survivor" } != nil) == (chosen != nil))
+        }
+    }
+
+    // A reminder completed before its list was shared is history, which isn't
+    // imported. The user's choice to keep it as a todo overrides that.
+    @Test(arguments: [false, true])
+    func separateChoiceImportsCompletedHistory(reviewed: Bool) async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let state = try await unprovenSurvivor(title: "Book a hotel room", deleted: !reviewed)
+        state.fake.rows[0].item.completed = true
+        state.fake.rows[0].item.completedAt = Date(timeIntervalSinceNow: -7200)
+        state.fake.rows[0].item.updatedAt = Date(timeIntervalSinceNow: -3600)
+        try await state.bridge.pass()
+        if reviewed {
+            let review = try #require(state.bridge.status.ownershipReview)
+            #expect(review.reminder.completed)
+            state.bridge.resolveOwnership(review, owner: nil)
+        }
+        for _ in 0..<2 {
+            try await state.bridge.pass()
+            #expect(state.bridge.status.healthy)
+            #expect(state.bridge.status.ownershipReview == nil)
+            let todos = try state.document.snapshot().todos
+            let imported = todos.values.filter { $0.title == "Book a hotel room" && $0.completed }
+            #expect(imported.count == (reviewed ? 1 : 0))
+            #expect(todos.count == (reviewed ? 3 : 1))
+            #expect(state.fake.rows.contains { $0.identifier == "survivor" && $0.item.notes == "Added in Reminders" })
+            #expect(state.fake.rows.count == (reviewed ? 3 : 2))
+        }
+    }
+
+    @Test func ownerReviewTellsSimilarTodosApart() {
+        var first = TodoItem(title: "Pay invoice", listId: "inbox")
+        var second = first
+        first.due = DueDate(rawValue: "2026-05-01")
+        second.notes = "Acme\nNet 30"
+        second.priority = .high
+        second.completed = true
+        #expect(OwnershipReview.summary(of: first) == "Pay invoice · Due 2026-05-01")
+        #expect(OwnershipReview.summary(of: first, list: "Home") == "Pay invoice · In Home · Due 2026-05-01")
+        #expect(OwnershipReview.summary(of: second) == "Pay invoice · High priority · Completed · Acme Net 30")
+        #expect(OwnershipReview.summary(of: TodoItem(title: "", listId: "inbox")) == "Untitled")
+    }
+
+    // Two synced rows can also share the reminder that is left. The one that
+    // isn't chosen must not be removed as if its reminder had been deleted.
+    @Test func ownerReviewCoversEverySyncedCandidate() async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        let document = try TodoDocument()
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: .init(url: file))
+        var first = TodoItem(title: "First", listId: "inbox")
+        first.externalID = "shared"
+        var second = TodoItem(title: "Second", listId: "inbox")
+        second.externalID = "shared"
+        fake.rows = [AppleItem(identifier: "one", item: first), AppleItem(identifier: "two", item: second)]
+        bridge.toggles["inbox"] = true
+        try await bridge.pass()
+        #expect(try document.snapshot().todos.count == 2)
+        let inbox = try #require(bridge.documentList(for: "inbox"))
+        var kept = TodoItem(title: "Kept", listId: inbox)
+        kept.externalID = "shared"
+        try document.edit { $0.todos[kept.id] = kept }
+        bridge.shadow.keptMoves = [kept.id]
+        var survivor = TodoItem(title: "Edited in Reminders", listId: "inbox")
+        survivor.externalID = "shared"
+        fake.rows = [AppleItem(identifier: "survivor", item: survivor)]
+        try await bridge.pass()
+        let review = try #require(bridge.status.ownershipReview)
+        #expect(review.candidates.map(\.title) == ["First", "Kept", "Second"])
+        #expect(try document.snapshot().todos.count == 3)
+        #expect(fake.rows.count == 1)
+        bridge.resolveOwnership(review, owner: first.id)
+        try await bridge.pass()
+        #expect(bridge.status.healthy)
+        #expect(Set(try document.snapshot().todos.values.map(\.title)) == ["Edited in Reminders", "Kept", "Second"])
+        #expect(Set(fake.rows.map(\.item.title)) == ["Edited in Reminders", "Kept", "Second"])
+        #expect(bridge.shadow.identifiers[first.id] == "survivor")
+    }
+
+    // Discard leaves the journal naming the list that the kept row left. The
+    // reminder still proves itself by its content and by where the row is now.
+    @Test(arguments: [false, true]) func keptRowMatchesFromItsCurrentList(elsewhere: Bool) async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        fake.lists.append(AppleList(id: "work", name: "Work"))
+        let document = try TodoDocument()
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: .init(url: file))
+        var synced = TodoItem(title: "Synced", listId: "inbox")
+        synced.externalID = "shared"
+        fake.rows = [AppleItem(identifier: "old", item: synced)]
+        bridge.toggles = ["inbox": true, "work": true]
+        try await bridge.pass()
+        let id = try #require(try document.snapshot().todos.keys.first)
+        let inbox = try #require(bridge.documentList(for: "inbox"))
+        var kept = TodoItem(title: "Kept", listId: inbox)
+        kept.notes = "Moved before the source list was disconnected"
+        kept.externalID = synced.externalID
+        try document.edit { $0.todos[kept.id] = kept }
+        var saved = kept
+        saved.listId = newID()
+        bridge.shadow.keptMoves = [kept.id]
+        bridge.shadow.journal = [kept.id: saved]
+        bridge.shadow.appleJournal = [kept.id: saved]
+        var survivor = kept
+        survivor.id = newID()
+        survivor.listId = elsewhere ? "work" : "inbox"
+        fake.rows = [AppleItem(identifier: "survivor", item: survivor)]
+        try await bridge.pass()
+        #expect(fake.rows.map(\.identifier) == ["survivor"])
+        if elsewhere {
+            // A reminder in another list is no proof for either row.
+            #expect(bridge.status.ownershipReview?.candidates.count == 2)
+            #expect(try document.snapshot().todos.count == 2)
+        } else {
+            #expect(bridge.status.healthy)
+            #expect(bridge.status.ownershipReview == nil)
+            #expect(try document.snapshot().todos.keys.sorted() == [kept.id])
+            #expect(bridge.shadow.identifiers[kept.id] == "survivor")
+            #expect(try document.snapshot().todos[kept.id]?.listId == inbox)
+            #expect(id != kept.id)
+        }
+    }
+
+    // An automatic decision needs proof. It never gives the reminder to a
+    // todo with different fields, and never passes over a synced todo that
+    // matches, because that todo would be removed with its reminder missing.
+    @Test func survivorOwnerNeverGuesses() {
+        var shapes: [[SurvivorOwner.Candidate]] = [[]]
+        for _ in 0..<3 {
+            shapes += shapes.filter { $0.count == shapes.last?.count }.flatMap { shape in
+                (0..<8).map { bits in
+                    shape + [SurvivorOwner.Candidate(id: "todo-\(shape.count)", synced: bits & 1 != 0,
+                        present: bits & 2 != 0, matches: bits & 4 != 0)]
+                }
+            }
+        }
+        #expect(shapes.count == 1 + 8 + 64 + 512)
+        for shape in shapes {
+            let decision = SurvivorOwner.decide(shape)
+            #expect(SurvivorOwner.decide(shape.reversed()) == decision)
+            let exact = shape.filter(\.matches)
+            let atRisk = shape.filter { $0.synced && $0.present }
+            if exact.count == 1 { #expect(decision == .todo(exact[0].id)) }
+            switch decision {
+            case .todo(let owner):
+                #expect(exact.contains { $0.id == owner })
+                #expect(atRisk.allSatisfy { $0.id == owner || !$0.matches })
+            case .separate:
+                #expect(exact.isEmpty && atRisk.isEmpty)
+            case .review:
+                #expect(!atRisk.isEmpty && exact.count != 1)
+            }
         }
     }
 
@@ -3700,6 +4141,80 @@ extension BridgeTests {
         #expect(bridge.status.healthy)
         #expect(fake.rows.map(\.identifier) == ["survivor"])
         #expect(try document.snapshot().todos.keys.sorted() == [kept.id])
+    }
+
+    // A todo deleted while its duplicates were held is still the one the last
+    // reminder belongs to. The kept row must not take that reminder's content.
+    @Test func deletionDuringDuplicateHoldStillReachesReminders() async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        let document = try TodoDocument()
+        let store = ShadowStore(url: file)
+        var synced = TodoItem(title: "Synced", listId: "inbox")
+        synced.externalID = "shared"
+        fake.rows = [AppleItem(identifier: "old", item: synced)]
+        var bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        bridge.toggles["inbox"] = true
+        try await bridge.pass()
+        let id = try #require(try document.snapshot().todos.keys.first)
+        let inbox = try #require(bridge.documentList(for: "inbox"))
+        var kept = TodoItem(title: "Kept", listId: inbox)
+        kept.notes = "Only in Riso"
+        kept.externalID = synced.externalID
+        try document.edit { $0.todos[kept.id] = kept }
+        bridge.shadow.keptMoves = [kept.id]
+        bridge.shadow.journal = [kept.id: kept]
+        fake.rows = ["changed", "copy"].map { AppleItem(identifier: $0, item: synced) }
+        try await bridge.pass()
+        #expect(!bridge.status.healthy)
+        try document.edit { $0.todos[id] = nil }
+        try await bridge.pass()
+        #expect(!bridge.status.healthy)
+        #expect(fake.rows.count == 2)
+        bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        fake.rows.removeLast()
+        try await bridge.pass()
+        #expect(bridge.status.healthy)
+        let todos = try document.snapshot().todos
+        #expect(todos.keys.sorted() == [kept.id])
+        #expect(todos[kept.id]?.title == "Kept")
+        #expect(todos[kept.id]?.notes == "Only in Riso")
+        #expect(fake.rows.map(\.item.title) == ["Kept"])
+        #expect(!fake.rows.contains { $0.identifier == "changed" })
+    }
+
+    // With one reminder left there are no duplicates to resolve in Reminders.
+    // Rows that were never synced can't be deleted by keeping it separate.
+    @Test(arguments: [false, true]) func singleReminderDoesNotHoldKeptRows(matching: Bool) async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        let document = try TodoDocument()
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: .init(url: file))
+        bridge.toggles["inbox"] = true
+        try await bridge.pass()
+        let inbox = try #require(bridge.documentList(for: "inbox"))
+        var first = TodoItem(title: "First", listId: inbox)
+        first.externalID = "shared"
+        var second = TodoItem(title: "Second", listId: inbox)
+        second.externalID = "shared"
+        try document.edit {
+            $0.todos[first.id] = first
+            $0.todos[second.id] = second
+        }
+        bridge.shadow.keptMoves = [first.id, second.id]
+        bridge.shadow.journal = [first.id: first, second.id: second]
+        var survivor = TodoItem(title: matching ? "First" : "Edited in Reminders", listId: "inbox")
+        survivor.externalID = "shared"
+        fake.rows = [AppleItem(identifier: "survivor", item: survivor)]
+        try await bridge.pass()
+        #expect(bridge.status.healthy)
+        #expect(bridge.status.error == nil)
+        #expect(bridge.shadow.keptMoves == nil)
+        let todos = try document.snapshot().todos
+        #expect(Set(todos.values.map(\.title)) == (matching ? ["First", "Second"] : ["First", "Second", "Edited in Reminders"]))
+        #expect(Set(fake.rows.map(\.item.title)) == Set(todos.values.map(\.title)))
+        #expect(fake.rows.count == todos.count)
+        #expect(bridge.shadow.identifiers[first.id] == (matching ? "survivor" : fake.rows.first { $0.item.title == "First" }?.identifier))
     }
 
     @Test func discardKeepsRelinkedRowsMissingFromUnavailableSource() async throws {
