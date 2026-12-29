@@ -1227,7 +1227,7 @@ public struct BridgeStatus: Equatable, Sendable {
                         continue
                     }
                     // Either reminder may be the one that was removed. A match can
-                    // delete the other row, so it needs every field to agree.
+                    // delete or overwrite a row, so it needs every field to agree.
                     let matching = unmatched.filter { id in
                         let known = id == synced ? base
                             : shadow.appleJournal?[id] ?? shadow.journal?[id] ?? remote.todos[id]
@@ -1239,13 +1239,11 @@ public struct BridgeStatus: Equatable, Sendable {
                         // Without proof, matching the synced row removes nothing.
                         // A kept row is saved again below.
                         key = synced
-                    } else if kept.count == 1 {
-                        // The synced row was deleted. Matching it would delete a
-                        // reminder that the kept row may own.
-                        key = kept.first
                     } else {
-                        ambiguous.formUnion(unmatched)
-                        continue
+                        // The synced row was deleted. An identical kept row can take
+                        // the reminder. Otherwise import it as a new row, so neither
+                        // the deletion nor the kept row can replace its content.
+                        key = matching.first { $0 != synced }
                     }
                 }
             }

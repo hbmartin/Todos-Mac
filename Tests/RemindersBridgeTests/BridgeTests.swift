@@ -3626,9 +3626,10 @@ extension BridgeTests {
         #expect(try document.snapshot().todos.keys.sorted() == [kept.id])
     }
 
-    // The reminder that is left has the kept title but also an edit made in
-    // Reminders, so it could be either one. Nothing may be lost.
-    @Test(arguments: [false, true]) func partialMatchRemovesNothing(deleted: Bool) async throws {
+    // The reminder that is left was edited in Reminders, so it could belong to
+    // either row. Even a matching title proves nothing, and nothing may be lost.
+    @Test(arguments: [false, true], ["Book hotel", "Confirm parking"])
+    func partialMatchLosesNothing(deleted: Bool, title: String) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
         let document = try TodoDocument()
@@ -3641,7 +3642,7 @@ extension BridgeTests {
         try await bridge.pass()
         let id = try #require(try document.snapshot().todos.keys.first)
         let inbox = try #require(bridge.documentList(for: "inbox"))
-        var kept = TodoItem(title: "Confirm hotel", listId: inbox)
+        var kept = TodoItem(title: "Confirm parking", listId: inbox)
         kept.notes = "Parking"
         kept.externalID = synced.externalID
         try document.edit {
@@ -3650,34 +3651,32 @@ extension BridgeTests {
         }
         bridge.shadow.keptMoves = [kept.id]
         bridge.shadow.journal = [kept.id: kept]
-        var survivor = synced
-        survivor.title = kept.title
-        survivor.updatedAt = Date().addingTimeInterval(60)
-        if deleted { survivor.notes = "Added in Reminders" }
+        // EventKit rows get a new ID on every fetch.
+        var survivor = TodoItem(title: title, listId: "inbox", now: Date().addingTimeInterval(60))
+        survivor.notes = "Added in Reminders"
+        survivor.externalID = synced.externalID
         fake.rows = [AppleItem(identifier: "survivor", item: survivor)]
-        try await bridge.pass()
-        #expect(bridge.status.healthy)
-        let todos = try document.snapshot().todos
-        let row = try #require(fake.rows.first { $0.identifier == "survivor" })
-        if deleted {
-            #expect(fake.rows.count == 1)
-            #expect(todos.keys.sorted() == [kept.id])
-            #expect(todos[kept.id]?.notes == "Added in Reminders")
-            #expect(row.item.notes == "Added in Reminders")
-        } else {
-            #expect(todos[id]?.title == "Confirm hotel")
-            #expect(todos[id]?.notes == "Reservation")
-            #expect(todos[id]?.priority == .high)
-            #expect(row.item.priority == .high)
+        for _ in 0..<2 {
+            try await bridge.pass()
+            #expect(bridge.status.healthy)
+            let todos = try document.snapshot().todos
+            #expect(todos.count == 2)
+            #expect(todos[kept.id]?.title == "Confirm parking")
             #expect(todos[kept.id]?.notes == "Parking")
-            #expect(Set(fake.rows.map(\.item.notes)) == ["Reservation", "Parking"])
+            let other = try #require(todos.values.first { $0.id != kept.id })
+            #expect(other.title == title)
+            #expect(other.notes == "Added in Reminders")
+            #expect((other.id == id) == !deleted)
+            #expect(other.priority == (deleted ? .none : .high))
+            #expect(fake.rows.count == 2)
+            #expect(fake.rows.first { $0.identifier == "survivor" }?.item.notes == "Added in Reminders")
+            #expect(Set(fake.rows.map(\.item.notes)) == ["Added in Reminders", "Parking"])
         }
     }
 
-    // Neither row matches the reminder that is left, or both do. A deletion of
-    // one must not remove a reminder that the other may still need.
-    @Test(arguments: ["Same", "Renamed in Reminders"])
-    func deletedCandidateDoesNotClaimUnprovenReminder(title: String) async throws {
+    // Identical rows don't show whose reminder is left. Deleting one todo must
+    // not remove the reminder that the other still needs.
+    @Test func deletedCandidateDoesNotClaimIdenticalReminder() async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
         let document = try TodoDocument()
@@ -3696,16 +3695,11 @@ extension BridgeTests {
             $0.todos[id] = nil
         }
         bridge.shadow.keptMoves = [kept.id]
-        bridge.shadow.journal = [kept.id: kept]
-        synced.title = title
-        synced.updatedAt = Date().addingTimeInterval(60)
         fake.rows = [AppleItem(identifier: "survivor", item: synced)]
         try await bridge.pass()
         #expect(bridge.status.healthy)
         #expect(fake.rows.map(\.identifier) == ["survivor"])
-        #expect(fake.rows.first?.item.title == title)
         #expect(try document.snapshot().todos.keys.sorted() == [kept.id])
-        #expect(try document.snapshot().todos[kept.id]?.title == title)
     }
 
     @Test func discardKeepsRelinkedRowsMissingFromUnavailableSource() async throws {
