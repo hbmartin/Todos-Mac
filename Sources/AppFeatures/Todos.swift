@@ -26,6 +26,8 @@ public enum BridgeCommand: Sendable {
     case resolve(Bool, revision: UInt64)
     case discardAndUnlink(UnlinkReview)
     case resolveRecovery(RecoveryReview, Set<RecoveryReview.Field>)
+    /// The todo that owns the reviewed reminder, or nil to keep it as a separate todo.
+    case resolveOwnership(OwnershipReview, String?)
 }
 public typealias BridgeClient = @MainActor @Sendable (BridgeCommand) async throws -> Void
 public enum LANCommand: Sendable {
@@ -77,6 +79,7 @@ struct Todos {
                 "Last successful Reminders sync " + (bridge.lastSync?.ISO8601Format() ?? "never"),
                 "Pending Apple writes " + (bridge.pendingWrites.map(String.init) ?? "unknown"),
                 bridge.hasDeletionReview ? "Deletion review pending" : nil,
+                bridge.ownershipReview == nil ? nil : "Reminder owner review pending",
                 bridge.error == nil ? nil : "Reminders error",
                 error == nil && (adding || failedAdd == nil) ? nil : "Action failed",
                 bridge.fallbackReason,

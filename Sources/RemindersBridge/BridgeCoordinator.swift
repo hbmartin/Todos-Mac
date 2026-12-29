@@ -294,6 +294,7 @@ public struct BridgeStatus: Equatable, Sendable {
     public fileprivate(set) var relinkReview: RelinkReview?
     public var unlinkReview: UnlinkReview?
     public fileprivate(set) var recoveryReview: RecoveryReview?
+    public fileprivate(set) var ownershipReview: OwnershipReview?
     public var held = 0
     public var hasDeletionReview: Bool { held > 0 || !deletionPreview.isEmpty }
     public var deletionPreview: [String] = []
@@ -574,6 +575,17 @@ public struct BridgeStatus: Equatable, Sendable {
     public func resolveRecovery(_ review: RecoveryReview, useApple: Set<RecoveryReview.Field>) {
         guard status.recoveryReview == review else { return }
         recoveryChoices[review.document.id] = (review, useApple)
+        schedule()
+    }
+
+    private var ownershipChoices: [String: (OwnershipReview, String?)] = [:]
+
+    /// Gives the reviewed reminder to `owner`, or keeps it as a separate todo
+    /// when `owner` is nil. Todos that aren't chosen are saved to Reminders again.
+    public func resolveOwnership(_ review: OwnershipReview, owner: String?) {
+        guard status.ownershipReview == review,
+            owner == nil || review.candidates.contains(where: { $0.id == owner }) else { return }
+        ownershipChoices[review.identifier] = (review, owner)
         schedule()
     }
 
@@ -1191,6 +1203,8 @@ public struct BridgeStatus: Equatable, Sendable {
             return (shadow.journal?[id] ?? recoveryBase.todos[id])?.listId == list
         }
         var disconnectExports = [String: TodoItem]()
+        var ownershipReviews = [OwnershipReview]()
+        var awaitingOwner = Set<String>()
         for value in reminders {
             guard let list = shadow.calendars.first(where: { $0.value == value.item.listId })?.key else {
                 throw BridgeError.incompleteSnapshot
@@ -1215,35 +1229,55 @@ public struct BridgeStatus: Equatable, Sendable {
                 let unmatched = candidates.map(\.1).filter { !currentIDs.contains(ids[$0] ?? "") }
                 let kept = unmatched.filter { shadow.keptMoves?.contains($0) == true }
                 if !kept.isEmpty {
-                    // No duplicate is left to resolve when a single reminder remains.
-                    let others = unmatched.filter { !kept.contains($0) }
                     let remaining = occurrences[external]?.filter {
                         inverse[$0.identifier] == nil && recovered[$0.identifier] == nil
                     }
-                    guard remaining?.count == 1, others.count == 1, let synced = others.first,
-                        let base = shadow.snapshot.todos[synced],
-                        unmatched.allSatisfy({ apple.todos[$0] == nil }) else {
+                    // Duplicates can only be resolved in Reminders. No duplicate
+                    // is left to resolve when a single reminder remains.
+                    guard remaining?.count == 1, unmatched.allSatisfy({ apple.todos[$0] == nil }) else {
                         ambiguous.formUnion(unmatched)
                         continue
                     }
-                    // Either reminder may be the one that was removed. A match can
+                    // Any candidate may own the reminder that is left. A match can
                     // delete or overwrite a row, so it needs every field to agree.
-                    let matching = unmatched.filter { id in
-                        let known = id == synced ? base
-                            : shadow.appleJournal?[id] ?? shadow.journal?[id] ?? remote.todos[id]
-                        return known?.sameFields(as: item) == true
+                    let options = unmatched.map { id -> SurvivorOwner.Candidate in
+                        let base = shadow.snapshot.todos[id]
+                        var known = base ?? shadow.appleJournal?[id] ?? shadow.journal?[id] ?? remote.todos[id]
+                        // A journal can still name the list that a kept row left.
+                        if base == nil, let current = remote.todos[id] { known?.listId = current.listId }
+                        return SurvivorOwner.Candidate(id: id, synced: base != nil, present: remote.todos[id] != nil,
+                            matches: known?.sameFields(as: item) == true)
                     }
-                    if matching.count == 1 {
-                        key = matching.first
-                    } else if remote.todos[synced] != nil {
-                        // Without proof, matching the synced row removes nothing.
-                        // A kept row is saved again below.
-                        key = synced
-                    } else {
-                        // The synced row was deleted. An identical kept row can take
-                        // the reminder. Otherwise import it as a new row, so neither
-                        // the deletion nor the kept row can replace its content.
-                        key = matching.first { $0 != synced }
+                    switch SurvivorOwner.decide(options) {
+                    case .todo(let owner): key = owner
+                    // Import it as a new row, so neither a deletion nor a kept
+                    // row can replace its content. Kept rows are saved again below.
+                    case .separate: break
+                    case .review:
+                        let review = OwnershipReview(reminder: item, identifier: value.identifier,
+                            candidates: unmatched.compactMap { remote.todos[$0] })
+                        guard let choice = ownershipChoices[value.identifier], choice.0 == review else {
+                            ownershipReviews.append(review)
+                            awaitingOwner.formUnion(unmatched)
+                            ambiguous.formUnion(unmatched)
+                            continue
+                        }
+                        // A choice isn't proof that the other reminders were deleted
+                        // on purpose. The rows that weren't chosen become document-only
+                        // again, so they are saved as new reminders. Persist this with
+                        // the owner's identifier, before a crash can make their missing
+                        // reminders look like deletions.
+                        for id in unmatched where id != choice.1 {
+                            shadow.snapshot.todos[id] = nil
+                            shadow.identifiers[id] = nil
+                            shadow.keptMoves?.remove(id)
+                            shadow.forgetRecovery(id)
+                            ids[id] = nil
+                            held[id] = nil
+                        }
+                        if let owner = choice.1 { shadow.identifiers[owner] = value.identifier }
+                        try store.save(shadow)
+                        key = choice.1
                     }
                 }
             }
@@ -1302,6 +1336,9 @@ public struct BridgeStatus: Equatable, Sendable {
             ids[id] = value.identifier
             apple.todos[id] = item
         }
+        // EventKit doesn't keep a fetch order. Show the same review until it is answered.
+        status.ownershipReview = ownershipReviews.min { $0.identifier < $1.identifier }
+        ownershipChoices.removeAll()
         // A kept reminder can already be in its shared destination, even
         // under a new identifier. Only release it after both matches failed.
         var remainingKept = Set<String>()
@@ -1347,7 +1384,8 @@ public struct BridgeStatus: Equatable, Sendable {
                 } else if let base, apple.todos[key]?.sameFields(as: base) != true,
                     apple.todos[key]?.sameFields(as: current) != true {
                     // This review is saved before the final sync checkpoint.
-                    shadow.ambiguousCreates = ambiguous.isEmpty ? nil : ambiguous
+                    let duplicates = ambiguous.subtracting(awaitingOwner)
+                    shadow.ambiguousCreates = duplicates.isEmpty ? nil : duplicates
                     shadow.rejectedUnlinks = (shadow.rejectedUnlinks ?? []).union([id])
                     try store.save(shadow)
                     schedule()
@@ -1659,7 +1697,9 @@ public struct BridgeStatus: Equatable, Sendable {
             }
         }
         retry.ambiguous = ambiguous.intersection(plan.target.todos.keys)
-        if !retry.ambiguous.isEmpty {
+        // Rows that wait for an owner have no duplicate to resolve in Reminders.
+        let duplicates = retry.ambiguous.subtracting(awaitingOwner)
+        if !duplicates.isEmpty {
             retry.errors.append("Multiple reminders match an interrupted create.")
         }
         let approved = requiresConsent && !holdingClear && response == true
@@ -1774,7 +1814,9 @@ public struct BridgeStatus: Equatable, Sendable {
         shadow.snapshot.todos = shadow.snapshot.todos.filter {
             imported[$0.key] != nil && held[$0.key] == nil && !deferredFields.contains($0.key) && !retry.ambiguous.contains($0.key)
         }
-        for (id, baseline) in ambiguousBaselines where retry.ambiguous.contains(id) {
+        // Without its baseline, a held row deleted in the document stops being
+        // a candidate, and another row takes over its reminder unchecked.
+        for (id, baseline) in ambiguousBaselines {
             shadow.snapshot.todos[id] = baseline
         }
         shadow.snapshot.lists = shadow.snapshot.lists.filter { shadow.calendars[$0.key] != nil }
@@ -1788,6 +1830,9 @@ public struct BridgeStatus: Equatable, Sendable {
         let pendingItems = retry.items.union(retry.ambiguous).union(shadow.pending.keys)
         let pendingLists = retry.lists.union(shadow.pendingLists.keys)
         let pending = pendingItems.count + pendingLists.count
+        // A row that waits for the user's choice isn't a write that will be retried.
+        let reviewing = retry.ambiguous.intersection(awaitingOwner)
+        let writes = pendingItems.subtracting(reviewing).count + pendingLists.count
         // Count only calendars that will actually retry together. Approval may
         // have bypassed several timers at different stages of backoff.
         let ambiguousLists = Set(retry.ambiguous.compactMap { remote.todos[$0]?.listId })
@@ -1892,7 +1937,7 @@ public struct BridgeStatus: Equatable, Sendable {
             // attempt must count toward the next Apply/Restore review.
             !requestedDeletes.contains(id) || (retry.items.contains(id) && !retry.rejectedDeletes.contains(id))
         }
-        committed.ambiguousCreates = retry.ambiguous.isEmpty ? nil : retry.ambiguous
+        committed.ambiguousCreates = duplicates.isEmpty ? nil : duplicates
         if healthy { committed.lastSuccess = Date() }
         try store.save(committed)
         shadow = committed
@@ -1907,14 +1952,14 @@ public struct BridgeStatus: Equatable, Sendable {
             return
         }
         status.healthy = healthy
-        status.pendingWrites = pending
-        if healthy || (!deferredFields.isEmpty && retry.errors.isEmpty && pending == 0) {
+        status.pendingWrites = writes
+        if healthy || ((!deferredFields.isEmpty || !reviewing.isEmpty) && retry.errors.isEmpty && writes == 0) {
             status.error = nil
         } else if holdingClear && retry.errors.isEmpty {
             status.error = listDeletionError
-        } else if !held.isEmpty && pending == 0 {
+        } else if !held.isEmpty && writes == 0 {
             status.error = "A recovered reminder is in a disconnected list. Reconnect the list or move the reminder back in Reminders."
-        } else if !retry.ambiguous.isEmpty {
+        } else if !duplicates.isEmpty {
             status.error = "Multiple reminders match an interrupted save. Resolve duplicates in Reminders, then refresh."
         } else {
             status.error = retry.errors.isEmpty ? listDeletionError ?? retry.writeError : retry.writeError

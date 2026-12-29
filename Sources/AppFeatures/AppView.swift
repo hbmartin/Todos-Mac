@@ -165,7 +165,8 @@ extension MenuDrafts {
 extension Todos.State {
     var needsAttention: Bool {
         !bridge.remindersAuthorized || bridge.error != nil || bridge.hasDeletionReview ||
-            bridge.unlinkReview != nil || bridge.recoveryReview != nil || bridge.relinkReview != nil || network?.storageFailure != nil ||
+            bridge.unlinkReview != nil || bridge.recoveryReview != nil || bridge.ownershipReview != nil ||
+            bridge.relinkReview != nil || network?.storageFailure != nil ||
             (network?.devices.isEmpty == false && network?.message != nil) ||
             error != nil || !failedWrites.isEmpty || todos.contains { $0.drafts.values.contains(where: \.failed) }
     }
@@ -217,6 +218,47 @@ private struct RecoveryChoices: View {
                 .disabled(review.fields.contains { choices[$0] == nil })
         }
         .onChange(of: review) { choices.removeAll() }
+    }
+}
+
+private struct OwnershipChoices: View {
+    private enum Owner: Hashable {
+        case todo(String)
+        case separate
+    }
+
+    let review: OwnershipReview
+    let apply: (String?) -> Void
+    @State private var owner: Owner?
+
+    private func label(_ item: TodoItem) -> String {
+        let title = item.title.isEmpty ? "Untitled" : item.title
+        guard let notes = item.notes.split(whereSeparator: \.isNewline).first else { return title }
+        return title + " · " + String(notes)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            let title = review.reminder.title.isEmpty ? "Untitled" : review.reminder.title
+            Text("Whose reminder is “\(title)”?").font(.headline)
+            Text("One reminder is left in Apple Reminders for these todos, and it was changed there. Choose the todo it belongs to. The other todos stay here and are added to Reminders again.")
+                .font(.caption).fixedSize(horizontal: false, vertical: true)
+            Text("Reminders · " + label(review.reminder)).font(.caption).lineLimit(2)
+            Picker("Belongs to", selection: $owner) {
+                ForEach(review.candidates) { todo in
+                    Text(label(todo)).lineLimit(2).tag(Optional(Owner.todo(todo.id)))
+                }
+                Text("None of these · Keep it as a separate todo").tag(Optional(Owner.separate))
+            }.pickerStyle(.radioGroup)
+            Button("Apply Choice") {
+                switch owner {
+                case .todo(let id)?: apply(id)
+                case .separate?: apply(nil)
+                case nil: break
+                }
+            }.disabled(owner == nil)
+        }
+        .onChange(of: review) { owner = nil }
     }
 }
 
@@ -341,7 +383,8 @@ public struct AppView: View {
 
     private var attentionTitle: String {
         if store.bridge.requiresRelinking { return "Reconnect recovered lists" }
-        if store.bridge.hasDeletionReview || store.bridge.unlinkReview != nil || store.bridge.recoveryReview != nil { return "Changes need review" }
+        if store.bridge.hasDeletionReview || store.bridge.unlinkReview != nil || store.bridge.recoveryReview != nil ||
+            store.bridge.ownershipReview != nil { return "Changes need review" }
         if store.network?.storageFailure != nil { return "Couldn’t save changes" }
         if store.bridge.error != nil { return "Reminders sync needs attention" }
         if store.network?.devices.isEmpty == false, store.network?.message != nil { return "Device sync needs attention" }
@@ -408,6 +451,8 @@ public struct AppView: View {
             }
         } else if let review = store.bridge.recoveryReview {
             RecoveryChoices(review: review) { store.send(.bridge(.resolveRecovery(review, $0))) }
+        } else if let review = store.bridge.ownershipReview {
+            OwnershipChoices(review: review) { store.send(.bridge(.resolveOwnership(review, $0))) }
         }
         ForEach(Array(store.failedWrites.enumerated()), id: \.offset) { _, mutation in
             if case let .text(_, field, value, _) = mutation {
