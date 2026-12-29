@@ -421,7 +421,9 @@ public struct BridgeStatus: Equatable, Sendable {
             try shadow.validateChoices(in: document)
         }
         if !shadow.hasMappings {
-            if !shadow.heads.isEmpty, !document.containsRevision(shadow.heads), try !document.snapshot().lists.isEmpty {
+            let staleSnapshot = !shadow.heads.isEmpty && !document.containsRevision(shadow.heads)
+            let staleImport = shadow.importHeads.map { !document.containsRevision($0) } ?? false
+            if staleSnapshot || staleImport, try !document.snapshot().lists.isEmpty {
                 shadow.requiresRelinking = true
             }
             shadow.heads = Data()
@@ -991,7 +993,10 @@ public struct BridgeStatus: Equatable, Sendable {
             shadow.linked[id] = nil
             shadow.unlinking.remove(id)
             shadow.rejectedUnlinks?.remove(id)
-            if !shadow.hasMappings { shadow.importHeads = nil }
+            if !shadow.hasMappings {
+                shadow.heads = branch.heads
+                shadow.importHeads = nil
+            }
             try store.save(shadow)
         }
         return fallback
@@ -1243,6 +1248,14 @@ public struct BridgeStatus: Equatable, Sendable {
                 return selected.contains(calendar)
             }
         }
+        let deletedCalendars = Set(shadow.calendars.compactMap { list, calendar in
+            remote.lists[list] == nil && shadow.snapshot.lists[list] != nil ? calendar : nil
+        })
+        let deletedCopies = Set(reminders.compactMap { row -> String? in
+            guard deletedCalendars.contains(row.item.listId), inverse[row.identifier] == nil,
+                recovered[row.identifier] == nil, !reserved.contains(row.identifier) else { return nil }
+            return row.item.externalID
+        })
         // EventKit can rotate every local identifier in a group together.
         // Match only complete groups of live synced todos. Unique field
         // matches may leave one edited reminder identifiable by elimination.
@@ -1305,14 +1318,17 @@ public struct BridgeStatus: Equatable, Sendable {
                 // Never choose by fetch order, including after a private sibling
                 // has left the snapshot and only one candidate remains.
                 if remaining > 1, unmatched.contains(where: { shadow.snapshot.todos[$0] != nil }) {
-                    // When the entire list and its todos were deleted, normal
-                    // calendar deletion (including batch approval) covers them.
-                    if remote.lists[list] == nil && unmatched.allSatisfy({ remote.todos[$0] == nil }) { continue }
-                    reserved.insert(value.identifier)
-                    ambiguous.formUnion(unmatched)
-                    continue
-                }
-                if unmatched.count == 1, let only = unmatched.first, !recoveringIDs.contains(only),
+                    // Deleting one calendar cannot identify a duplicate in
+                    // another. Retire the missing owners together and import
+                    // the remaining copies independently on this same pass.
+                    guard deletedCopies.contains(external), unmatched.allSatisfy({ remote.todos[$0] == nil }) else {
+                        reserved.insert(value.identifier)
+                        ambiguous.formUnion(unmatched)
+                        continue
+                    }
+                    if deletedCalendars.contains(value.item.listId) { continue }
+                    if unmatched.contains(item.id) { item.id = newID() }
+                } else if unmatched.count == 1, let only = unmatched.first, !recoveringIDs.contains(only),
                     remaining == 1 {
                     key = only
                 } else if hasKept || (unmatched.count > 1 && syncedAtRisk && remaining == 1) {
@@ -1511,6 +1527,8 @@ public struct BridgeStatus: Equatable, Sendable {
                     // A retry cannot reach the discard prompt until the owner
                     // is known. Show that choice first and resume on its answer.
                     if ownershipBlockedLists.contains(id) {
+                        hideDeletionReview()
+                        status.recoveryReview = nil
                         try store.save(shadow)
                         status.healthy = false
                         status.error = nil
@@ -2021,6 +2039,12 @@ public struct BridgeStatus: Equatable, Sendable {
         for id in released { unlinkRetries[id]?.deadline = start }
         var needsFollowUp = retryDue || !refreshRetries.isEmpty
         for id in shadow.unlinking {
+            // Neither duplicate deletes nor failed writes can reach the
+            // disconnect review while ownership still blocks this list.
+            if ownershipBlockedLists.contains(id) {
+                unlinkRetries[id] = nil
+                continue
+            }
             if deferredFields.contains(where: { key in
                 (shadow.journal?[key] ?? recoveryBase.todos[key])?.listId == id
             }) { continue }
@@ -2028,7 +2052,6 @@ public struct BridgeStatus: Equatable, Sendable {
                 remote.todos[$0]?.listId == id || apple.todos[$0]?.listId == id
             }
             guard failures || pendingLists.contains(id) || ambiguousLists.contains(id) else {
-                if ownershipBlockedLists.contains(id) { continue }
                 // Review only after fetching returned reminders and exporting
                 // the other edits. Retry clears this flag for a fresh pass.
                 if held.keys.contains(where: { key in

@@ -87,7 +87,14 @@ enum SurvivorOwner: Equatable {
         if matches.count == rows.count - 1, let last = rows.first(where: { matches[$0.identifier] == nil }) {
             matches[last.identifier] = baselines.first { !matched.contains($0.id) }?.id
         }
-        return matches.count == rows.count ? matches : [:]
+        // A complete field assignment can still describe a replacement.
+        // Never let elimination override a known, different creation date.
+        for row in rows {
+            guard let id = matches[row.identifier], let base = baselines.first(where: { $0.id == id }) else { return [:] }
+            if base.createdAt != .distantPast, row.item.createdAt != .distantPast,
+                created(base) != created(row.item) { return [:] }
+        }
+        return matches
     }
 
     static func decide(_ candidates: [Candidate]) -> SurvivorOwner {
