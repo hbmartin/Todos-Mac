@@ -1340,7 +1340,7 @@ public struct BridgeStatus: Equatable, Sendable {
         var awaitingOwner = Set<String>()
         var ownershipBlockedLists = Set<String>()
         // A held copy may move and acquire a new local identifier. If its
-        // old identifier has no owner, a rotated row in another list could
+        // old identifier has no owner, any rotated row in the group could
         // be that copy even when its fields and creation date are identical.
         let missingHeldCopies = Set((shadow.protectedCopies ?? [:]).compactMap { id, copies in
             copies.contains { !currentIDs.contains($0) && inverse[$0] == nil } ? id : nil
@@ -1386,10 +1386,8 @@ public struct BridgeStatus: Equatable, Sendable {
                     func possibleOwners(_ row: AppleItem) -> [String] {
                         SurvivorOwner.retryCandidates(row, baselines: owners, observedDates: shadow.appleCreatedAt,
                             rejected: copies.count == 1 ? shadow.rejectedExactDeletes ?? [] : [])
-                            .filter { id in
-                                guard shadow.protectedCopies?[id]?.contains(row.identifier) != true else { return false }
-                                return !missingHeldCopies.contains(id) ||
-                                    knownItems[id].flatMap { shadow.calendars[$0.listId] } == row.item.listId
+                            .filter { !missingHeldCopies.contains($0) &&
+                                shadow.protectedCopies?[$0]?.contains(row.identifier) != true
                             }
                     }
                     let matches = possibleOwners(value)
@@ -2030,7 +2028,11 @@ public struct BridgeStatus: Equatable, Sendable {
             if shadow.protectedCopies == nil { shadow.protectedCopies = [:] }
             for id in exactDeletes {
                 guard let external = observed[id]?.externalID, let identifier = ids[id] else { continue }
-                let others = (occurrences[external] ?? []).map(\.identifier).filter { $0 != identifier }
+                // Rows removed with their entire calendar are expected to
+                // disappear and cannot establish a missing held copy.
+                let others = (occurrences[external] ?? []).compactMap { row in
+                    row.identifier != identifier && !deletedCalendars.contains(row.item.listId) ? row.identifier : nil
+                }
                 shadow.protectedCopies?[id, default: []].formUnion(others)
             }
             for (id, row) in observed {

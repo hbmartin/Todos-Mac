@@ -5506,8 +5506,8 @@ extension BridgeTests {
 }
 
 extension BridgeTests {
-    @Test(arguments: [false, true])
-    func heldCopiesSurviveInterruptedDelete(moved: Bool) async throws {
+    @Test(arguments: ["same", "moved", "both"])
+    func heldCopiesSurviveInterruptedDelete(scenario: String) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
         fake.lists.append(AppleList(id: "work", name: "Work"))
@@ -5540,12 +5540,18 @@ extension BridgeTests {
         try store.save(#require(checkpoint))
         fake.rows.removeAll { $0.identifier == "b" }
         fake.rows[0].item.notes = ""
-        if moved {
+        if scenario == "both" {
+            var other = fake.rows[0].item
+            other.id = newID()
+            fake.rows.append(AppleItem(identifier: "rotated", item: other))
+        }
+        if scenario != "same" {
             fake.rows[0].item.listId = "work"
             fake.rows[0] = AppleItem(identifier: "moved", item: fake.rows[0].item)
         }
         bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
         try await bridge.pass()
-        #expect(fake.rows.contains { $0.identifier == (moved ? "moved" : "a") })
+        #expect(fake.rows.contains { $0.identifier == (scenario == "same" ? "a" : "moved") })
+        if scenario == "both" { #expect(fake.rows.contains { $0.identifier == "rotated" }) }
     }
 }
