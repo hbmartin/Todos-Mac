@@ -16,6 +16,9 @@ public struct Shadow: Codable {
     var unlinking: Set<String> = []
     var rejectedUnlinks: Set<String>?
     var ambiguousCreates: Set<String>?
+    // Local Apple identifier -> external identifier. An explicit import of
+    // completed history must survive a second review or failed publication.
+    var separateImports: [String: String]?
     var existingLists: [String: Set<String>] = [:]
     var existingItems: [String: Set<String>] = [:]
     var pending: [String: TodoItem] = [:]
@@ -1205,7 +1208,6 @@ public struct BridgeStatus: Equatable, Sendable {
         var disconnectExports = [String: TodoItem]()
         var ownershipReviews = [OwnershipReview]()
         var awaitingOwner = Set<String>()
-        var keptSeparate = Set<String>()
         for value in reminders {
             guard let list = shadow.calendars.first(where: { $0.value == value.item.listId })?.key else {
                 throw BridgeError.incompleteSnapshot
@@ -1228,11 +1230,13 @@ public struct BridgeStatus: Equatable, Sendable {
                 // An exact identifier still wins regardless of fetch order. Every
                 // other candidate could own this row, including synced siblings.
                 let unmatched = candidates.map(\.1).filter { !currentIDs.contains(ids[$0] ?? "") }
-                let kept = unmatched.filter { shadow.keptMoves?.contains($0) == true }
-                if !kept.isEmpty {
-                    let remaining = occurrences[external]?.filter {
-                        inverse[$0.identifier] == nil && recovered[$0.identifier] == nil
-                    }
+                let hasKept = unmatched.contains { shadow.keptMoves?.contains($0) == true }
+                let remaining = occurrences[external]?.filter {
+                    inverse[$0.identifier] == nil && recovered[$0.identifier] == nil
+                }
+                // Two synced siblings can lose their local identifiers together.
+                let syncedAtRisk = unmatched.contains { shadow.snapshot.todos[$0] != nil && remote.todos[$0] != nil }
+                if hasKept || (unmatched.count > 1 && syncedAtRisk && remaining?.count == 1) {
                     // Duplicates can only be resolved in Reminders. No duplicate
                     // is left to resolve when a single reminder remains.
                     guard remaining?.count == 1, unmatched.allSatisfy({ apple.todos[$0] == nil }) else {
@@ -1255,8 +1259,10 @@ public struct BridgeStatus: Equatable, Sendable {
                     // row can replace its content. Kept rows are saved again below.
                     case .separate: break
                     case .review:
+                        let deleting = shadow.snapshot.lists[list] != nil && remote.lists[list] == nil
                         let review = OwnershipReview(reminder: item, identifier: value.identifier,
-                            candidates: unmatched.compactMap { remote.todos[$0] })
+                            candidates: unmatched.compactMap { remote.todos[$0] },
+                            deletingList: deleting ? apple.lists[list]?.name : nil)
                         guard let choice = ownershipChoices[value.identifier], choice.0 == review else {
                             ownershipReviews.append(review)
                             awaitingOwner.formUnion(unmatched)
@@ -1276,13 +1282,16 @@ public struct BridgeStatus: Equatable, Sendable {
                             ids[id] = nil
                             held[id] = nil
                         }
-                        if let owner = choice.1 {
-                            shadow.identifiers[owner] = value.identifier
-                        } else {
-                            keptSeparate.insert(value.identifier)
+                        // Pin the new model ID too. A later EventKit fetch generates
+                        // a fresh one and another sibling may share the external ID.
+                        let owner = choice.1 ?? item.id
+                        shadow.identifiers[owner] = value.identifier
+                        if choice.1 == nil {
+                            if shadow.separateImports == nil { shadow.separateImports = [:] }
+                            shadow.separateImports?[value.identifier] = external
                         }
                         try store.save(shadow)
-                        key = choice.1
+                        key = owner
                     }
                 }
             }
@@ -1414,8 +1423,10 @@ public struct BridgeStatus: Equatable, Sendable {
             }
             // The user chose to keep this reminder as a todo. Without that, a
             // reminder completed before its list was shared stays out as history.
-            for (key, identifier) in ids where keptSeparate.contains(identifier) && result.target.todos[key] == nil {
-                if let row = apple.todos[key], result.target.lists[row.listId] != nil { result.target.todos[key] = row }
+            for (key, identifier) in ids where shadow.separateImports?[identifier] != nil {
+                guard let row = apple.todos[key], row.externalID == shadow.separateImports?[identifier],
+                    result.target.todos[key] == nil, result.target.lists[row.listId] != nil else { continue }
+                result.target.todos[key] = row
             }
             return result
         }
@@ -1649,8 +1660,7 @@ public struct BridgeStatus: Equatable, Sendable {
                         plan.target.lists[id] = apple.lists[id]
                     }
                     let placements = reconcileItems(in: restored).target.todos
-                    for item in placements.values where plan.deleteLists.contains(item.listId) &&
-                        shadow.snapshot.todos[item.id] == nil {
+                    for item in placements.values where plan.deleteLists.contains(item.listId) {
                         plan.target.todos[item.id]?.listId = item.listId
                     }
                 }
@@ -1927,6 +1937,7 @@ public struct BridgeStatus: Equatable, Sendable {
         let healthy = deferredFields.isEmpty && retry.errors.isEmpty && pending == 0 && shadow.unlinking.isEmpty && held.isEmpty
         var committed = shadow
         committed.publication = nil
+        committed.separateImports = nil
         let keepChoice = deferredFields.union(retry.ambiguous)
         committed.choiceHeads = shadow.choiceHeads?.filter { keepChoice.contains($0.key) }
         committed.awaitingChoice = shadow.awaitingChoice?.filter { keepChoice.contains($0.key) }

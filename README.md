@@ -57,7 +57,7 @@ Set up once:
 2. Create an App Store Connect API key and save it with `xcrun notarytool store-credentials riso-todos`.
 3. Create a Sentry project and an auth token that can upload debug files. Turn on **Prevent Storing of IP Addresses** in the project’s security settings.
 4. Install the tools with `brew install xcodegen getsentry/tools/sentry-cli@3`. Version 4 is a different tool that prefers a saved login over the token.
-5. Copy `Config/Release.env.example` to `Config/Release.env` and fill it in. This file stays local. The release script runs any `$(command)` in it, so keep it as private as a script.
+5. Copy `Config/Release.env.example` to `Config/Release.env` and fill it in. This file stays local. The release script runs any `$(command)` in it, so keep it as private as a script. Use a direct lookup such as `$(op read ...)` so the script can detect failures. Bash uses the outer command’s exit status, so `$(printf "%s" "$(false)")` can succeed with an empty value. Backticks stay literal. The example lists supported expansions and reserved names.
 
 Then build from a clean checkout:
 

@@ -236,19 +236,49 @@ private struct OwnershipChoices: View {
         OwnershipReview.summary(of: item, list: lists.first { $0.id == item.listId }?.name)
     }
 
+    private func details(_ item: TodoItem, label: String) -> some View {
+        DisclosureGroup(label) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(RecoveryReview.Field.title.value(in: item)).bold()
+                if let list = lists.first(where: { $0.id == item.listId })?.name ?? review.deletingList {
+                    Text("List: " + list)
+                }
+                Text(RecoveryReview.Field.due.value(in: item))
+                Text("Priority: " + RecoveryReview.Field.priority.value(in: item))
+                Text(RecoveryReview.Field.completion.value(in: item))
+                Text(RecoveryReview.Field.notes.value(in: item))
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .textSelection(.enabled)
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             let title = review.reminder.title.isEmpty ? "Untitled" : review.reminder.title
             Text("Whose reminder is “\(title)”?").font(.headline)
-            Text("One reminder is left in Apple Reminders for these todos, and it was changed there. Choose the todo it belongs to. The other todos stay here and are added to Reminders again.")
+            Text("One reminder is left in Apple Reminders for these todos. Choose the todo it belongs to. The other todos stay here and are added to Reminders again.")
                 .font(.caption).fixedSize(horizontal: false, vertical: true)
             Text("Reminders · " + summary(review.reminder)).font(.caption).lineLimit(2)
+            details(review.reminder, label: "Full reminder details")
             Picker("Belongs to", selection: $owner) {
                 ForEach(review.candidates) { todo in
                     Text(summary(todo)).lineLimit(2).tag(Optional(Owner.todo(todo.id)))
                 }
-                Text("None of these · Keep it as a separate todo").tag(Optional(Owner.separate))
+                if review.deletingList != nil {
+                    Text("None of these · Delete with the list").tag(Optional(Owner.separate))
+                } else {
+                    Text("None of these · Keep it as a separate todo").tag(Optional(Owner.separate))
+                }
             }.pickerStyle(.radioGroup)
+            if case let .todo(id)? = owner, let selected = review.candidates.first(where: { $0.id == id }) {
+                details(selected, label: "Full selected todo details")
+            }
+            if let list = review.deletingList {
+                Text("“\(list)” is being deleted. Choosing None of these will delete this reminder with the list.")
+                    .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            }
             Button("Apply Choice") {
                 switch owner {
                 case .todo(let id)?: apply(id)
