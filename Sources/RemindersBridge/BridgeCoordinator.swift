@@ -2043,7 +2043,9 @@ public struct BridgeStatus: Equatable, Sendable {
         for id in retry.lists { shadow.snapshot.lists[id] = apple.lists[id] }
         shadow.identifiers = imported
         shadow.exactDeletes?.formIntersection(retry.items)
-        shadow.appleCreatedAt = shadow.appleCreatedAt?.filter { imported[$0.key] != nil }
+        shadow.appleCreatedAt = shadow.appleCreatedAt?.filter {
+            imported[$0.key] != nil || ambiguousBaselines[$0.key] != nil
+        }
         shadow.calendars = shadow.calendars.filter { shadow.snapshot.lists[$0.key] != nil }
         shadow.linked = shadow.linked.filter { shadow.snapshot.lists[$0.key] != nil }
         // Unconfirmed creates remain document-only. Treating them as synced

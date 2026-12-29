@@ -4031,6 +4031,37 @@ extension BridgeTests {
         }
     }
 
+    @Test func heldExportKeepsAppleDate() async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        fake.exportSiblings = true
+        fake.lists.append(AppleList(id: "work", name: "Work"))
+        let document = try TodoDocument()
+        let store = ShadowStore(url: file)
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        bridge.toggles = ["inbox": true, "work": true]
+        try await bridge.pass()
+        let inbox = try #require(bridge.documentList(for: "inbox"))
+        let work = try #require(bridge.documentList(for: "work"))
+        let item = TodoItem(title: "Original", listId: work, now: Date(timeIntervalSince1970: 100))
+        try document.edit { $0.todos[item.id] = item }
+        try await bridge.pass()
+        var edited = try #require(fake.rows.first?.item)
+        edited.id = newID()
+        edited.notes = "Edited"
+        var duplicate = TodoItem(title: "Copy", listId: "inbox")
+        duplicate.externalID = "shared"
+        fake.rows = [AppleItem(identifier: "changed", item: edited), AppleItem(identifier: "copy", item: duplicate)]
+        try document.edit { $0.todos[item.id] = nil }
+        try await bridge.pass()
+        #expect(try store.load().appleCreatedAt?[item.id] == edited.createdAt)
+        try document.edit { $0.unlink(inbox) }
+
+        try await bridge.pass()
+        #expect(fake.rows.isEmpty)
+        #expect(try document.snapshot().todos.isEmpty)
+    }
+
     @Test(arguments: [false, true])
     func deletedOwnerDoesNotClaimNewCopies(privateOriginal: Bool) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
