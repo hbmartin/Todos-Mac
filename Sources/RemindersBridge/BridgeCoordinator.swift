@@ -8,6 +8,9 @@ public struct Shadow: Codable {
     var lastSuccess: Date?
     var snapshot = DocumentSnapshot()
     var heads = Data()
+    // A recovered import can be checkpointed before the other merge bases
+    // advance. Its absence only proves deletion on descendants of this revision.
+    var importHeads: Data?
     var calendars: [String: String] = [:]
     var identifiers: [String: String] = [:]
     var linked: [String: Date] = [:]
@@ -15,6 +18,7 @@ public struct Shadow: Codable {
     var rows: [String: String] = [:]
     var unlinking: Set<String> = []
     var rejectedUnlinks: Set<String>?
+    var ownershipBlockedLists: Set<String>?
     var ambiguousCreates: Set<String>?
     // Local Apple identifier -> external identifier. An explicit import of
     // completed history must survive a second review or failed publication.
@@ -114,6 +118,7 @@ public struct Shadow: Codable {
                 // A later absence is a deletion, even for pre-sharing history.
                 if let identifier = identifiers[row.id], let external = separateImports?[identifier],
                     row.externalID == external {
+                    importHeads = publication.heads
                     snapshot.todos[row.id] = row
                     separateImports?[identifier] = nil
                 } else {
@@ -139,7 +144,8 @@ public struct Shadow: Codable {
     }
 
     fileprivate func isCompatible(with document: TodoDocument.Reader) -> Bool {
-        !hasMappings || (!hasSnapshot && heads.isEmpty) || document.containsRevision(heads)
+        if let importHeads, !document.containsRevision(importHeads) { return false }
+        return !hasMappings || (!hasSnapshot && heads.isEmpty) || document.containsRevision(heads)
     }
 
     // The original shadow can include deletions still awaiting approval.
@@ -724,6 +730,9 @@ public struct BridgeStatus: Equatable, Sendable {
             let branch = try document.fork()
             let heads = branch.heads
             let remote = try branch.snapshot(dueFallback: shadow.documentBaselines)
+            // Re-fetch before unlinking any side of an unresolved cross-list
+            // match. Removing a baseline could assign the reminder by default.
+            if remote.lists[id] != nil, shadow.ownershipBlockedLists?.contains(id) == true { continue }
             var previous = shadow.documentBaselines
             for key in shadow.recoveredItems ?? [] where previous[key] == nil {
                 if let original = recovery.todos[key], let current = remote.todos[key],
@@ -1198,6 +1207,9 @@ public struct BridgeStatus: Equatable, Sendable {
             }
         }
         let occurrences = Dictionary(grouping: reminders, by: { $0.item.externalID })
+        let unmatchedCounts = occurrences.mapValues { rows in
+            rows.count { inverse[$0.identifier] == nil && recovered[$0.identifier] == nil }
+        }
         var externalIDs = Dictionary(
             grouping: knownItems.values.compactMap { item in
                 item.externalID.map { ($0, item.id) }
@@ -1206,8 +1218,9 @@ public struct BridgeStatus: Equatable, Sendable {
         // A sole interrupted save can still recover by its unique external ID.
         for (external, siblings) in externalIDs where siblings.count > 1 && occurrences[external] != nil {
             externalIDs[external] = siblings.filter { _, id in
-                guard let identifier = ids[id], !currentIDs.contains(identifier) else { return true }
-                return !gateway.resolves(identifier, list: false)
+                guard let identifier = ids[id], !currentIDs.contains(identifier),
+                    let calendar = gateway.reminderCalendar(identifier) else { return true }
+                return selected.contains(calendar)
             }
         }
         var recoveryBase = recovery
@@ -1226,6 +1239,7 @@ public struct BridgeStatus: Equatable, Sendable {
         var disconnectExports = [String: TodoItem]()
         var ownershipReviews = [OwnershipReview]()
         var awaitingOwner = Set<String>()
+        var ownershipBlockedLists = Set<String>()
         for value in reminders {
             guard let list = shadow.calendars.first(where: { $0.value == value.item.listId })?.key else {
                 throw BridgeError.incompleteSnapshot
@@ -1237,8 +1251,7 @@ public struct BridgeStatus: Equatable, Sendable {
             var key = inverse[value.identifier]?.first ?? recovered[value.identifier]
             if key == nil, let external = item.externalID, let candidates = externalIDs[external],
                 candidates.count == 1, let previous = candidates.first?.1,
-                (!recoveringIDs.contains(previous) ||
-                    occurrences[external]?.count == 1),
+                occurrences[external]?.count == 1,
                 !currentIDs.contains(ids[previous] ?? ""), apple.todos[previous] == nil
             {
                 key = previous
@@ -1249,15 +1262,22 @@ public struct BridgeStatus: Equatable, Sendable {
                 // other candidate could own this row, including synced siblings.
                 let unmatched = candidates.map(\.1).filter { !currentIDs.contains(ids[$0] ?? "") }
                 let hasKept = unmatched.contains { shadow.keptMoves?.contains($0) == true }
-                let remaining = occurrences[external]?.filter {
-                    inverse[$0.identifier] == nil && recovered[$0.identifier] == nil
-                }
+                let remaining = unmatchedCounts[external, default: 0]
                 // Two synced siblings can lose their local identifiers together.
                 let syncedAtRisk = unmatched.contains { shadow.snapshot.todos[$0] != nil && remote.todos[$0] != nil }
-                if hasKept || (unmatched.count > 1 && syncedAtRisk && remaining?.count == 1) {
+                // Never choose by fetch order, including after a private sibling
+                // has left the snapshot and only one candidate remains.
+                if remaining > 1, unmatched.contains(where: { shadow.snapshot.todos[$0] != nil }) {
+                    ambiguous.formUnion(unmatched)
+                    continue
+                }
+                if unmatched.count == 1, let only = unmatched.first, !recoveringIDs.contains(only),
+                    remaining == 1 {
+                    key = only
+                } else if hasKept || (unmatched.count > 1 && syncedAtRisk && remaining == 1) {
                     // Duplicates can only be resolved in Reminders. No duplicate
                     // is left to resolve when a single reminder remains.
-                    guard remaining?.count == 1, unmatched.allSatisfy({ apple.todos[$0] == nil }) else {
+                    guard remaining == 1, unmatched.allSatisfy({ apple.todos[$0] == nil }) else {
                         ambiguous.formUnion(unmatched)
                         continue
                     }
@@ -1271,7 +1291,17 @@ public struct BridgeStatus: Equatable, Sendable {
                         return SurvivorOwner.Candidate(id: id, synced: base != nil, present: remote.todos[id] != nil,
                             matches: known?.sameFields(as: item) == true)
                     }
-                    switch SurvivorOwner.decide(options) {
+                    var decision = SurvivorOwner.decide(options)
+                    // Matching the sibling's old fields is insufficient evidence
+                    // to discard an edit that has never reached Reminders.
+                    if case .todo(let owner) = decision, unmatched.contains(where: { id in
+                        guard id != owner, let base = shadow.snapshot.todos[id],
+                            let current = remote.todos[id] else { return false }
+                        return !base.sameFields(as: current)
+                    }) {
+                        decision = .review
+                    }
+                    switch decision {
                     case .todo(let owner): key = owner
                     // Import it as a new row, so neither a deletion nor a kept
                     // row can replace its content. Kept rows are saved again below.
@@ -1283,6 +1313,19 @@ public struct BridgeStatus: Equatable, Sendable {
                             deletingList: deleting ? apple.lists[list]?.name : nil)
                         guard let choice = ownershipChoices[value.identifier], choice.0 == review else {
                             ownershipReviews.append(review)
+                            var involved: Set<String> = [list]
+                            var unsent = false
+                            for id in unmatched {
+                                let base = shadow.snapshot.todos[id]
+                                if let base { involved.insert(base.listId) }
+                                if let current = remote.todos[id] {
+                                    involved.insert(current.listId)
+                                    if base?.sameFields(as: current) != true { unsent = true }
+                                } else {
+                                    unsent = true
+                                }
+                            }
+                            if involved.count > 1 || unsent { ownershipBlockedLists.formUnion(involved) }
                             awaitingOwner.formUnion(unmatched)
                             ambiguous.formUnion(unmatched)
                             continue
@@ -1369,6 +1412,7 @@ public struct BridgeStatus: Equatable, Sendable {
             apple.todos[id] = item
         }
         // EventKit doesn't keep a fetch order. Show the same review until it is answered.
+        shadow.ownershipBlockedLists = ownershipBlockedLists.isEmpty ? nil : ownershipBlockedLists
         status.ownershipReview = ownershipReviews.min { $0.identifier < $1.identifier }
         ownershipChoices.removeAll()
         // A kept reminder can already be in its shared destination, even
@@ -1401,6 +1445,7 @@ public struct BridgeStatus: Equatable, Sendable {
             let keys = Set(apple.todos.keys).union(shadow.snapshot.todos.keys)
             for key in keys where apple.todos[key]?.listId == id || shadow.snapshot.todos[key]?.listId == id
                 || remote.todos[key]?.listId == id {
+                if awaitingOwner.contains(key) { continue }
                 let base = shadow.snapshot.todos[key]
                 guard let current = remote.todos[key] else {
                     if base == nil, let row = apple.todos[key],
@@ -1751,7 +1796,7 @@ public struct BridgeStatus: Equatable, Sendable {
         }
         retry.ambiguous = ambiguous.intersection(plan.target.todos.keys)
         // Rows that wait for an owner have no duplicate to resolve in Reminders.
-        let duplicates = retry.ambiguous.subtracting(awaitingOwner)
+        let duplicates = ambiguous.subtracting(awaitingOwner)
         if !duplicates.isEmpty {
             retry.errors.append("Multiple reminders match an interrupted create.")
         }
@@ -1852,6 +1897,7 @@ public struct BridgeStatus: Equatable, Sendable {
         }
         shadow.snapshot = try branch.snapshot()
         shadow.heads = branch.heads
+        shadow.importHeads = nil
         // Keep the observed Apple values as the merge base for pending writes.
         // The document retains the peer's intent, including absent (deleted) rows.
         for id in retry.items {
@@ -1927,6 +1973,7 @@ public struct BridgeStatus: Equatable, Sendable {
                 remote.todos[$0]?.listId == id || apple.todos[$0]?.listId == id
             }
             guard failures || pendingLists.contains(id) else {
+                if ownershipBlockedLists.contains(id) { continue }
                 // Review only after fetching returned reminders and exporting
                 // the other edits. Retry clears this flag for a fresh pass.
                 if held.keys.contains(where: { key in
