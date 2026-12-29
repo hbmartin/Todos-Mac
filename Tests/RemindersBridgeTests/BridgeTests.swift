@@ -3847,6 +3847,99 @@ extension BridgeTests {
         #expect(try state.document.snapshot().todos[state.synced]?.title == "Book a hotel room")
     }
 
+    @Test(arguments: [false, true])
+    func privateReminderCannotOwnSharedSurvivor(extraSibling: Bool) async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        let document = try TodoDocument()
+        let store = ShadowStore(url: file)
+        var bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        var moved = TodoItem(title: "Moved", listId: "inbox")
+        moved.externalID = "shared"
+        var sibling = TodoItem(title: "Sibling", listId: "inbox")
+        sibling.externalID = moved.externalID
+        var other = TodoItem(title: "Other", listId: "inbox")
+        other.externalID = moved.externalID
+        let initial = extraSibling ? [moved, sibling, other] : [moved, sibling]
+        fake.rows = initial.map { AppleItem(identifier: $0.id, item: $0) }
+        bridge.toggles["inbox"] = true
+        try await bridge.pass()
+        var survivor = TodoItem(title: "Edited", listId: "inbox")
+        survivor.externalID = moved.externalID
+        moved.listId = "private"
+        fake.rows = [AppleItem(identifier: moved.id, item: moved), AppleItem(identifier: "new", item: survivor)]
+        try await bridge.pass()
+        if extraSibling {
+            let review = try #require(bridge.status.ownershipReview)
+            #expect(review.candidates.map(\.id).sorted() == [sibling.id, other.id].sorted())
+            bridge.resolveOwnership(review, owner: sibling.id)
+            try await bridge.pass()
+        }
+        bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        try await bridge.pass()
+        #expect(bridge.status.ownershipReview == nil)
+        #expect(try document.snapshot().todos[moved.id] == nil)
+        #expect(try document.snapshot().todos[sibling.id]?.title == "Edited")
+        #expect(fake.rows.filter { $0.item.title == "Moved" }.map(\.item.listId) == ["private"])
+        #expect(fake.rows.count == initial.count)
+    }
+
+    @Test func ownerWaitDoesNotRejectUnlinkAfterLastEditSaves() async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        let document = try TodoDocument()
+        let store = ShadowStore(url: file)
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        var first = TodoItem(title: "First", listId: "inbox")
+        first.externalID = "shared"
+        var second = TodoItem(title: "Second", listId: "inbox")
+        second.externalID = "shared"
+        fake.rows = [first, second].map { AppleItem(identifier: $0.id, item: $0) }
+        bridge.toggles["inbox"] = true
+        try await bridge.pass()
+        let list = try #require(bridge.documentList(for: "inbox"))
+        let pending = TodoItem(title: "Pending", listId: list)
+        try document.edit { $0.todos[pending.id] = pending }
+        var survivor = TodoItem(title: "Edited", listId: "inbox")
+        survivor.externalID = "shared"
+        fake.rows = [AppleItem(identifier: "new", item: survivor)]
+        bridge.toggle("inbox", enabled: false)
+        try await bridge.pass()
+        #expect(fake.rows.contains { $0.item.title == "Pending" })
+        let resumed = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        try await resumed.pass()
+        #expect(resumed.status.unlinkReview == nil)
+        #expect(resumed.status.disconnecting.isEmpty)
+        #expect(try document.snapshot().lists.isEmpty)
+        #expect(fake.rows.map(\.item.title).sorted() == ["Edited", "Pending"])
+    }
+
+    @Test func separateImportWaitsForKeepSharing() async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let state = try await unprovenSurvivor(title: "Completed before sharing")
+        state.fake.rows[0].item.completed = true
+        state.fake.rows[0].item.completedAt = Date(timeIntervalSinceNow: -7200)
+        state.fake.rows[0].item.updatedAt = Date(timeIntervalSinceNow: -3600)
+        try await state.bridge.pass()
+        let review = try #require(state.bridge.status.ownershipReview)
+        state.bridge.resolveOwnership(review, owner: nil)
+        state.fake.rejected.insert(state.synced)
+        state.bridge.toggle("inbox", enabled: false)
+        try await state.bridge.pass()
+        #expect(try state.document.snapshot().todos.count == 2)
+        #expect(try state.store.load().separateImports?["survivor"] == "shared")
+        state.fake.rejected.removeAll()
+        state.fake.rows[0].item.id = newID()
+        let resumed = try BridgeCoordinator(gateway: state.fake, document: state.document, store: state.store)
+        resumed.toggle("inbox", enabled: true)
+        try await resumed.pass()
+        try await resumed.pass()
+        let todos = try state.document.snapshot().todos
+        #expect(todos.values.filter { $0.completed }.count == 1)
+        #expect(todos.count == 3)
+        #expect(try state.store.load().separateImports == nil)
+    }
+
     @Test func ownershipRegressionSyncedOnly() async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
@@ -3934,6 +4027,41 @@ extension BridgeTests {
         if !apply { expected += others.map(\.title) }
         #expect(try document.snapshot().todos.values.map(\.title).sorted() == expected.sorted())
         #expect(fake.rows.map(\.item.title).sorted() == expected.sorted())
+    }
+
+    @Test(arguments: [false, true])
+    func publishedSeparateImportStaysDeleted(clear: Bool) async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let state = try await unprovenSurvivor(title: "Finished")
+        state.fake.rows[0].item.completed = true
+        state.fake.rows[0].item.completedAt = Date(timeIntervalSinceNow: -7200)
+        state.fake.rows[0].item.updatedAt = Date(timeIntervalSinceNow: -3600)
+        try await state.bridge.pass()
+        var interrupt = false
+        let bridge = try BridgeCoordinator(gateway: state.fake, document: state.document, store: state.store) {
+            if interrupt { throw BridgeError.access }
+        }
+        try await bridge.pass()
+        let review = try #require(bridge.status.ownershipReview)
+        bridge.resolveOwnership(review, owner: nil)
+        interrupt = true
+        await #expect(throws: BridgeError.self) { try await bridge.pass() }
+        let imported = try #require(try state.document.snapshot().todos.values.first(where: \.completed))
+        let resumed = try BridgeCoordinator(gateway: state.fake, document: state.document, store: state.store)
+        if clear {
+            _ = try await resumed.clear(imported) {
+                try state.document.edit { $0.todos[imported.id] = nil }
+                return state.document.heads
+            }
+        } else {
+            try state.document.edit { $0.todos[imported.id] = nil }
+        }
+        for _ in 0..<2 {
+            try await resumed.pass()
+            #expect(try state.document.snapshot().todos.count == 2)
+            #expect(!state.fake.rows.contains { $0.identifier == "survivor" })
+            #expect(try state.store.load().separateImports == nil)
+        }
     }
 
     @Test(arguments: [false, true])

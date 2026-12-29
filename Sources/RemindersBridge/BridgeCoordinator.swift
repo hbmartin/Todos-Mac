@@ -109,7 +109,17 @@ public struct Shadow: Codable {
                 snapshot.todos[id] = baseline
                 recoveredItems?.remove(id)
             }
-            for row in publication.rows.values { record(row, apple: row) }
+            for row in publication.rows.values {
+                // The import reached the document before the final checkpoint.
+                // A later absence is a deletion, even for pre-sharing history.
+                if let identifier = identifiers[row.id], let external = separateImports?[identifier],
+                    row.externalID == external {
+                    snapshot.todos[row.id] = row
+                    separateImports?[identifier] = nil
+                } else {
+                    record(row, apple: row)
+                }
+            }
         }
         self.publication = nil
     }
@@ -1188,10 +1198,18 @@ public struct BridgeStatus: Equatable, Sendable {
             }
         }
         let occurrences = Dictionary(grouping: reminders, by: { $0.item.externalID })
-        let externalIDs = Dictionary(
+        var externalIDs = Dictionary(
             grouping: knownItems.values.compactMap { item in
                 item.externalID.map { ($0, item.id) }
             }, by: { $0.0 })
+        // Exclude private siblings before both automatic matching and review.
+        // A sole interrupted save can still recover by its unique external ID.
+        for (external, siblings) in externalIDs where siblings.count > 1 && occurrences[external] != nil {
+            externalIDs[external] = siblings.filter { _, id in
+                guard let identifier = ids[id], !currentIDs.contains(identifier) else { return true }
+                return !gateway.resolves(identifier, list: false)
+            }
+        }
         var recoveryBase = recovery
         // An exact interrupted-create match proves what Apple received.
         // The checkpoint may already include later edits from a peer.
@@ -1375,6 +1393,7 @@ public struct BridgeStatus: Equatable, Sendable {
         for id in ambiguousBaselines.keys { planningBase.todos[id] = nil }
         // Freeze imports for disconnecting lists. If both sides changed a row,
         // pause for review before a merge could expose new Apple content.
+        var frozenImports = Set<String>()
         for id in shadow.unlinking {
             if remote.lists[id]?.name == shadow.snapshot.lists[id]?.name {
                 apple.lists[id] = shadow.snapshot.lists[id]
@@ -1389,6 +1408,11 @@ public struct BridgeStatus: Equatable, Sendable {
                         saved.sameFields(as: row) {
                         planningBase.todos[key] = saved
                     } else if base == nil {
+                        // Keep the choice if the user cancels disconnection.
+                        if let identifier = ids[key], let external = shadow.separateImports?[identifier],
+                            apple.todos[key]?.externalID == external {
+                            frozenImports.insert(identifier)
+                        }
                         apple.todos[key] = nil
                     }
                     continue
@@ -1861,10 +1885,11 @@ public struct BridgeStatus: Equatable, Sendable {
         let pending = pendingItems.count + pendingLists.count
         // A row that waits for the user's choice isn't a write that will be retried.
         let reviewing = retry.ambiguous.intersection(awaitingOwner)
-        let writes = pendingItems.subtracting(reviewing).count + pendingLists.count
+        let pendingWrites = pendingItems.subtracting(reviewing)
+        let writes = pendingWrites.count + pendingLists.count
         // Count only calendars that will actually retry together. Approval may
         // have bypassed several timers at different stages of backoff.
-        let ambiguousLists = Set(retry.ambiguous.compactMap { remote.todos[$0]?.listId })
+        let ambiguousLists = Set(duplicates.compactMap { remote.todos[$0]?.listId })
         var retryDelays = [String: Duration]()
         for id in shadow.unlinking.intersection(retry.failedCalendars).subtracting(ambiguousLists) {
             let attempt = unlinkRetries[id]?.attempt ?? 0
@@ -1898,7 +1923,7 @@ public struct BridgeStatus: Equatable, Sendable {
             if deferredFields.contains(where: { key in
                 (shadow.journal?[key] ?? recoveryBase.todos[key])?.listId == id
             }) { continue }
-            let failures = pendingItems.contains {
+            let failures = pendingWrites.contains {
                 remote.todos[$0]?.listId == id || apple.todos[$0]?.listId == id
             }
             guard failures || pendingLists.contains(id) else {
@@ -1939,7 +1964,7 @@ public struct BridgeStatus: Equatable, Sendable {
         committed.publication = nil
         // A rejected calendar deletion may still be restored on a later pass.
         let deferredImports = shadow.separateImports?.filter { identifier, _ in
-            survivingLists.contains { contents[$0]?.rows[identifier] != nil }
+            frozenImports.contains(identifier) || survivingLists.contains { contents[$0]?.rows[identifier] != nil }
         }
         committed.separateImports = deferredImports?.isEmpty == false ? deferredImports : nil
         let keepChoice = deferredFields.union(retry.ambiguous)
