@@ -1778,6 +1778,7 @@ import TodoModel
         let fake = Fake()
         fake.lists.append(AppleList(id: "home", name: "Home"))
         fake.rows = (0..<6).map { AppleItem(identifier: String($0), item: TodoItem(title: "Task", listId: "inbox")) }
+        for index in fake.rows.indices { fake.rows[index].item.externalID = "shared" }
         let document = try TodoDocument()
         let store = ShadowStore(url: file)
         let bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
@@ -1798,6 +1799,7 @@ import TodoModel
         try await bridge.pass()
         #expect(bridge.status.reviewingFailedClear)
         #expect(try store.load().rejectedClears?.count == 6)
+        #expect(try store.load().rejectedExactDeletes?.count == 6)
         if disconnect {
             fake.rows.append(AppleItem(identifier: "new", item: TodoItem(title: "New", listId: "home")))
             try await bridge.pass()
@@ -5504,16 +5506,18 @@ extension BridgeTests {
 }
 
 extension BridgeTests {
-    @Test func heldCopiesSurviveInterruptedDelete() async throws {
+    @Test(arguments: ["same", "moved", "both"])
+    func heldCopiesSurviveInterruptedDelete(scenario: String) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
+        fake.lists.append(AppleList(id: "work", name: "Work"))
         let document = try TodoDocument()
         let store = ShadowStore(url: file)
         var bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
         var original = TodoItem(title: "Same", listId: "inbox")
         original.externalID = "shared"
         fake.rows = [AppleItem(identifier: "original", item: original)]
-        bridge.toggles["inbox"] = true
+        bridge.toggles = ["inbox": true, "work": true]
         try await bridge.pass()
         let list = try #require(bridge.documentList(for: "inbox"))
         original.notes = "Pending edit"
@@ -5536,8 +5540,18 @@ extension BridgeTests {
         try store.save(#require(checkpoint))
         fake.rows.removeAll { $0.identifier == "b" }
         fake.rows[0].item.notes = ""
+        if scenario == "both" {
+            var other = fake.rows[0].item
+            other.id = newID()
+            fake.rows.append(AppleItem(identifier: "rotated", item: other))
+        }
+        if scenario != "same" {
+            fake.rows[0].item.listId = "work"
+            fake.rows[0] = AppleItem(identifier: "moved", item: fake.rows[0].item)
+        }
         bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
         try await bridge.pass()
-        #expect(fake.rows.contains { $0.identifier == "a" })
+        #expect(fake.rows.contains { $0.identifier == (scenario == "same" ? "a" : "moved") })
+        if scenario == "both" { #expect(fake.rows.contains { $0.identifier == "rotated" }) }
     }
 }
