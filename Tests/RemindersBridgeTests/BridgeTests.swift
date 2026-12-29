@@ -4034,7 +4034,8 @@ extension BridgeTests {
         }
     }
 
-    @Test func rotatedLiveSiblingSurvivesInterruptedDelete() async throws {
+    @Test(arguments: [false, true])
+    func rotatedLiveSiblingSurvivesInterruptedDelete(edited: Bool) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
         let document = try TodoDocument()
@@ -4054,6 +4055,7 @@ extension BridgeTests {
         fake.afterDelete = nil
         try store.save(#require(checkpoint))
         var survivor = second
+        if edited { survivor.notes = "New notes" }
         survivor.id = newID()
         fake.rows = [AppleItem(identifier: "rotated", item: survivor)]
         bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)

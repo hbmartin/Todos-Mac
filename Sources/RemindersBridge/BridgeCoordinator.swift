@@ -1401,9 +1401,10 @@ public struct BridgeStatus: Equatable, Sendable {
                         // A journal can still name the list that a kept row left.
                         if base == nil, let current = remote.todos[id] { known?.listId = current.listId }
                         let matches: Bool
-                        if remote.todos[id] == nil, let base, shadow.exactDeletes?.contains(id) == true {
+                        if remote.todos[id] == nil, shadow.exactDeletes?.contains(id) == true {
                             matches = SurvivorOwner.deletionOwner(value, list: list, siblings: [value],
-                                baselines: [base], observedDates: shadow.appleCreatedAt) == id
+                                baselines: unmatched.compactMap { appleBaseline($0) },
+                                observedDates: shadow.appleCreatedAt) == id
                         } else {
                             matches = known?.sameFields(as: item) == true
                         }
