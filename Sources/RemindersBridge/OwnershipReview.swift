@@ -70,6 +70,26 @@ enum SurvivorOwner: Equatable {
         return created(lhs) == created(rhs)
     }
 
+    // Local identifiers can rotate during a move. Compare the fetched
+    // contents independently of the old list, across the entire group.
+    static func retryCandidates(
+        _ row: AppleItem, baselines: [TodoItem], observedDates: [String: Date]?,
+        rejected: Set<String>
+    ) -> [String] {
+        baselines.compactMap { base in
+            var item = row.item
+            item.listId = base.listId
+            let date = observedDates?[base.id] ?? .distantPast
+            if date != .distantPast, item.createdAt != .distantPast {
+                guard sameCreation(date, item.createdAt) else { return nil }
+                // A rejected write left the original in Apple. A subsequent
+                // notes edit can still be identified by its remaining fields.
+                if rejected.contains(base.id) { item.notes = base.notes }
+            }
+            return item.sameFields(as: base) ? base.id : nil
+        }
+    }
+
     /// Bind a deletion only to a unique reminder in the owner's list.
     /// A dated match still works after an edit or a local identifier change.
     static func deletionOwner(

@@ -18,6 +18,8 @@ public struct Shadow: Codable {
     // A partially applied batch may leave a single unrelated survivor.
     var exactDeletes: Set<String>?
     var deletionObservations: [String: TodoItem]?
+    var rejectedExactDeletes: Set<String>?
+    var protectedCopies: [String: Set<String>]?
     var deletingCalendar: String?
     var deletingSource: String?
     var linked: [String: Date] = [:]
@@ -1064,20 +1066,20 @@ public struct BridgeStatus: Equatable, Sendable {
             status.relinkReview = nil
         }
         if let id = shadow.deletingCalendar {
-            if let key = shadow.calendars[id], !calendars.contains(where: { $0.id == key }),
-                try document.snapshot().lists[id] == nil {
-                // An account still loading looks just like a successful
-                // delete. Keep the checkpoint until its source returns.
-                // Legacy checkpoints lack a source. Keep their mapping for
-                // the normal unavailable-list review and explicit disconnect.
-                if let source = shadow.deletingSource {
-                    guard gateway.hasSource(source) else { throw BridgeError.incompleteSnapshot }
+            let key = shadow.calendars[id]
+            let missing = key.map { identifier in !calendars.contains { $0.id == identifier } } ?? false
+            let offline = missing && shadow.deletingSource.map { !gateway.hasSource($0) } == true
+            // Let unavailable-list handling expose the disconnect control
+            // even if this account never returns. Keep the checkpoint for
+            // automatic recovery until the user explicitly disconnects.
+            if !offline || key.map({ toggles[$0] == false }) == true {
+                if missing, !offline, shadow.deletingSource != nil, try document.snapshot().lists[id] == nil {
                     shadow.calendars[id] = nil
                 }
+                shadow.deletingCalendar = nil
+                shadow.deletingSource = nil
+                try store.save(shadow)
             }
-            shadow.deletingCalendar = nil
-            shadow.deletingSource = nil
-            try store.save(shadow)
         }
         let requests = toggles
         for (identifier, enabled) in requests {
@@ -1265,6 +1267,7 @@ public struct BridgeStatus: Equatable, Sendable {
         where knownItems[id] != nil && remote.todos[id] == nil {
             knownItems[id] = observed
         }
+        for id in recovered.values { knownItems[id] = nil }
         let unmatchedCounts = occurrences.mapValues { rows in
             rows.count { inverse[$0.identifier] == nil && recovered[$0.identifier] == nil }
         }
@@ -1356,25 +1359,40 @@ public struct BridgeStatus: Equatable, Sendable {
             if key == nil, !newCopies, let external = item.externalID, let candidates = externalIDs[external] {
                 // An exact identifier still wins regardless of fetch order. Every
                 // other candidate could own this row, including synced siblings.
-                let unmatched = candidates.map(\.1).filter { !currentIDs.contains(initialIDs[$0] ?? "") }
+                let unmatched = candidates.map(\.1).filter { id in
+                    !currentIDs.contains(initialIDs[id] ?? "") &&
+                        (remote.todos[id] != nil || shadow.protectedCopies?[id]?.contains(value.identifier) != true)
+                }
                 let hasKept = unmatched.contains { shadow.keptMoves?.contains($0) == true }
                 let remaining = unmatchedCounts[external, default: 0]
                 // Two synced siblings can lose their local identifiers together.
                 let syncedAtRisk = unmatched.contains { shadow.snapshot.todos[$0] != nil && remote.todos[$0] != nil }
                 // Never choose by fetch order, including after a private sibling
                 // has left the snapshot and only one candidate remains.
-                if unmatched.count > 1, unmatched.allSatisfy({
-                    remote.todos[$0] == nil && shadow.exactDeletes?.contains($0) == true
-                }), !deletedCopies.contains(external) {
+                let retrying = unmatched.contains { shadow.exactDeletes?.contains($0) == true }
+                let owners = unmatched.compactMap { appleBaseline($0) }
+                if retrying, !deletedCopies.contains(external), owners.count == unmatched.count,
+                    unmatched.allSatisfy({ remote.todos[$0] == nil }) {
                     let copies = (occurrences[external] ?? []).filter {
                         inverse[$0.identifier] == nil && recovered[$0.identifier] == nil
+                            && !reserved.contains($0.identifier)
                     }
-                    key = SurvivorOwner.deletionOwner(value, list: list, siblings: copies,
-                        baselines: unmatched.compactMap { appleBaseline($0) }, observedDates: shadow.appleCreatedAt)
-                    guard key != nil else {
-                        reserved.insert(value.identifier)
+                    func possibleOwners(_ row: AppleItem) -> [String] {
+                        SurvivorOwner.retryCandidates(row, baselines: owners, observedDates: shadow.appleCreatedAt,
+                            rejected: copies.count == 1 ? shadow.rejectedExactDeletes ?? [] : [])
+                            .filter { shadow.protectedCopies?[$0]?.contains(row.identifier) != true }
+                    }
+                    let matches = possibleOwners(value)
+                    if let owner = matches.first, matches.count == 1,
+                        copies.count(where: { possibleOwners($0).contains(owner) }) == 1 {
+                        key = owner
+                        exactDeletes.insert(owner)
+                    } else if remaining > 1 && (!matches.isEmpty || unmatched.count > 1) {
                         ambiguous.formUnion(unmatched)
                         continue
+                    } else if remaining == 1, matches.count == unmatched.count, matches.count > 1 {
+                        // Every indistinguishable owner was explicitly deleted.
+                        key = matches.min()
                     }
                 } else if remaining > 1, unmatched.contains(where: { shadow.snapshot.todos[$0] != nil }) {
                     // Compare before deleting the calendar. On the next
@@ -1396,8 +1414,8 @@ public struct BridgeStatus: Equatable, Sendable {
                             (occurrences[external]?.count ?? 0) > 1 {
                         // Other rows already have exact owners. They must not
                         // compete with this retry, even with identical fields.
-                        key = SurvivorOwner.deletionOwner(value, list: list, siblings: [value],
-                            baselines: [base], observedDates: shadow.appleCreatedAt)
+                        key = SurvivorOwner.retryCandidates(value, baselines: [base],
+                            observedDates: shadow.appleCreatedAt, rejected: []).first
                     } else {
                         key = only
                     }
@@ -1409,18 +1427,28 @@ public struct BridgeStatus: Equatable, Sendable {
                         ambiguous.formUnion(unmatched)
                         continue
                     }
-                    // Any candidate may own the reminder that is left. A match can
-                    // delete or overwrite a row, so it needs every field to agree.
+                    // Compare dates across lists before matching the survivor.
+                    // Moving a reminder does not change its creation date.
+                    let dated = unmatched.filter { id in
+                        guard let date = shadow.appleCreatedAt?[id], date != .distantPast,
+                            item.createdAt != .distantPast else { return false }
+                        return SurvivorOwner.sameCreation(date, item.createdAt)
+                    }
+                    let completeDates = owners.count == unmatched.count && unmatched.allSatisfy {
+                        (shadow.appleCreatedAt?[$0] ?? .distantPast) != .distantPast
+                    }
+                    let datedLive = completeDates && dated.count == 1 && remote.todos[dated[0]] != nil
                     let options = unmatched.map { id -> SurvivorOwner.Candidate in
                         let base = appleBaseline(id)
                         var known = base ?? shadow.appleJournal?[id] ?? shadow.journal?[id] ?? remote.todos[id]
                         // A journal can still name the list that a kept row left.
                         if base == nil, let current = remote.todos[id] { known?.listId = current.listId }
                         let matches: Bool
-                        if remote.todos[id] == nil, shadow.exactDeletes?.contains(id) == true {
-                            matches = SurvivorOwner.deletionOwner(value, list: list, siblings: [value],
-                                baselines: unmatched.compactMap { appleBaseline($0) },
-                                observedDates: shadow.appleCreatedAt) == id
+                        if datedLive {
+                            matches = dated.first == id
+                        } else if remote.todos[id] == nil, retrying {
+                            matches = completeDates && dated == [id] && SurvivorOwner.retryCandidates(value, baselines: owners,
+                                observedDates: shadow.appleCreatedAt, rejected: []).contains(id)
                         } else {
                             matches = known?.sameFields(as: item) == true
                         }
@@ -1570,7 +1598,7 @@ public struct BridgeStatus: Equatable, Sendable {
         shadow.heldMoves = held.isEmpty ? nil : held
         // A partially matched retry group can contain both skipped rows
         // and proven deletions. Keep the latter in the three-way merge.
-        ambiguous.subtract((shadow.exactDeletes ?? []).intersection(apple.todos.keys))
+        ambiguous.subtract(exactDeletes.union(shadow.exactDeletes ?? []).intersection(apple.todos.keys))
         let ambiguousBaselines = shadow.snapshot.todos.filter { ambiguous.contains($0.key) }
         var planningBase = shadow.snapshot
         // A skipped Apple row is not evidence of deletion.
@@ -1986,7 +2014,15 @@ public struct BridgeStatus: Equatable, Sendable {
         if !exactDeletes.isEmpty {
             shadow.exactDeletes = (shadow.exactDeletes ?? []).union(exactDeletes)
             if shadow.deletionObservations == nil { shadow.deletionObservations = [:] }
-            let groups = Set(exactDeletes.compactMap { knownItems[$0]?.externalID })
+            let groups = Set(exactDeletes.compactMap { (observed[$0] ?? knownItems[$0])?.externalID })
+            // Held and reserved rows have no import ID to pin. Record the
+            // identifiers that coexisted with each proven deletion instead.
+            if shadow.protectedCopies == nil { shadow.protectedCopies = [:] }
+            for id in exactDeletes {
+                guard let external = observed[id]?.externalID, let identifier = ids[id] else { continue }
+                let others = (occurrences[external] ?? []).map(\.identifier).filter { $0 != identifier }
+                shadow.protectedCopies?[id, default: []].formUnion(others)
+            }
             for (id, row) in observed {
                 if exactDeletes.contains(id) { shadow.deletionObservations?[id] = row }
                 // Pin independently imported copies before the first delete,
@@ -2090,7 +2126,11 @@ public struct BridgeStatus: Equatable, Sendable {
         for id in retry.lists { shadow.snapshot.lists[id] = apple.lists[id] }
         shadow.identifiers = imported
         shadow.exactDeletes?.formIntersection(retry.items.union(ambiguousBaselines.keys))
-        shadow.deletionObservations = shadow.deletionObservations?.filter { shadow.exactDeletes?.contains($0.key) == true }
+        shadow.protectedCopies = shadow.protectedCopies?.filter { shadow.exactDeletes?.contains($0.key) == true }
+        // Observations bridge an interrupted write only. A committed retry
+        // already has the current Apple row in its new snapshot.
+        shadow.deletionObservations = nil
+        shadow.rejectedExactDeletes = retry.rejectedDeletes.intersection(shadow.exactDeletes ?? [])
         shadow.appleCreatedAt = shadow.appleCreatedAt?.filter {
             imported[$0.key] != nil || ambiguousBaselines[$0.key] != nil
         }
