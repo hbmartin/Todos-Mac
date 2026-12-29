@@ -3596,6 +3596,75 @@ extension BridgeTests {
         #expect(fake.rows.contains { $0.identifier == "changed" } == !deleted)
     }
 
+    @Test(arguments: [false, true]) func singleReminderBelongsToKeptCandidate(deleted: Bool) async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        let document = try TodoDocument()
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: .init(url: file))
+        var synced = TodoItem(title: "Synced", listId: "inbox")
+        synced.externalID = "shared"
+        fake.rows = [AppleItem(identifier: "old", item: synced)]
+        bridge.toggles["inbox"] = true
+        try await bridge.pass()
+        let id = try #require(try document.snapshot().todos.keys.first)
+        let inbox = try #require(bridge.documentList(for: "inbox"))
+        var kept = TodoItem(title: "Kept", listId: inbox)
+        kept.externalID = synced.externalID
+        try document.edit {
+            $0.todos[kept.id] = kept
+            if deleted { $0.todos[id] = nil }
+        }
+        bridge.shadow.keptMoves = [kept.id]
+        bridge.shadow.journal = [kept.id: kept]
+        // The synced reminder was the duplicate removed in Reminders. The
+        // survivor has a note that only Apple knows about.
+        var survivor = kept
+        survivor.listId = "inbox"
+        survivor.notes = "Added in Reminders"
+        survivor.updatedAt = Date().addingTimeInterval(60)
+        fake.rows = [AppleItem(identifier: "survivor", item: survivor)]
+        try await bridge.pass()
+        #expect(bridge.status.healthy)
+        #expect(fake.rows.map(\.identifier) == ["survivor"])
+        #expect(fake.rows.first?.item.notes == "Added in Reminders")
+        #expect(try document.snapshot().todos.keys.sorted() == [kept.id])
+        #expect(try document.snapshot().todos[kept.id]?.notes == "Added in Reminders")
+    }
+
+    // Neither row matches the reminder that is left, or both do. A deletion of
+    // one must not remove a reminder that the other may still need.
+    @Test(arguments: ["Same", "Renamed in Reminders"])
+    func deletedCandidateDoesNotClaimUnprovenReminder(title: String) async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        let document = try TodoDocument()
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: .init(url: file))
+        var synced = TodoItem(title: "Same", listId: "inbox")
+        synced.externalID = "shared"
+        fake.rows = [AppleItem(identifier: "old", item: synced)]
+        bridge.toggles["inbox"] = true
+        try await bridge.pass()
+        let id = try #require(try document.snapshot().todos.keys.first)
+        let inbox = try #require(bridge.documentList(for: "inbox"))
+        var kept = TodoItem(title: "Same", listId: inbox)
+        kept.externalID = synced.externalID
+        try document.edit {
+            $0.todos[kept.id] = kept
+            $0.todos[id] = nil
+        }
+        bridge.shadow.keptMoves = [kept.id]
+        bridge.shadow.journal = [kept.id: kept]
+        synced.title = title
+        synced.updatedAt = Date().addingTimeInterval(60)
+        fake.rows = [AppleItem(identifier: "survivor", item: synced)]
+        try await bridge.pass()
+        #expect(bridge.status.healthy)
+        #expect(fake.rows.map(\.identifier) == ["survivor"])
+        #expect(fake.rows.first?.item.title == title)
+        #expect(try document.snapshot().todos.keys.sorted() == [kept.id])
+        #expect(try document.snapshot().todos[kept.id]?.title == title)
+    }
+
     @Test func discardKeepsRelinkedRowsMissingFromUnavailableSource() async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
