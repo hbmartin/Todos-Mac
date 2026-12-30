@@ -7,8 +7,9 @@ public struct OwnershipReview: Equatable, Sendable {
     /// The reminder as Apple Reminders has it now. EventKit assigns a new
     /// model ID on every fetch, so `id` holds its Apple identifier instead.
     public let reminder: TodoItem
-    /// The todos still in the document that could own the reminder.
+    /// Includes the last Apple values for any pending deletion on offer.
     public let candidates: [TodoItem]
+    public let deletedCandidates: Set<String>
     /// Included in choice validation so a new list deletion requires fresh consent.
     public let deletingList: String?
 
@@ -27,7 +28,9 @@ public struct OwnershipReview: Equatable, Sendable {
         return parts.joined(separator: " · ")
     }
 
-    init(reminder: TodoItem, identifier: String, candidates: [TodoItem], deletingList: String?) {
+    init(reminder: TodoItem, identifier: String, candidates: [TodoItem], deletingList: String?,
+        deletedCandidates: Set<String> = []) {
+        self.deletedCandidates = deletedCandidates
         self.deletingList = deletingList
         var shown = reminder
         shown.id = identifier
@@ -74,7 +77,7 @@ enum SurvivorOwner: Equatable {
     // contents independently of the old list, across the entire group.
     static func retryCandidates(
         _ row: AppleItem, baselines: [TodoItem], observedDates: [String: Date]?,
-        rejected: Set<String>
+        calendars: [String: String], allowNotesEdit: Set<String>, firstDeletes: Set<String> = []
     ) -> [String] {
         baselines.compactMap { base in
             var item = row.item
@@ -84,7 +87,12 @@ enum SurvivorOwner: Equatable {
                 guard sameCreation(date, item.createdAt) else { return nil }
                 // A rejected write left the original in Apple. A subsequent
                 // notes edit can still be identified by its remaining fields.
-                if rejected.contains(base.id) { item.notes = base.notes }
+                if firstDeletes.contains(base.id), calendars[base.listId] == row.item.listId {
+                    return base.id
+                }
+                if allowNotesEdit.contains(base.id) { item.notes = base.notes }
+            } else if calendars[base.listId] != row.item.listId {
+                return nil
             }
             return item.sameFields(as: base) ? base.id : nil
         }
@@ -116,13 +124,11 @@ enum SurvivorOwner: Equatable {
         // several rows, including another copy's only possible replacement.
         var assigned = [String: String]()
         func assign(_ identifier: String, visited: inout Set<String>) -> Bool {
-            let copy = observations[identifier]
+            // A reservation alone cannot identify an unobserved legacy copy.
+            guard let copy = observations[identifier] else { return false }
             for replacement in replacements {
                 let key = replacement.identifier
-                // Older shadows recorded only identifiers. Require a distinct
-                // interrupted-create reservation for each unknown copy.
-                guard copy.map({ matches(replacement.item, $0) }) ?? reserved.contains(key),
-                    visited.insert(key).inserted else { continue }
+                guard matches(replacement.item, copy), visited.insert(key).inserted else { continue }
                 if let previous = assigned[key], !assign(previous, visited: &visited) { continue }
                 assigned[key] = identifier
                 return true
