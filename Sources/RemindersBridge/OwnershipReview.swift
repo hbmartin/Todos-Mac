@@ -15,6 +15,26 @@ public struct OwnershipReview: Equatable, Sendable {
 
     var identifier: String { reminder.id }
 
+    // Each reminder can remove at most one todo, and several reminders
+    // can compete for the same todo. Find the largest distinct assignment.
+    static func pendingDeletions(_ reviews: [Self], excluding matched: Set<String>) -> Int {
+        var assigned = [String: Int]()
+        func assign(_ index: Int, visited: inout Set<String>) -> Bool {
+            for id in reviews[index].deletedCandidates where !matched.contains(id) {
+                guard visited.insert(id).inserted else { continue }
+                if let previous = assigned[id], !assign(previous, visited: &visited) { continue }
+                assigned[id] = index
+                return true
+            }
+            return false
+        }
+        for index in reviews.indices {
+            var visited = Set<String>()
+            _ = assign(index, visited: &visited)
+        }
+        return assigned.count
+    }
+
     /// One line that tells todos with the same title apart. The notes come
     /// last, because a view may cut the line short.
     public static func summary(of item: TodoItem, list: String? = nil) -> String {
