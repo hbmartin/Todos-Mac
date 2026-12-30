@@ -6110,3 +6110,71 @@ extension BridgeTests {
         #expect(try document.snapshot().todos.isEmpty)
     }
 }
+
+extension BridgeTests {
+    @Test(arguments: ["reviews", "sameSecond", "duplicates"], [false, true])
+    func overlappingDeletionReviews(scenario: String, reversed: Bool) async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        fake.lists.append(AppleList(id: "work", name: "Work"))
+        let document = try TodoDocument()
+        let store = ShadowStore(url: file)
+        var bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        var a = TodoItem(title: "First", listId: "inbox", now: Date(timeIntervalSince1970: 100))
+        a.externalID = "shared"
+        var b = a
+        b.id = newID()
+        b.title = "Second"
+        b.listId = "work"
+        if scenario != "sameSecond" { b.createdAt.addTimeInterval(100) }
+        fake.rows = [AppleItem(identifier: "oldA", item: a), AppleItem(identifier: "oldB", item: b)]
+        bridge.toggles = ["inbox": true, "work": true]
+        try await bridge.pass()
+        try document.edit { $0.todos.removeAll() }
+        var saved = try store.load()
+        saved.exactDeletes = [b.id]
+        saved.rejectedExactDeletes = [b.id]
+        if scenario == "reviews" {
+            saved.protectedCopies = [b.id: ["missing"]]
+            saved.protectedRows = ["missing": b]
+        }
+        try store.save(saved)
+        if scenario != "sameSecond" {
+            a.listId = "work"
+            a.title = "Edited"
+        }
+        fake.rows = [AppleItem(identifier: "a", item: a), AppleItem(identifier: "b", item: b)]
+        if scenario == "duplicates" { fake.rows.append(AppleItem(identifier: "c", item: b)) }
+        if reversed { fake.rows.reverse() }
+        bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        try await bridge.pass()
+        if scenario == "sameSecond" {
+            #expect(fake.rows.isEmpty)
+            #expect(bridge.status.error == nil)
+            return
+        }
+        let first = try #require(bridge.status.ownershipReview)
+        #expect(first.deletedCandidates == [a.id])
+        if scenario == "duplicates" {
+            #expect(bridge.status.error?.contains("Multiple reminders") == true)
+            #expect(bridge.shadow.ambiguousCreates?.contains(b.id) == true)
+            #expect(bridge.shadow.strictDeleteNotes?.contains(b.id) == true)
+        }
+        bridge.resolveOwnership(first, owner: a.id)
+        try await bridge.pass()
+        #expect(try document.snapshot().todos.isEmpty)
+        #expect(!fake.rows.contains { $0.identifier == "a" })
+        if scenario == "duplicates" {
+            b.notes = "Keep this edit"
+            fake.rows = [AppleItem(identifier: "remaining", item: b)]
+        }
+        bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        try await bridge.pass()
+        let second = try #require(bridge.status.ownershipReview)
+        #expect(second.deletedCandidates == [b.id])
+        bridge.resolveOwnership(second, owner: nil)
+        try await bridge.pass()
+        #expect(try document.snapshot().todos.values.map(\.title) == ["Second"])
+        #expect(fake.rows.map(\.item.title) == ["Second"])
+    }
+}

@@ -1242,7 +1242,7 @@ public struct BridgeStatus: Equatable, Sendable {
         }
         let inverse = Dictionary(grouping: ids.keys, by: { ids[$0]! })
         // Quarantine ambiguous interrupted creates without blocking other rows.
-        var ambiguous = Set<String>()
+        var duplicates = Set<String>()
         // A refused cross-list match must stay held after the other
         // calendar leaves the fetch set, including across a restart.
         var held = (shadow.heldMoves ?? [:]).filter { id, identifier in
@@ -1266,7 +1266,7 @@ public struct BridgeStatus: Equatable, Sendable {
                 return value.item.listId == shadow.calendars[pending.listId] && pending.sameFields(as: item)
             }
             if candidates.count > 1 {
-                ambiguous.insert(id)
+                duplicates.insert(id)
                 reserved.formUnion(candidates.map(\.identifier))
                 continue
             }
@@ -1413,18 +1413,20 @@ public struct BridgeStatus: Equatable, Sendable {
                 let rejected = shadow.rejectedExactDeletes ?? []
                 let deleted = Set(owners.compactMap { remote.todos[$0.id] == nil ? $0.id : nil })
                 let firstDeletes = deleted.subtracting(shadow.exactDeletes ?? [])
+                // A date-only move needs review and cannot compete with
+                // a sibling whose list or fields already explain this row.
+                func dateOnlyMove(_ row: AppleItem, owner id: String) -> Bool {
+                    guard firstDeletes.contains(id), var base = appleBaseline(id),
+                        shadow.calendars[base.listId] != row.item.listId else { return false }
+                    base.listId = row.item.listId
+                    return !base.sameFields(as: row.item)
+                }
                 func canRetryDeletion(_ id: String) -> Bool {
                     let protected = shadow.protectedCopies?[id] ?? []
                     let missing = missingHeldCopies[id, default: []]
                     guard !protected.contains(value.identifier), missing.isEmpty || rejected.contains(id),
                         let base = appleBaseline(id) else { return false }
-                    // A date can identify a possible move, but a copy created
-                    // in the same second can have different contents.
-                    if firstDeletes.contains(id), base.listId != list {
-                        var moved = base
-                        moved.listId = list
-                        guard moved.sameFields(as: item) else { return false }
-                    }
+                    guard !dateOnlyMove(value, owner: id) else { return false }
                     let siblings = (occurrences[external] ?? []).filter { inverse[$0.identifier] == nil }
                     return SurvivorOwner.accountsForCopies(value, original: base, siblings: siblings,
                         missing: missing, observations: shadow.protectedRows ?? [:],
@@ -1440,9 +1442,12 @@ public struct BridgeStatus: Equatable, Sendable {
                     missingHeldCopies[id, default: []].isEmpty && shadow.strictDeleteNotes?.contains(id) != true
                 }
                 func possibleOwners(_ row: AppleItem) -> [String] {
-                    SurvivorOwner.retryCandidates(row, baselines: owners, observedDates: shadow.appleCreatedAt,
-                        calendars: shadow.calendars, allowNotesEdit: relaxed, firstDeletes: firstDeletes)
+                    let candidates = SurvivorOwner.retryCandidates(row, baselines: owners,
+                        observedDates: shadow.appleCreatedAt, calendars: shadow.calendars,
+                        allowNotesEdit: relaxed, firstDeletes: firstDeletes)
                         .filter { shadow.protectedCopies?[$0]?.contains(row.identifier) != true }
+                    let supported = candidates.filter { !dateOnlyMove(row, owner: $0) }
+                    return supported.isEmpty ? candidates : supported
                 }
                 let matches = possibleOwners(value).filter { deleted.contains($0) }
                 if !deleted.isEmpty, !deletedCopies.contains(external), deleted.count == unmatched.count,
@@ -1453,7 +1458,7 @@ public struct BridgeStatus: Equatable, Sendable {
                         !available.contains { $0.identifier != value.identifier && possibleOwners($0).contains(id) }
                     }
                     if !matches.isEmpty && !unique {
-                        ambiguous.formUnion(matches)
+                        duplicates.formUnion(matches)
                         continue
                     } else if let owner = matches.min(), matches.allSatisfy(canRetryDeletion) {
                         // Any matching identity was explicitly deleted, even
@@ -1473,7 +1478,7 @@ public struct BridgeStatus: Equatable, Sendable {
                         reviewDeletes = strict.intersection(edited)
                         needsReview = !reviewDeletes.isEmpty
                     } else if remaining > 1 && unmatched.count > 1 {
-                        ambiguous.formUnion(unmatched)
+                        duplicates.formUnion(unmatched)
                         continue
                     }
                 } else if remaining > 1, unmatched.contains(where: { shadow.snapshot.todos[$0] != nil }) {
@@ -1481,7 +1486,7 @@ public struct BridgeStatus: Equatable, Sendable {
                     // fetch an unrelated copy could be the sole survivor.
                     guard deletedCopies.contains(external), unmatched.allSatisfy({ remote.todos[$0] == nil }) else {
                         reserved.insert(value.identifier)
-                        ambiguous.formUnion(unmatched)
+                        duplicates.formUnion(unmatched)
                         continue
                     }
                     exactDeletes.formUnion(unmatched)
@@ -1504,7 +1509,7 @@ public struct BridgeStatus: Equatable, Sendable {
                     // is left to resolve when a single reminder remains.
                     guard remaining == 1, unmatched.allSatisfy({ apple.todos[$0] == nil }) else {
                         reserved.insert(value.identifier)
-                        ambiguous.formUnion(unmatched)
+                        duplicates.formUnion(unmatched)
                         continue
                     }
                     // Compare dates across lists before matching the survivor.
@@ -1593,7 +1598,6 @@ public struct BridgeStatus: Equatable, Sendable {
                         }
                         if involved.count > 1 || unsent { ownershipBlockedLists.formUnion(involved) }
                         awaitingOwner.formUnion(unmatched)
-                        ambiguous.formUnion(unmatched)
                         continue
                     }
                     // A choice isn't proof that the other reminders were deleted
@@ -1612,6 +1616,7 @@ public struct BridgeStatus: Equatable, Sendable {
                     // Pin the new model ID too. A later EventKit fetch generates
                     // a fresh one and another sibling may share the external ID.
                     let owner = choice.1 ?? item.id
+                    if let selected = choice.1, reviewDeletes.contains(selected) { exactDeletes.insert(selected) }
                     shadow.identifiers[owner] = value.identifier
                     if choice.1 == nil {
                         if shadow.separateImports == nil { shadow.separateImports = [:] }
@@ -1681,6 +1686,12 @@ public struct BridgeStatus: Equatable, Sendable {
         shadow.ownershipBlockedLists = ownershipBlockedLists.isEmpty ? nil : ownershipBlockedLists
         status.ownershipReview = ownershipReviews.min { $0.identifier < $1.identifier }
         ownershipChoices.removeAll()
+        // A picker holds the whole group, including siblings with independent
+        // duplicates. A confirmed deletion must still reach reconciliation.
+        let matchedDeletes = exactDeletes.union(shadow.exactDeletes ?? []).intersection(apple.todos.keys)
+        duplicates.subtract(matchedDeletes)
+        awaitingOwner.subtract(matchedDeletes)
+        let ambiguous = duplicates.union(awaitingOwner)
         // A kept reminder can already be in its shared destination, even
         // under a new identifier. Only release it after both matches failed.
         var remainingKept = Set<String>()
@@ -1697,12 +1708,9 @@ public struct BridgeStatus: Equatable, Sendable {
         }
         shadow.keptMoves = remainingKept.isEmpty ? nil : remainingKept
         shadow.heldMoves = held.isEmpty ? nil : held
-        // A partially matched retry group can contain both skipped rows
-        // and proven deletions. Keep the latter in the three-way merge.
-        ambiguous.subtract(exactDeletes.union(shadow.exactDeletes ?? []).intersection(apple.todos.keys))
         // Once duplicates obscure the original, an earlier rejection can no
         // longer justify deleting a survivor whose notes have changed.
-        let uncertain = (shadow.rejectedExactDeletes ?? []).intersection(ambiguous.subtracting(awaitingOwner))
+        let uncertain = (shadow.rejectedExactDeletes ?? []).intersection(duplicates)
         if !uncertain.isSubset(of: shadow.strictDeleteNotes ?? []) {
             shadow.strictDeleteNotes = (shadow.strictDeleteNotes ?? []).union(uncertain)
             try store.save(shadow)
@@ -1761,7 +1769,6 @@ public struct BridgeStatus: Equatable, Sendable {
                         return
                     }
                     // This review is saved before the final sync checkpoint.
-                    let duplicates = ambiguous.subtracting(awaitingOwner)
                     shadow.ambiguousCreates = duplicates.isEmpty ? nil : duplicates
                     shadow.rejectedUnlinks = (shadow.rejectedUnlinks ?? []).union([id])
                     try store.save(shadow)
@@ -2105,8 +2112,6 @@ public struct BridgeStatus: Equatable, Sendable {
             }
         }
         retry.ambiguous = ambiguous.intersection(plan.target.todos.keys)
-        // Rows that wait for an owner have no duplicate to resolve in Reminders.
-        let duplicates = ambiguous.subtracting(awaitingOwner)
         if !duplicates.isEmpty {
             retry.errors.append("Multiple reminders match an interrupted create.")
         }
