@@ -1241,6 +1241,26 @@ public struct BridgeStatus: Equatable, Sendable {
             currentIDs.contains(identifier) && ids[id] == nil {
             ids[id] = identifier
         }
+        // Separate imports held for a calendar decision have an Apple
+        // observation, but no document baseline. Rebind a rotated identifier
+        // only when the unchanged row and its previous owner are unique.
+        let occurrences = Dictionary(grouping: reminders, by: { $0.item.externalID })
+        var unpublished = Set<String>()
+        for (id, previous) in shadow.identifiers where shadow.separateImports?[previous] != nil && remote.todos[id] == nil {
+            guard let external = shadow.separateImports?[previous],
+                let base = shadow.snapshot.todos[id], base.externalID == external else { continue }
+            unpublished.insert(id)
+            guard !currentIDs.contains(previous), !gateway.resolves(previous, list: false),
+                let rows = occurrences[external], rows.count == 1, let row = rows.first,
+                !ids.values.contains(row.identifier),
+                !shadow.snapshot.todos.values.contains(where: { $0.id != id && $0.externalID == external }),
+                !SurvivorOwner.retryCandidates(row, baselines: [base], observedDates: shadow.appleCreatedAt,
+                    calendars: shadow.calendars, allowNotesEdit: []).isEmpty else { continue }
+            ids[id] = row.identifier
+            shadow.identifiers[id] = row.identifier
+            shadow.separateImports?[previous] = nil
+            shadow.separateImports?[row.identifier] = external
+        }
         let inverse = Dictionary(grouping: ids.keys, by: { ids[$0]! })
         // Quarantine ambiguous interrupted creates without blocking other rows.
         var duplicates = Set<String>()
@@ -1278,7 +1298,7 @@ public struct BridgeStatus: Equatable, Sendable {
         // After a calendar delete, a restart can see new copies that were
         // absent from the reviewed fetch. Retire the removed list's owners.
         var knownItems = shadow.snapshot.todos.filter { id, item in
-            shadow.calendars[item.listId] != nil || remote.todos[id] != nil
+            !unpublished.contains(id) && (shadow.calendars[item.listId] != nil || remote.todos[id] != nil)
         }
         let recoveringIDs = (shadow.recoveredItems ?? []).union(held.keys)
             .union((shadow.heldMoves ?? [:]).keys)
@@ -1290,7 +1310,6 @@ public struct BridgeStatus: Equatable, Sendable {
                 knownItems[id]?.externalID = externalID
             }
         }
-        let occurrences = Dictionary(grouping: reminders, by: { $0.item.externalID })
         // Pending deletions stay in the sibling group through private-list
         // filtering and ownership review. Match against the last Apple fetch.
         for (id, observed) in shadow.deletionObservations ?? [:]
@@ -1814,6 +1833,8 @@ public struct BridgeStatus: Equatable, Sendable {
             ambiguousBaselines[id] = row
         }
         var planningBase = shadow.snapshot
+        // Absence from the document cannot delete a still-unpublished import.
+        for id in unpublished { planningBase.todos[id] = nil }
         // A skipped Apple row is not evidence of deletion.
         for id in ambiguousBaselines.keys { planningBase.todos[id] = nil }
         let observed = apple.todos
@@ -2398,9 +2419,6 @@ public struct BridgeStatus: Equatable, Sendable {
         // Keep the observed Apple values as the merge base for pending writes.
         // The document retains the peer's intent, including absent (deleted) rows.
         for id in retry.items {
-            // An unpublished separate import still needs its identifier, but
-            // a baseline would turn a later move into a document deletion.
-            if let row = apple.todos[id], separateImport(row) { continue }
             // Failed disconnect exports still need both pre-save baselines.
             shadow.snapshot.todos[id] = disconnectExports[id] == nil ? apple.todos[id] : nil
         }
