@@ -19,6 +19,7 @@ public struct Shadow: Codable {
     var exactDeletes: Set<String>?
     var deletionObservations: [String: TodoItem]?
     var rejectedExactDeletes: Set<String>?
+    var reviewedDeletes: Set<String>?
     var strictDeleteNotes: Set<String>?
     var protectedCopies: [String: Set<String>]?
     // Keyed by local identifier. Unlike the merge base these observations
@@ -1413,10 +1414,20 @@ public struct BridgeStatus: Equatable, Sendable {
                 let rejected = shadow.rejectedExactDeletes ?? []
                 let deleted = Set(owners.compactMap { remote.todos[$0.id] == nil ? $0.id : nil })
                 let firstDeletes = deleted.subtracting(shadow.exactDeletes ?? [])
-                // List membership cannot break a timestamp tie between
-                // siblings when neither one's contents match the survivor.
+                let available = (occurrences[external] ?? []).filter {
+                    inverse[$0.identifier] == nil && recovered[$0.identifier] == nil &&
+                        !reservedCreates.contains($0.identifier)
+                }
+                let relaxed = rejected.filter { id in
+                    missingHeldCopies[id, default: []].isEmpty && shadow.strictDeleteNotes?.contains(id) != true
+                }
+                // A rejection proves the original survived the write. After a
+                // move, even a notes-only change needs ownership confirmation.
                 func dateOnlyMatch(_ row: AppleItem, owner id: String) -> Bool {
-                    guard firstDeletes.contains(id), var base = appleBaseline(id) else { return false }
+                    guard var base = appleBaseline(id) else { return false }
+                    if relaxed.contains(id), shadow.calendars[base.listId] == row.item.listId {
+                        base.notes = row.item.notes
+                    }
                     base.listId = row.item.listId
                     return !base.sameFields(as: row.item)
                 }
@@ -1433,18 +1444,16 @@ public struct BridgeStatus: Equatable, Sendable {
                 }
                 var needsReview = false
                 var reviewDeletes = Set<String>()
-                let available = (occurrences[external] ?? []).filter {
-                    inverse[$0.identifier] == nil && recovered[$0.identifier] == nil &&
-                        !reservedCreates.contains($0.identifier)
-                }
-                let relaxed = rejected.filter { id in
-                    missingHeldCopies[id, default: []].isEmpty && shadow.strictDeleteNotes?.contains(id) != true
-                }
+                let reviewed = (shadow.reviewedDeletes ?? []).intersection(deleted)
+                let dateCandidates = firstDeletes.union(reviewed)
                 func possibleOwners(_ row: AppleItem) -> [String] {
                     let candidates = SurvivorOwner.retryCandidates(row, baselines: owners,
                         observedDates: shadow.appleCreatedAt, calendars: shadow.calendars,
-                        allowNotesEdit: relaxed, firstDeletes: firstDeletes)
+                        allowNotesEdit: relaxed, allowDateMatch: dateCandidates)
                         .filter { shadow.protectedCopies?[$0]?.contains(row.identifier) != true }
+                    // With just one survivor, a field match cannot rule out
+                    // an edited sibling that moved into the same list.
+                    if available.count == 1 { return candidates }
                     let supported = candidates.filter { !dateOnlyMatch(row, owner: $0) }
                     return supported.isEmpty ? candidates : supported
                 }
@@ -1615,7 +1624,12 @@ public struct BridgeStatus: Equatable, Sendable {
                     // Pin the new model ID too. A later EventKit fetch generates
                     // a fresh one and another sibling may share the external ID.
                     let owner = choice.1 ?? item.id
-                    if let selected = choice.1, reviewDeletes.contains(selected) { exactDeletes.insert(selected) }
+                    if let selected = choice.1, reviewDeletes.contains(selected) {
+                        exactDeletes.insert(selected)
+                        // A later edit after rejection needs a fresh choice
+                        // before treating this reminder as an unrelated import.
+                        shadow.reviewedDeletes = (shadow.reviewedDeletes ?? []).union([selected])
+                    }
                     shadow.identifiers[owner] = value.identifier
                     if choice.1 == nil {
                         if shadow.separateImports == nil { shadow.separateImports = [:] }
@@ -2269,6 +2283,7 @@ public struct BridgeStatus: Equatable, Sendable {
         for id in retry.lists { shadow.snapshot.lists[id] = apple.lists[id] }
         shadow.identifiers = imported
         shadow.exactDeletes?.formIntersection(retry.items.union(ambiguousBaselines.keys))
+        shadow.reviewedDeletes = shadow.reviewedDeletes?.intersection(shadow.exactDeletes ?? [])
         shadow.protectedCopies = shadow.protectedCopies?.filter { shadow.exactDeletes?.contains($0.key) == true }
         let protected = Set((shadow.protectedCopies ?? [:]).values.joined())
         shadow.protectedRows = shadow.protectedRows?.filter { protected.contains($0.key) }

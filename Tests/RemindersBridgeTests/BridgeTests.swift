@@ -6205,3 +6205,59 @@ extension BridgeTests {
         #expect(fake.rows.map(\.item.title) == ["Second"])
     }
 }
+
+extension BridgeTests {
+    @Test(arguments: ["unchanged", "retitled", "movedNotes", "sameDate"])
+    func rejectedOwnershipChoice(scenario: String) async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        fake.lists.append(AppleList(id: "work", name: "Work"))
+        let document = try TodoDocument()
+        let store = ShadowStore(url: file)
+        var bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        var item = TodoItem(title: "Before", listId: "inbox", now: Date(timeIntervalSince1970: 100))
+        item.externalID = "shared"
+        let id = item.id
+        fake.rows = [AppleItem(identifier: "old", item: item)]
+        var sibling = item
+        sibling.id = newID()
+        sibling.title = "After"
+        sibling.listId = "work"
+        if scenario == "sameDate" { fake.rows.append(AppleItem(identifier: "other", item: sibling)) }
+        bridge.toggles = ["inbox": true, "work": true]
+        try await bridge.pass()
+        try document.edit { $0.todos.removeAll() }
+        item.id = newID()
+        item.title = "After"
+        item.listId = "work"
+        fake.rows = [AppleItem(identifier: "chosen", item: item)]
+        try await bridge.pass()
+        let review = try #require(bridge.status.ownershipReview)
+        #expect(review.deletedCandidates.contains(id))
+        fake.rejected.insert("chosen")
+        bridge.resolveOwnership(review, owner: id)
+        try await bridge.pass()
+        #expect(bridge.shadow.rejectedExactDeletes?.contains(id) == true)
+        #expect(try document.snapshot().todos.isEmpty)
+        fake.rejected.removeAll()
+        if scenario == "retitled" { item.title = "Changed again" }
+        if scenario == "movedNotes" {
+            item.listId = "inbox"
+            item.notes = "Keep this"
+        }
+        item.id = newID()
+        fake.rows = [AppleItem(identifier: "rotated", item: item)]
+        bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        try await bridge.pass()
+        #expect(try document.snapshot().todos.isEmpty)
+        if scenario == "retitled" || scenario == "movedNotes" {
+            let retry = try #require(bridge.status.ownershipReview)
+            #expect(retry.deletedCandidates == [id])
+            bridge.resolveOwnership(retry, owner: nil)
+            try await bridge.pass()
+            #expect(try document.snapshot().todos.values.map(\.title) == [item.title])
+        } else {
+            #expect(fake.rows.isEmpty)
+        }
+    }
+}
