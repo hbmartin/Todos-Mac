@@ -1446,7 +1446,10 @@ public struct BridgeStatus: Equatable, Sendable {
                 var needsReview = false
                 var reviewDeletes = Set<String>()
                 let reviewed = (shadow.reviewedDeletes ?? []).intersection(deleted)
-                let dateCandidates = firstDeletes.union(reviewed)
+                // Tracking a standalone rejection must not turn a later
+                // rename into an anonymous import after identifier rotation.
+                let standalone = retries.filter { shadow.protectedCopies?[$0]?.isEmpty == true }
+                let dateCandidates = firstDeletes.union(reviewed).union(standalone)
                 func exactOwners(_ row: AppleItem) -> Set<String> {
                     let exact = SurvivorOwner.retryCandidates(row, baselines: owners,
                         observedDates: shadow.appleCreatedAt, calendars: shadow.calendars, allowNotesEdit: [])
@@ -1467,9 +1470,9 @@ public struct BridgeStatus: Equatable, Sendable {
                     let exact = exactOwners(row)
                     return candidates.filter { id in
                         if exact.contains(id) { return true }
-                        // A notes edit after a move can mimic a sibling even
-                        // when a second reminder matches the old contents.
-                        if movedRetries.contains(id), let base = appleBaseline(id) {
+                        // A notes edit can mimic a sibling even when a
+                        // second reminder matches the old contents.
+                        if retries.contains(id), let base = appleBaseline(id) {
                             var edited = row.item
                             edited.notes = base.notes
                             if SurvivorOwner.matchesFields(edited, baseline: base) { return true }

@@ -6351,7 +6351,7 @@ extension BridgeTests {
 }
 
 extension BridgeTests {
-    @Test(arguments: ["restore", "batch", "disconnect", "rounded", "rejected", "published", "moved", "live"])
+    @Test(arguments: ["restore", "batch", "disconnect", "rounded", "rejected", "published", "moved", "live", "renamed", "notesCopy"])
     func rotatedDeletion(scenario: String) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
@@ -6396,11 +6396,20 @@ extension BridgeTests {
             if scenario == "restore" || scenario == "live" { $0.unlink(inbox) }
             else { $0.todos.removeAll() }
         }
-        if scenario == "moved" || scenario == "rejected" {
+        if ["moved", "rejected", "renamed", "notesCopy"].contains(scenario) {
             fake.rejected = ["old"]
             try await bridge.pass()
             fake.rejected.removeAll()
-            fake.rows[0].item.notes = "Edited"
+            if scenario == "notesCopy" {
+                var copy = original
+                copy.id = newID()
+                fake.rows.append(AppleItem(identifier: "other", item: copy))
+            }
+            if scenario == "renamed" {
+                fake.rows[0].item.title = "New name"
+            } else {
+                fake.rows[0].item.notes = "Edited"
+            }
             if scenario == "moved" {
                 fake.rows[0].item.listId = "work"
                 try document.edit { $0.unlink(work) }
@@ -6431,7 +6440,10 @@ extension BridgeTests {
             bridge.resolve(apply: false)
             try await bridge.pass()
             #expect(try document.snapshot().todos[original.id]?.title == "Edited")
-        case "disconnect", "moved":
+        case "notesCopy":
+            #expect(fake.rows.count == 2)
+            #expect(try document.snapshot().todos.isEmpty)
+        case "disconnect", "moved", "renamed":
             #expect(notified)
             #expect(bridge.status.ownershipReview?.deletedCandidates == [original.id])
             #expect(fake.rows.count == 1)
