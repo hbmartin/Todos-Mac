@@ -6735,6 +6735,32 @@ extension BridgeTests {
         }
     }
 
+    @Test func rejectedRenameKeepsPeerEdit() async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        let item = TodoItem(title: "Original", listId: "inbox")
+        fake.rows = [AppleItem(identifier: "local", item: item)]
+        let document = try TodoDocument()
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: .init(url: file))
+        bridge.toggles["inbox"] = true
+        try await bridge.pass()
+        let list = try #require(bridge.documentList(for: "inbox"))
+        bridge.shadow.snapshot.todos[item.id] = nil
+        bridge.shadow.recoveredItems = [item.id]
+        bridge.shadow.recoveryHeads = document.heads
+        try document.edit {
+            $0.lists[list]?.name = "Renamed"
+            $0.todos[item.id]?.title = "Peer edit"
+        }
+        fake.rejected = ["inbox", item.id]
+        try await bridge.pass()
+        #expect(bridge.shadow.snapshot.todos[item.id]?.title == "Original")
+        fake.rejected = []
+        try await bridge.pass()
+        #expect(fake.rows.first?.item.title == "Peer edit")
+        #expect(try document.snapshot().todos[item.id]?.title == "Peer edit")
+    }
+
     @Test(arguments: ["journal", "saving", "recovered"])
     func heldRecoveryMove(evidence: String) async throws {
         defer { try? FileManager.default.removeItem(at: file) }

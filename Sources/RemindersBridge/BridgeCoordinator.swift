@@ -2429,8 +2429,12 @@ public struct BridgeStatus: Equatable, Sendable {
         shadow.importHeads = nil
         // Keep the observed Apple values as the merge base for pending writes.
         // The document retains the peer's intent, including absent (deleted) rows.
+        // A failed rename also queues a list retry. Only unpublished rows
+        // awaiting calendar deletion should retain their recovery evidence.
+        let restorableLists = survivingLists.union(waitingLists)
         let heldRecovery = retry.items.filter { id in
-            guard let row = apple.todos[id], retry.lists.contains(row.listId) else { return false }
+            guard plan.target.todos[id] == nil, let row = apple.todos[id],
+                restorableLists.contains(row.listId) else { return false }
             return planningBase.todos[id] == nil && !separateImport(row) && restorable(row)
         }
         for id in retry.items where !heldRecovery.contains(id) {
@@ -2574,7 +2578,6 @@ public struct BridgeStatus: Equatable, Sendable {
         var committed = shadow
         committed.publication = nil
         // Both rejected and deferred calendar deletions can still be restored.
-        let restorableLists = survivingLists.union(waitingLists)
         let deferredImports = shadow.separateImports?.filter { identifier, _ in
             frozenImports.contains(identifier) || restorableLists.contains { contents[$0]?.rows[identifier] != nil }
         }
