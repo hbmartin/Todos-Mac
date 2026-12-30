@@ -5517,7 +5517,7 @@ extension BridgeTests {
 }
 
 extension BridgeTests {
-    @Test(arguments: ["same", "moved", "both", "rejected", "survivor"])
+    @Test(arguments: ["same", "moved", "both", "rejected", "survivor", "edited", "twice", "staggered", "private", "together", "removed"])
     func heldCopiesSurviveInterruptedDelete(scenario: String) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
@@ -5531,7 +5531,7 @@ extension BridgeTests {
         bridge.toggles = ["inbox": true, "work": true]
         try await bridge.pass()
         let list = try #require(bridge.documentList(for: "inbox"))
-        original.notes = "Pending edit"
+        if scenario != "edited" { original.notes = "Pending edit" }
         var pending = original
         pending.listId = list
         pending.id = newID()
@@ -5540,6 +5540,7 @@ extension BridgeTests {
             $0.todos[pending.id] = pending
         }
         bridge.shadow.pending[pending.id] = pending
+        bridge.shadow.existingItems[pending.id] = ["original"]
         for key in ["a", "b"] {
             original.id = newID()
             fake.rows.append(AppleItem(identifier: key, item: original))
@@ -5559,13 +5560,42 @@ extension BridgeTests {
             #expect(fake.rows.contains { $0.identifier == "rotated" })
             return
         }
-        if scenario == "rejected" {
+        if ["rejected", "edited", "twice", "staggered", "private", "together", "removed"].contains(scenario) {
             fake.rejected.insert("original")
             try await bridge.pass()
             fake.rejected.removeAll()
-            fake.rows = fake.rows.map { AppleItem(identifier: newID(), item: $0.item) }
+            if scenario == "edited" { fake.rows[2].item.notes = "Keep this note" }
+            if scenario == "private" { fake.rows[2].item.listId = "private" }
+            if scenario == "removed" { fake.rows.removeLast() }
+            if scenario == "together" {
+                for index in fake.rows.indices { fake.rows[index].item.listId = "work" }
+            }
+            if scenario == "twice" || scenario == "staggered" {
+                fake.rows = fake.rows.map { row in
+                    let rotate = scenario == "twice" || row.identifier == "a"
+                    return AppleItem(identifier: rotate ? newID() : row.identifier, item: row.item)
+                }
+                fake.rejected = [fake.rows[0].identifier]
+                bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+                try await bridge.pass()
+                fake.rejected.removeAll()
+            }
+            fake.rows = fake.rows.map { row in
+                let rotate = !["private", "removed", "staggered"].contains(scenario) || row.identifier == "original"
+                return AppleItem(identifier: rotate ? newID() : row.identifier, item: row.item)
+            }
             bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
             try await bridge.pass()
+            if scenario == "edited" {
+                #expect(fake.rows.contains { $0.item.notes == "Keep this note" })
+                return
+            }
+            #expect(!fake.rows.contains { $0.item.notes.isEmpty })
+            if ["private", "removed", "together"].contains(scenario) {
+                #expect(fake.rows.count >= (scenario == "removed" ? 1 : 2))
+                #expect(try document.snapshot().todos.values.allSatisfy { !$0.notes.isEmpty })
+                return
+            }
             #expect(fake.rows.count == 2)
             #expect(try document.snapshot().todos.count == 1)
             return
@@ -5590,5 +5620,138 @@ extension BridgeTests {
         try await bridge.pass()
         #expect(fake.rows.contains { $0.identifier == (scenario == "same" ? "a" : "moved") })
         if scenario == "both" { #expect(fake.rows.contains { $0.identifier == "rotated" }) }
+    }
+}
+
+extension BridgeTests {
+    @Test(arguments: ["crash", "publish", "move", "failed", "restore", "disconnect"])
+    func protectedCalendarCopies(scenario: String) async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        fake.lists[0].sourceIdentifier = "local"
+        fake.lists.append(AppleList(id: "work", name: "Work"))
+        let document = try TodoDocument()
+        let store = ShadowStore(url: file)
+        var bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        var original = TodoItem(title: "Same", listId: "work")
+        original.externalID = "shared"
+        fake.rows = [AppleItem(identifier: "old", item: original)]
+        bridge.toggles = ["inbox": true, "work": true]
+        try await bridge.pass()
+        let inbox = try #require(bridge.documentList(for: "inbox"))
+        let savedList = try document.snapshot().lists[inbox]
+        try document.edit {
+            $0.todos[original.id] = nil
+            if scenario != "disconnect" { $0.unlink(inbox) }
+        }
+        original.id = newID()
+        var copy = original
+        copy.listId = "inbox"
+        fake.rows.append(AppleItem(identifier: "doomed", item: copy))
+        fake.rejected = ["old"]
+        if ["failed", "restore"].contains(scenario) { fake.rejected.insert("inbox") }
+        var checkpoint: Shadow?
+        fake.afterDelete = { [unowned fake] id in
+            guard id == "inbox" else { return }
+            checkpoint = try store.load()
+            if scenario == "move" {
+                fake.rows.append(AppleItem(identifier: "doomed", item: original))
+            }
+        }
+        if scenario == "publish" {
+            bridge = try BridgeCoordinator(gateway: fake, document: document.reader, store: store) { _, _ in
+                throw CocoaError(.fileWriteUnknown)
+            }
+            await #expect(throws: CocoaError.self) { try await bridge.pass() }
+            let saved = try store.load()
+            #expect(saved.calendars[inbox] == nil)
+            #expect(saved.protectedCopies?.values.contains { $0.contains("doomed") } == false)
+        } else {
+            try await bridge.pass()
+        }
+        fake.afterDelete = nil
+        if scenario == "crash" { try store.save(#require(checkpoint)) }
+        if scenario == "failed" || scenario == "disconnect" {
+            fake.rejected = ["old"]
+            bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+            if scenario == "disconnect" { bridge.toggles["inbox"] = false }
+            else { fake.rows.removeLast() }
+            try await bridge.pass()
+            #expect(bridge.documentList(for: "inbox") == nil)
+        }
+        fake.rejected.removeAll()
+        if scenario == "move" || scenario == "restore" {
+            if scenario == "restore" { try document.edit { $0.lists[inbox] = savedList } }
+            fake.rows.removeAll { $0.identifier == "old" }
+            fake.rows[0].item.notes = "Keep"
+        } else {
+            fake.rows[0] = AppleItem(identifier: "rotated", item: original)
+        }
+        bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        try await bridge.pass()
+        #expect(!fake.rows.contains { $0.identifier == "rotated" })
+        if scenario == "move" || scenario == "restore" {
+            #expect(fake.rows.contains { $0.item.notes == "Keep" })
+        }
+    }
+}
+
+extension BridgeTests {
+    @Test(arguments: ["ambiguous", "interrupted", "blocked", "distinct"])
+    func staleDeletionEvidence(scenario: String) async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        let document = try TodoDocument()
+        let store = ShadowStore(url: file)
+        var bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        var item = TodoItem(title: "Original", listId: "inbox")
+        item.externalID = "shared"
+        fake.rows = [AppleItem(identifier: "old", item: item)]
+        if scenario == "blocked" {
+            item.id = newID()
+            fake.rows.append(AppleItem(identifier: "other", item: item))
+        }
+        bridge.toggles["inbox"] = true
+        try await bridge.pass()
+        try document.edit { $0.todos.removeAll() }
+        fake.rejected = ["old", "other"]
+        item.id = newID()
+        if scenario != "blocked" {
+            var sibling = item
+            sibling.createdAt.addTimeInterval(100)
+            fake.rows.append(AppleItem(identifier: "sibling", item: sibling))
+        }
+        try await bridge.pass()
+        fake.rejected.removeAll()
+        var saved = try store.load()
+        if scenario == "blocked" {
+            let id = try #require(saved.identifiers.first { $0.value == "old" }?.key)
+            saved.protectedCopies?[id, default: []].insert("held")
+            try store.save(saved)
+        } else if scenario == "interrupted" {
+            var checkpoint: Shadow?
+            fake.afterDelete = { _ in checkpoint = try store.load() }
+            bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+            try await bridge.pass()
+            fake.afterDelete = nil
+            try store.save(#require(checkpoint))
+            item.notes = "Keep"
+        } else if scenario == "ambiguous" {
+            fake.rows.removeFirst()
+            for _ in 0..<2 {
+                item.id = newID()
+                fake.rows.append(AppleItem(identifier: newID(), item: item))
+            }
+            try await bridge.pass()
+            #expect(bridge.status.held > 0 || !bridge.status.healthy)
+            item.notes = "Keep"
+        }
+        if scenario == "distinct" || scenario == "blocked" { fake.rows.removeAll() }
+        else { fake.rows.removeAll { $0.identifier != "sibling" } }
+        item.id = newID()
+        fake.rows.append(AppleItem(identifier: "survivor", item: item))
+        bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        try await bridge.pass()
+        #expect(fake.rows.contains { $0.identifier == "survivor" } == (scenario != "distinct"))
     }
 }
