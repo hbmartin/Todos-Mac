@@ -1418,9 +1418,8 @@ public struct BridgeStatus: Equatable, Sendable {
                     inverse[$0.identifier] == nil && recovered[$0.identifier] == nil &&
                         !reservedCreates.contains($0.identifier)
                 }
-                let relaxed = rejected.filter { id in
-                    missingHeldCopies[id, default: []].isEmpty && shadow.strictDeleteNotes?.contains(id) != true
-                }
+                let retries = rejected.intersection(deleted).filter { missingHeldCopies[$0, default: []].isEmpty }
+                let relaxed = retries.subtracting(shadow.strictDeleteNotes ?? [])
                 // A rejection proves the original survived the write. After a
                 // move, even a notes-only change needs ownership confirmation.
                 func dateOnlyMatch(_ row: AppleItem, owner id: String) -> Bool {
@@ -1447,14 +1446,22 @@ public struct BridgeStatus: Equatable, Sendable {
                 let reviewed = (shadow.reviewedDeletes ?? []).intersection(deleted)
                 let dateCandidates = firstDeletes.union(reviewed)
                 func possibleOwners(_ row: AppleItem) -> [String] {
+                    // A moved notes edit can still compete after a duplicate
+                    // hold disables automatic retries. Keep it in the review.
+                    let movedRetries = retries.filter { id in
+                        guard let base = appleBaseline(id) else { return false }
+                        return shadow.calendars[base.listId] != row.item.listId
+                    }
                     let candidates = SurvivorOwner.retryCandidates(row, baselines: owners,
                         observedDates: shadow.appleCreatedAt, calendars: shadow.calendars,
-                        allowNotesEdit: relaxed, allowDateMatch: dateCandidates)
+                        allowNotesEdit: relaxed.union(movedRetries), allowDateMatch: dateCandidates)
                         .filter { shadow.protectedCopies?[$0]?.contains(row.identifier) != true }
                     // With just one survivor, a field match cannot rule out
                     // an edited sibling that moved into the same list.
                     if available.count == 1 { return candidates }
-                    let supported = candidates.filter { !dateOnlyMatch(row, owner: $0) }
+                    let supported = candidates.filter { id in
+                        movedRetries.contains(id) || !dateOnlyMatch(row, owner: id)
+                    }
                     return supported.isEmpty ? candidates : supported
                 }
                 let matches = possibleOwners(value).filter { deleted.contains($0) }

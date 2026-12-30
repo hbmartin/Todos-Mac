@@ -6112,7 +6112,7 @@ extension BridgeTests {
 }
 
 extension BridgeTests {
-    @Test(arguments: ["reviews", "sameSecond", "duplicates", "survivor", "retryCopy"], [false, true])
+    @Test(arguments: ["reviews", "sameSecond", "duplicates", "survivor", "retryCopy", "movedRival"], [false, true])
     func overlappingDeletionReviews(scenario: String, reversed: Bool) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
@@ -6124,7 +6124,11 @@ extension BridgeTests {
         a.externalID = "shared"
         var b = a
         b.id = newID()
-        b.title = "Second"
+        if scenario == "movedRival" {
+            b.notes = "Edited"
+        } else {
+            b.title = "Second"
+        }
         b.listId = "work"
         if scenario == "reviews" || scenario == "duplicates" { b.createdAt.addTimeInterval(100) }
         fake.rows = [AppleItem(identifier: "oldA", item: a), AppleItem(identifier: "oldB", item: b)]
@@ -6148,6 +6152,10 @@ extension BridgeTests {
         var saved = try store.load()
         saved.exactDeletes = [b.id]
         saved.rejectedExactDeletes = [b.id]
+        if scenario == "movedRival" {
+            saved.exactDeletes = [a.id, b.id]
+            saved.rejectedExactDeletes = [a.id, b.id]
+        }
         if scenario == "reviews" {
             saved.protectedCopies = [b.id: ["missing"]]
             saved.protectedRows = ["missing": b]
@@ -6156,7 +6164,7 @@ extension BridgeTests {
         if scenario == "retryCopy" {
             b.listId = "inbox"
             a.title = "Unrelated"
-        } else if scenario != "sameSecond" {
+        } else if scenario != "sameSecond" && scenario != "movedRival" {
             a.listId = "work"
             a.title = "Edited"
         }
@@ -6165,6 +6173,16 @@ extension BridgeTests {
         if reversed { fake.rows.reverse() }
         bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
         try await bridge.pass()
+        if scenario == "movedRival" {
+            // Either row may be the other list's original after a move
+            // and notes edit. A same-list copy must not win by elimination.
+            #expect(fake.rows.count == 2)
+            bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+            try await bridge.pass()
+            #expect(fake.rows.count == 2)
+            #expect(try document.snapshot().todos.isEmpty)
+            return
+        }
         if scenario == "sameSecond" {
             #expect(fake.rows.isEmpty)
             #expect(bridge.status.error == nil)
