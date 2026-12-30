@@ -5941,7 +5941,7 @@ extension BridgeTests {
 }
 
 extension BridgeTests {
-    @Test(arguments: ["unrelated", "undated", "edited", "notes", "protected", "kept", "held", "blocked"])
+    @Test(arguments: ["unrelated", "undated", "edited", "notes", "protected", "kept", "held", "blocked", "disconnect", "movedEdit"])
     func deletedOwnerEvidence(scenario: String) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
@@ -5958,7 +5958,8 @@ extension BridgeTests {
         let inbox = try #require(bridge.documentList(for: "inbox"))
         try document.edit { $0.todos[id] = nil }
         original.id = newID()
-        if ["unrelated", "edited"].contains(scenario) {
+        if ["unrelated", "edited", "movedEdit"].contains(scenario) {
+            if scenario == "movedEdit" { original.listId = "work" }
             original.title = "Changed"
             if scenario == "unrelated" { original.createdAt.addTimeInterval(100) }
         } else {
@@ -5975,9 +5976,11 @@ extension BridgeTests {
                 original.createdAt = .distantPast
                 original.listId = "work"
             }
-            if scenario == "protected" || scenario == "blocked" {
+            if ["protected", "blocked", "disconnect"].contains(scenario) {
+                var protected = original
+                if scenario == "disconnect" { protected.listId = "work" }
                 saved.protectedCopies = [id: ["copy"]]
-                saved.protectedRows = ["copy": original]
+                saved.protectedRows = ["copy": protected]
             }
             if scenario == "held" {
                 original.title = "Observed"
@@ -6005,6 +6008,19 @@ extension BridgeTests {
             bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
             try await bridge.pass()
         }
+        if scenario == "disconnect" {
+            let review = try #require(bridge.status.ownershipReview)
+            bridge.toggle("work", enabled: false)
+            try await bridge.pass()
+            #expect(bridge.status.ownershipReview == review)
+            #expect(fake.rows.map(\.identifier) == ["new"])
+            bridge.resolveOwnership(review, owner: nil)
+            try await bridge.pass()
+            try await bridge.pass()
+            #expect(bridge.documentList(for: "work") == nil)
+            #expect(try document.snapshot().todos.count == 1)
+            return
+        }
         if scenario == "blocked" {
             #expect(try document.snapshot().todos.isEmpty)
             #expect(fake.rows.count == 1)
@@ -6023,6 +6039,38 @@ extension BridgeTests {
             #expect(fake.rows.map(\.identifier) == ["copy"])
         }
         if scenario == "kept" { #expect(fake.rows.map(\.item.title) == ["Kept"]) }
+    }
+
+    @Test func pendingReviewRetainsUnlistedDeletedSibling() async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        let document = try TodoDocument()
+        let store = ShadowStore(url: file)
+        var bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        var live = TodoItem(title: "Live", listId: "inbox", now: .distantPast)
+        live.externalID = "shared"
+        var deleted = live
+        deleted.id = newID()
+        deleted.title = "Deleted"
+        fake.rows = [AppleItem(identifier: "live", item: live), AppleItem(identifier: "deleted", item: deleted)]
+        bridge.toggles["inbox"] = true
+        try await bridge.pass()
+        try document.edit { $0.todos[deleted.id] = nil }
+        var survivor = live
+        survivor.id = newID()
+        survivor.title = "Survivor"
+        fake.rows = [AppleItem(identifier: "new", item: survivor)]
+        try await bridge.pass()
+        let review = try #require(bridge.status.ownershipReview)
+        #expect(review.candidates.map(\.id) == [live.id])
+        bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        try await bridge.pass()
+        #expect(bridge.status.ownershipReview == review)
+        bridge.resolveOwnership(review, owner: nil)
+        try await bridge.pass()
+        let todos = try document.snapshot().todos
+        #expect(todos[live.id]?.title == "Live")
+        #expect(todos.values.map(\.title).sorted() == ["Live", "Survivor"])
     }
 
     @Test func survivingSubsetOfDeletedSiblings() async throws {

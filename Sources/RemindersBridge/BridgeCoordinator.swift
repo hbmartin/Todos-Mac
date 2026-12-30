@@ -1566,7 +1566,15 @@ public struct BridgeStatus: Equatable, Sendable {
                         ownershipReviews.append(review)
                         var involved: Set<String> = [list]
                         var unsent = false
-                        for id in reviewIDs {
+                        // Even siblings omitted from the picker affect whether the
+                        // next fetch can assign this reminder automatically.
+                        for id in unmatched {
+                            for identifier in shadow.protectedCopies?[id] ?? [] {
+                                if let calendar = shadow.protectedRows?[identifier]?.listId,
+                                    let source = documentList(for: calendar) {
+                                    involved.insert(source)
+                                }
+                            }
                             let base = shadow.snapshot.todos[id]
                             if let base { involved.insert(base.listId) }
                             if let current = remote.todos[id] {
@@ -1577,8 +1585,8 @@ public struct BridgeStatus: Equatable, Sendable {
                             }
                         }
                         if involved.count > 1 || unsent { ownershipBlockedLists.formUnion(involved) }
-                        awaitingOwner.formUnion(reviewIDs)
-                        ambiguous.formUnion(reviewIDs)
+                        awaitingOwner.formUnion(unmatched)
+                        ambiguous.formUnion(unmatched)
                         continue
                     }
                     // A choice isn't proof that the other reminders were deleted

@@ -85,11 +85,10 @@ enum SurvivorOwner: Equatable {
             let date = observedDates?[base.id] ?? .distantPast
             if date != .distantPast, item.createdAt != .distantPast {
                 guard sameCreation(date, item.createdAt) else { return nil }
+                // A move preserves the creation date even if every editable field changed.
+                if firstDeletes.contains(base.id) { return base.id }
                 // A rejected write left the original in Apple. A subsequent
                 // notes edit can still be identified by its remaining fields.
-                if firstDeletes.contains(base.id), calendars[base.listId] == row.item.listId {
-                    return base.id
-                }
                 if allowNotesEdit.contains(base.id) { item.notes = base.notes }
             } else if calendars[base.listId] != row.item.listId {
                 return nil
