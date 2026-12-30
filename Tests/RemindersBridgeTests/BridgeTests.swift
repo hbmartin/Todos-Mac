@@ -6735,8 +6735,133 @@ extension BridgeTests {
         }
     }
 
-    @Test(arguments: [false, true], [false, true])
-    func separateImportSurvivesHeldListRestore(move: Bool, rotate: Bool) async throws {
+    @Test func rejectedRenameKeepsPeerEdit() async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        let item = TodoItem(title: "Original", listId: "inbox")
+        fake.rows = [AppleItem(identifier: "local", item: item)]
+        let document = try TodoDocument()
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: .init(url: file))
+        bridge.toggles["inbox"] = true
+        try await bridge.pass()
+        let list = try #require(bridge.documentList(for: "inbox"))
+        bridge.shadow.snapshot.todos[item.id] = nil
+        bridge.shadow.recoveredItems = [item.id]
+        bridge.shadow.recoveryHeads = document.heads
+        try document.edit {
+            $0.lists[list]?.name = "Renamed"
+            $0.todos[item.id]?.title = "Peer edit"
+        }
+        fake.rejected = ["inbox", item.id]
+        try await bridge.pass()
+        #expect(bridge.shadow.snapshot.todos[item.id]?.title == "Original")
+        fake.rejected = []
+        try await bridge.pass()
+        #expect(fake.rows.first?.item.title == "Peer edit")
+        #expect(try document.snapshot().todos[item.id]?.title == "Peer edit")
+    }
+
+    @Test(arguments: ["journal", "saving", "recovered"], ["move", "reject", "rotate", "interrupt"])
+    func heldRecovery(evidence: String, action: String) async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        fake.lists.append(AppleList(id: "work", name: "Work"))
+        let store = ShadowStore(url: file)
+        let document = try TodoDocument()
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        bridge.toggles = ["inbox": true, "work": true]
+        var owner = TodoItem(title: "Original", listId: "inbox")
+        owner.externalID = "shared"
+        fake.rows = [AppleItem(identifier: "old", item: owner)]
+        for index in 0..<5 {
+            fake.rows.append(AppleItem(identifier: "work-\(index)", item: TodoItem(title: "Task", listId: "work")))
+        }
+        fake.rows[1].item.externalID = "recovery"
+        try await bridge.pass()
+        let list = try #require(bridge.documentList(for: "work"))
+        let id = fake.rows[1].item.id
+        let original = try #require(bridge.shadow.snapshot.todos[id])
+        bridge.shadow.snapshot.todos[id] = nil
+        switch evidence {
+        case "journal": bridge.shadow.journal = [id: original]
+        case "saving": bridge.shadow.saving = [id: original]
+        default:
+            bridge.shadow.recoveredItems = [id]
+            bridge.shadow.recoveryHeads = document.heads
+        }
+        try store.save(bridge.shadow)
+        try document.edit {
+            $0.unlink(list)
+            $0.todos[owner.id] = nil
+        }
+        owner.id = newID()
+        owner.title = "Changed"
+        fake.rows[0] = AppleItem(identifier: "changed", item: owner)
+        if action == "reject" || action == "rotate" {
+            fake.rows[1].item.completed = true
+            fake.rows[1].item.updatedAt = Date(timeIntervalSinceNow: -3600)
+        }
+        try await bridge.pass()
+        let held = try store.load()
+        #expect(held.snapshot.todos[id] == nil)
+        #expect(held.identifiers[id] == "work-0")
+        #expect(held.journal?[id] != nil || held.saving?[id] != nil || held.recoveredItems?.contains(id) == true)
+        if action == "rotate" {
+            var rotated = fake.rows[1].item
+            rotated.id = newID()
+            fake.rows[1] = AppleItem(identifier: "rotated", item: rotated)
+        }
+        var interrupt = false
+        let resumed = try BridgeCoordinator(gateway: fake, document: document, store: store) {
+            if interrupt { throw BridgeError.access }
+        }
+        let start = ContinuousClock.now
+        resumed.now = { start }
+        try await resumed.pass()
+        let review = try #require(resumed.status.ownershipReview)
+        if action == "move" {
+            fake.rows[1].item.listId = "inbox"
+            resumed.resolveOwnership(review, owner: nil)
+            try await resumed.pass()
+            #expect(fake.rows.contains { $0.identifier == "work-0" })
+            #expect(try document.snapshot().todos[id]?.listId == resumed.documentList(for: "inbox"))
+            return
+        }
+        let deleted = try #require(review.deletedCandidates.first)
+        resumed.resolveOwnership(review, owner: deleted)
+        try await resumed.pass()
+        #expect(resumed.status.held == 6)
+        if action == "reject" {
+            fake.rejected.insert("work")
+            resumed.resolve(apply: true)
+            for seconds in [0, 1, 5, 35] {
+                resumed.now = { start.advanced(by: .seconds(seconds)) }
+                try await resumed.pass()
+                #expect(try store.load().identifiers[id] == "work-0")
+            }
+            #expect(fake.calendarDeleteAttempts == 3)
+            try await resumed.pass()
+            #expect(resumed.status.held == 5)
+        }
+        resumed.resolve(apply: false)
+        if action == "interrupt" {
+            interrupt = true
+            await #expect(throws: BridgeError.self) { try await resumed.pass() }
+            #expect(try document.snapshot().todos[id] != nil)
+            try document.edit { $0.todos[id] = nil }
+            let restarted = try BridgeCoordinator(gateway: fake, document: document, store: store)
+            try await restarted.pass()
+            #expect(try document.snapshot().todos[id] == nil)
+            #expect(!fake.rows.contains { $0.identifier == "work-0" })
+        } else {
+            try await resumed.pass()
+            #expect(try document.snapshot().todos[id]?.completed == true)
+            #expect(resumed.shadow.identifiers[id] == (action == "rotate" ? "rotated" : "work-0"))
+        }
+    }
+
+    @Test(arguments: ["move", "restore", "disconnect", "interrupt", "copy", "discard"], [false, true])
+    func separateImportSurvivesHeldListRestore(action: String, rotate: Bool) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
         fake.lists.append(AppleList(id: "work", name: "Work"))
@@ -6775,12 +6900,61 @@ extension BridgeTests {
         try await bridge.pass()
         #expect(try store.load().separateImports?["a-work"] == "work-group")
         #expect(bridge.shadow.identifiers.values.contains("a-work"))
+        if action == "copy" {
+            var copy = work
+            copy.id = newID()
+            copy.listId = "inbox"
+            fake.rows.append(AppleItem(identifier: "history", item: copy))
+            try await bridge.pass()
+            if rotate {
+                let review = try #require(bridge.status.ownershipReview)
+                bridge.resolveOwnership(review, owner: inboxOwner)
+                try await bridge.pass()
+                fake.rejected.insert("work")
+                bridge.resolve(apply: true)
+                try await bridge.pass()
+            }
+            fake.rows.removeAll { $0.identifier == "a-work" }
+            try await bridge.pass()
+            #expect(try document.snapshot().todos.values.allSatisfy { !$0.completed })
+            #expect(fake.rows.contains { $0.identifier == "history" })
+            return
+        }
+        if action == "discard" {
+            let key = try #require(bridge.shadow.identifiers.first { $0.value == "a-work" }?.key)
+            bridge.shadow.snapshot.todos[key]?.externalID = nil
+            fake.rows[0].item.listId = "inbox"
+            let review = try #require(bridge.status.ownershipReview)
+            bridge.resolveOwnership(review, owner: nil)
+            try await bridge.pass()
+            #expect(fake.rows.contains { $0.identifier == "a-work" })
+            #expect(try document.snapshot().todos.values.filter { $0.completed }.count == 1)
+            return
+        }
         fake.rows[0].item.id = newID()
         let identifier = rotate ? "rotated-work" : "a-work"
         fake.rows[0] = AppleItem(identifier: identifier, item: fake.rows[0].item)
-        let resumed = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        if rotate {
+            // Broad lookups can still resolve a retired identifier.
+            fake.rows[2].item.externalID = "a-work"
+        }
+        var interrupt = false
+        let resumed = try BridgeCoordinator(gateway: fake, document: document, store: store) {
+            if interrupt { throw BridgeError.access }
+        }
         try await resumed.pass()
-        if move {
+        if action == "disconnect" {
+            resumed.toggles["inbox"] = false
+            fake.rows[0].item.listId = "inbox"
+            try await resumed.pass()
+            #expect(try document.snapshot().todos.values.allSatisfy { !$0.completed })
+            #expect(try store.load().separateImports?[identifier] == "work-group")
+            resumed.toggles["inbox"] = true
+            try await resumed.pass()
+            #expect(try document.snapshot().todos.values.filter { $0.completed }.count == 1)
+            return
+        }
+        if action == "move" {
             fake.rows[0].item.listId = "inbox"
             let review = try #require(resumed.status.ownershipReview)
             resumed.resolveOwnership(review, owner: nil)
@@ -6798,6 +6972,17 @@ extension BridgeTests {
         try await resumed.pass()
         #expect(resumed.status.held == 6)
         resumed.resolve(apply: false)
+        if action == "interrupt" {
+            interrupt = true
+            await #expect(throws: BridgeError.self) { try await resumed.pass() }
+            let imported = try #require(try document.snapshot().todos.values.first(where: \.completed))
+            try document.edit { $0.todos[imported.id] = nil }
+            let restarted = try BridgeCoordinator(gateway: fake, document: document, store: store)
+            try await restarted.pass()
+            #expect(try document.snapshot().todos.values.allSatisfy { !$0.completed })
+            #expect(!fake.rows.contains { $0.identifier == identifier })
+            return
+        }
         try await resumed.pass()
         try await resumed.pass()
         #expect(try document.snapshot().todos.values.filter { $0.completed }.count == 1)

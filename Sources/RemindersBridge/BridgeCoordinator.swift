@@ -44,6 +44,9 @@ public struct Shadow: Codable {
     var confirmedClears: [String: TodoItem]?
     var rejectedClears: Set<String>?
     var recoveredItems: Set<String>?
+    // Last Apple values for recovery rows awaiting calendar deletion.
+    // They identify a rotated reminder without establishing a document baseline.
+    var heldRecoveryRows: [String: TodoItem]?
     var journal: [String: TodoItem]?
     // Older shadows have only the document half of a save.
     var appleJournal: [String: TodoItem]?
@@ -84,6 +87,7 @@ public struct Shadow: Codable {
         normalizedText?[id] = nil
         saving?[id] = nil
         recoveredItems?.remove(id)
+        heldRecoveryRows?[id] = nil
         heldMoves?[id] = nil
     }
 
@@ -130,7 +134,11 @@ public struct Shadow: Codable {
             for row in publication.rows.values {
                 // The import reached the document before the final checkpoint.
                 // A later absence is a deletion, even for pre-sharing history.
-                if let identifier = identifiers[row.id], let external = separateImports?[identifier],
+                if heldRecoveryRows?[row.id] != nil {
+                    importHeads = publication.heads
+                    snapshot.todos[row.id] = row
+                    forgetRecovery(row.id)
+                } else if let identifier = identifiers[row.id], let external = separateImports?[identifier],
                     row.externalID == external {
                     importHeads = publication.heads
                     snapshot.todos[row.id] = row
@@ -1241,25 +1249,33 @@ public struct BridgeStatus: Equatable, Sendable {
             currentIDs.contains(identifier) && ids[id] == nil {
             ids[id] = identifier
         }
-        // Separate imports held for a calendar decision have an Apple
+        // Imports held for a calendar decision have an Apple
         // observation, but no document baseline. Rebind a rotated identifier
         // only when the unchanged row and its previous owner are unique.
         let occurrences = Dictionary(grouping: reminders, by: { $0.item.externalID })
         var unpublished = Set<String>()
-        for (id, previous) in shadow.identifiers where shadow.separateImports?[previous] != nil && remote.todos[id] == nil {
-            guard let external = shadow.separateImports?[previous],
-                let base = shadow.snapshot.todos[id], base.externalID == external else { continue }
+        for (id, previous) in shadow.identifiers where remote.todos[id] == nil {
+            let separate = shadow.separateImports?[previous]
+            let observation = shadow.heldRecoveryRows?[id]
+            guard let external = separate ?? observation?.externalID else { continue }
+            // Discard may have cleared the external ID on the observation.
+            // Only a rebind needs that evidence.
             unpublished.insert(id)
-            guard !currentIDs.contains(previous), !gateway.resolves(previous, list: false),
+            guard let base = observation ?? shadow.snapshot.todos[id], base.externalID == external,
+                !currentIDs.contains(previous), gateway.reminderCalendar(previous) == nil,
                 let rows = occurrences[external], rows.count == 1, let row = rows.first,
                 !ids.values.contains(row.identifier),
+                shadow.protectedCopies?[id]?.contains(row.identifier) != true,
                 !shadow.snapshot.todos.values.contains(where: { $0.id != id && $0.externalID == external }),
+                shadow.heldRecoveryRows?.values.contains(where: { $0.id != id && $0.externalID == external }) != true,
                 !SurvivorOwner.retryCandidates(row, baselines: [base], observedDates: shadow.appleCreatedAt,
                     calendars: shadow.calendars, allowNotesEdit: []).isEmpty else { continue }
             ids[id] = row.identifier
             shadow.identifiers[id] = row.identifier
-            shadow.separateImports?[previous] = nil
-            shadow.separateImports?[row.identifier] = external
+            if let separate {
+                shadow.separateImports?[previous] = nil
+                shadow.separateImports?[row.identifier] = separate
+            }
         }
         let inverse = Dictionary(grouping: ids.keys, by: { ids[$0]! })
         // Quarantine ambiguous interrupted creates without blocking other rows.
@@ -1849,7 +1865,7 @@ public struct BridgeStatus: Equatable, Sendable {
             for key in keys where apple.todos[key]?.listId == id || shadow.snapshot.todos[key]?.listId == id
                 || remote.todos[key]?.listId == id {
                 if awaitingOwner.contains(key) { continue }
-                let base = shadow.snapshot.todos[key]
+                let base = unpublished.contains(key) ? nil : shadow.snapshot.todos[key]
                 guard let current = remote.todos[key] else {
                     if base == nil, let row = apple.todos[key],
                         let saved = shadow.appleJournal?[key] ?? shadow.journal?[key],
@@ -2092,10 +2108,11 @@ public struct BridgeStatus: Equatable, Sendable {
             guard let identifier = ids[item.id], let external = shadow.separateImports?[identifier] else { return false }
             return item.externalID == external
         }
+        func hasRecoveryEvidence(_ id: String) -> Bool {
+            shadow.journal?[id] != nil || shadow.saving?[id] != nil || shadow.recoveredItems?.contains(id) == true
+        }
         func restorable(_ item: TodoItem) -> Bool {
-            let id = item.id
-            return separateImport(item) || planningBase.todos[id] != nil || shadow.journal?[id] != nil
-                || shadow.saving?[id] != nil || shadow.recoveredItems?.contains(id) == true
+            separateImport(item) || planningBase.todos[item.id] != nil || hasRecoveryEvidence(item.id)
         }
         // Check the independent batch before setting it aside for a failed
         // Clear. Answering a picker must not split six deletes into five and one.
@@ -2297,7 +2314,15 @@ public struct BridgeStatus: Equatable, Sendable {
             shadow.appleCreatedAt?[id] = row.createdAt
         }
         exactDeletes.formUnion((shadow.exactDeletes ?? []).intersection(plan.deleteTodos))
-        if !exactDeletes.isEmpty {
+        // An unpublished import can also outlive a calendar decision.
+        // A copy seen alongside it cannot prove an identifier rotation.
+        let heldImports = Set(observed.values.compactMap { row -> String? in
+            guard waitingLists.contains(row.listId) || plan.deleteLists.contains(row.listId),
+                plan.target.todos[row.id] == nil, planningBase.todos[row.id] == nil,
+                restorable(row) else { return nil }
+            return row.id
+        })
+        if !exactDeletes.isEmpty || !heldImports.isEmpty {
             shadow.exactDeletes = (shadow.exactDeletes ?? []).union(exactDeletes)
             if shadow.deletionObservations == nil { shadow.deletionObservations = [:] }
             let groups = Set(exactDeletes.compactMap { (observed[$0] ?? knownItems[$0])?.externalID })
@@ -2305,7 +2330,7 @@ public struct BridgeStatus: Equatable, Sendable {
             // identifiers that coexisted with each proven deletion instead.
             if shadow.protectedCopies == nil { shadow.protectedCopies = [:] }
             if shadow.protectedRows == nil { shadow.protectedRows = [:] }
-            for id in exactDeletes {
+            for id in exactDeletes.union(heldImports) {
                 guard let external = observed[id]?.externalID, let identifier = ids[id] else { continue }
                 // Seeing the original proves which copies coexist with it now.
                 // Previous generations of local identifiers can be retired.
@@ -2338,6 +2363,14 @@ public struct BridgeStatus: Equatable, Sendable {
         // Until publication succeeds, Restore must still cover every rejected
         // reminder from the reviewed batch if a calendar survived.
         let survivingLists = plan.deleteLists.intersection(retry.lists)
+        // Calendar backoff and rejection both leave the original rows in
+        // Apple. Keep their IDs before filtering the publication checkpoint.
+        let restorableLists = survivingLists.union(waitingLists)
+        let retained = observed.filter { id, row in
+            heldImports.contains(id) && restorableLists.contains(row.listId)
+        }
+        retry.items.formUnion(retained.keys)
+        let heldRecovery = retained.filter { !separateImport($0.value) }
         if survivingLists.isEmpty {
             listDeletionError = nil
         } else if let message = retry.listDeletionFailures.values.first {
@@ -2359,8 +2392,9 @@ public struct BridgeStatus: Equatable, Sendable {
         // import but before the final snapshot and heads reach disk.
         let imported = ids.filter { plan.target.todos[$0.key] != nil || retry.items.contains($0.key) }
         let publishing = plan.target.todos.filter { id, _ in
-            imported[id] != nil && shadow.snapshot.todos[id] == nil && !retry.ambiguous.contains(id) &&
-                held[id] == nil && !deferredFields.contains(id) && disconnectExports[id] == nil && !retry.items.contains(id)
+            imported[id] != nil && (shadow.snapshot.todos[id] == nil || unpublished.contains(id)) &&
+                !retry.ambiguous.contains(id) && held[id] == nil && !deferredFields.contains(id) &&
+                disconnectExports[id] == nil && !retry.items.contains(id)
         }
         if !publishing.isEmpty || imported != shadow.identifiers {
             if !publishing.isEmpty {
@@ -2418,7 +2452,8 @@ public struct BridgeStatus: Equatable, Sendable {
         shadow.importHeads = nil
         // Keep the observed Apple values as the merge base for pending writes.
         // The document retains the peer's intent, including absent (deleted) rows.
-        for id in retry.items {
+        shadow.heldRecoveryRows = heldRecovery.isEmpty ? nil : heldRecovery
+        for id in retry.items where heldRecovery[id] == nil {
             // Failed disconnect exports still need both pre-save baselines.
             shadow.snapshot.todos[id] = disconnectExports[id] == nil ? apple.todos[id] : nil
         }
@@ -2431,7 +2466,9 @@ public struct BridgeStatus: Equatable, Sendable {
         }
         shadow.exactDeletes?.formIntersection(retry.items.union(ambiguousBaselines.keys))
         shadow.reviewedDeletes = shadow.reviewedDeletes?.intersection(shadow.exactDeletes ?? [])
-        shadow.protectedCopies = shadow.protectedCopies?.filter { shadow.exactDeletes?.contains($0.key) == true }
+        shadow.protectedCopies = shadow.protectedCopies?.filter { id, _ in
+            shadow.exactDeletes?.contains(id) == true || (heldImports.contains(id) && retry.items.contains(id))
+        }
         let protected = Set((shadow.protectedCopies ?? [:]).values.joined())
         shadow.protectedRows = shadow.protectedRows?.filter { protected.contains($0.key) }
         // Observations bridge an interrupted write only. A committed retry
@@ -2557,7 +2594,6 @@ public struct BridgeStatus: Equatable, Sendable {
         var committed = shadow
         committed.publication = nil
         // Both rejected and deferred calendar deletions can still be restored.
-        let restorableLists = survivingLists.union(waitingLists)
         let deferredImports = shadow.separateImports?.filter { identifier, _ in
             frozenImports.contains(identifier) || restorableLists.contains { contents[$0]?.rows[identifier] != nil }
         }
@@ -2565,14 +2601,15 @@ public struct BridgeStatus: Equatable, Sendable {
         let keepChoice = deferredFields.union(retry.ambiguous)
         committed.choiceHeads = shadow.choiceHeads?.filter { keepChoice.contains($0.key) }
         committed.awaitingChoice = shadow.awaitingChoice?.filter { keepChoice.contains($0.key) }
-        committed.journal = shadow.journal?.filter { id, _ in
-            remote.todos[id] != nil && committed.snapshot.todos[id] == nil
+        func needsRecovery(_ id: String) -> Bool {
+            (remote.todos[id] != nil || heldRecovery[id] != nil) && committed.snapshot.todos[id] == nil
         }
+        committed.journal = shadow.journal?.filter { needsRecovery($0.key) }
         committed.normalizedText = shadow.normalizedText?.filter { committed.journal?[$0.key] != nil }
         committed.appleJournal = shadow.appleJournal?.filter { committed.journal?[$0.key] != nil }
-        committed.saving = shadow.saving?.filter { remote.todos[$0.key] != nil && committed.snapshot.todos[$0.key] == nil }
+        committed.saving = shadow.saving?.filter { needsRecovery($0.key) }
         if let recovered = shadow.recoveredItems {
-            let unresolved = recovered.filter { remote.todos[$0] != nil && committed.snapshot.todos[$0] == nil }
+            let unresolved = recovered.filter { needsRecovery($0) }
             if unresolved.isEmpty {
                 committed.recoveredItems = nil
                 committed.recoveryHeads = nil
