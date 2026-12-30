@@ -77,7 +77,7 @@ enum SurvivorOwner: Equatable {
     // contents independently of the old list, across the entire group.
     static func retryCandidates(
         _ row: AppleItem, baselines: [TodoItem], observedDates: [String: Date]?,
-        calendars: [String: String], allowNotesEdit: Set<String>, firstDeletes: Set<String> = []
+        calendars: [String: String], allowNotesEdit: Set<String>, allowDateMatch: Set<String> = []
     ) -> [String] {
         baselines.compactMap { base in
             var item = row.item
@@ -86,9 +86,7 @@ enum SurvivorOwner: Equatable {
             if date != .distantPast, item.createdAt != .distantPast {
                 guard sameCreation(date, item.createdAt) else { return nil }
                 // A move preserves the creation date even if every editable field changed.
-                if firstDeletes.contains(base.id) { return base.id }
-                // A rejected write left the original in Apple. A subsequent
-                // notes edit can still be identified by its remaining fields.
+                if allowDateMatch.contains(base.id) { return base.id }
                 if allowNotesEdit.contains(base.id) { item.notes = base.notes }
             } else if calendars[base.listId] != row.item.listId {
                 return nil
