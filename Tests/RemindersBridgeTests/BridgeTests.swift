@@ -6761,8 +6761,8 @@ extension BridgeTests {
         #expect(try document.snapshot().todos[item.id]?.title == "Peer edit")
     }
 
-    @Test(arguments: ["journal", "saving", "recovered"])
-    func heldRecoveryMove(evidence: String) async throws {
+    @Test(arguments: ["journal", "saving", "recovered"], ["move", "reject", "rotate", "interrupt"])
+    func heldRecovery(evidence: String, action: String) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
         fake.lists.append(AppleList(id: "work", name: "Work"))
@@ -6776,6 +6776,7 @@ extension BridgeTests {
         for index in 0..<5 {
             fake.rows.append(AppleItem(identifier: "work-\(index)", item: TodoItem(title: "Task", listId: "work")))
         }
+        fake.rows[1].item.externalID = "recovery"
         try await bridge.pass()
         let list = try #require(bridge.documentList(for: "work"))
         let id = fake.rows[1].item.id
@@ -6796,19 +6797,67 @@ extension BridgeTests {
         owner.id = newID()
         owner.title = "Changed"
         fake.rows[0] = AppleItem(identifier: "changed", item: owner)
+        if action == "reject" || action == "rotate" {
+            fake.rows[1].item.completed = true
+            fake.rows[1].item.updatedAt = Date(timeIntervalSinceNow: -3600)
+        }
         try await bridge.pass()
         let held = try store.load()
         #expect(held.snapshot.todos[id] == nil)
         #expect(held.identifiers[id] == "work-0")
         #expect(held.journal?[id] != nil || held.saving?[id] != nil || held.recoveredItems?.contains(id) == true)
-        let resumed = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        if action == "rotate" {
+            var rotated = fake.rows[1].item
+            rotated.id = newID()
+            fake.rows[1] = AppleItem(identifier: "rotated", item: rotated)
+        }
+        var interrupt = false
+        let resumed = try BridgeCoordinator(gateway: fake, document: document, store: store) {
+            if interrupt { throw BridgeError.access }
+        }
+        let start = ContinuousClock.now
+        resumed.now = { start }
         try await resumed.pass()
-        fake.rows[1].item.listId = "inbox"
         let review = try #require(resumed.status.ownershipReview)
-        resumed.resolveOwnership(review, owner: nil)
+        if action == "move" {
+            fake.rows[1].item.listId = "inbox"
+            resumed.resolveOwnership(review, owner: nil)
+            try await resumed.pass()
+            #expect(fake.rows.contains { $0.identifier == "work-0" })
+            #expect(try document.snapshot().todos[id]?.listId == resumed.documentList(for: "inbox"))
+            return
+        }
+        let deleted = try #require(review.deletedCandidates.first)
+        resumed.resolveOwnership(review, owner: deleted)
         try await resumed.pass()
-        #expect(fake.rows.contains { $0.identifier == "work-0" })
-        #expect(try document.snapshot().todos[id]?.listId == resumed.documentList(for: "inbox"))
+        #expect(resumed.status.held == 6)
+        if action == "reject" {
+            fake.rejected.insert("work")
+            resumed.resolve(apply: true)
+            for seconds in [0, 1, 5, 35] {
+                resumed.now = { start.advanced(by: .seconds(seconds)) }
+                try await resumed.pass()
+                #expect(try store.load().identifiers[id] == "work-0")
+            }
+            #expect(fake.calendarDeleteAttempts == 3)
+            try await resumed.pass()
+            #expect(resumed.status.held == 5)
+        }
+        resumed.resolve(apply: false)
+        if action == "interrupt" {
+            interrupt = true
+            await #expect(throws: BridgeError.self) { try await resumed.pass() }
+            #expect(try document.snapshot().todos[id] != nil)
+            try document.edit { $0.todos[id] = nil }
+            let restarted = try BridgeCoordinator(gateway: fake, document: document, store: store)
+            try await restarted.pass()
+            #expect(try document.snapshot().todos[id] == nil)
+            #expect(!fake.rows.contains { $0.identifier == "work-0" })
+        } else {
+            try await resumed.pass()
+            #expect(try document.snapshot().todos[id]?.completed == true)
+            #expect(resumed.shadow.identifiers[id] == (action == "rotate" ? "rotated" : "work-0"))
+        }
     }
 
     @Test(arguments: ["move", "restore", "disconnect", "interrupt", "copy", "discard"], [false, true])
