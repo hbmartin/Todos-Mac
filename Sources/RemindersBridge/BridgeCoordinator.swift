@@ -1411,11 +1411,20 @@ public struct BridgeStatus: Equatable, Sendable {
                 let retrying = unmatched.contains { shadow.exactDeletes?.contains($0) == true }
                 let owners = unmatched.compactMap { appleBaseline($0) }
                 let rejected = shadow.rejectedExactDeletes ?? []
+                let deleted = Set(owners.compactMap { remote.todos[$0.id] == nil ? $0.id : nil })
+                let firstDeletes = deleted.subtracting(shadow.exactDeletes ?? [])
                 func canRetryDeletion(_ id: String) -> Bool {
                     let protected = shadow.protectedCopies?[id] ?? []
                     let missing = missingHeldCopies[id, default: []]
                     guard !protected.contains(value.identifier), missing.isEmpty || rejected.contains(id),
                         let base = appleBaseline(id) else { return false }
+                    // A date can identify a possible move, but a copy created
+                    // in the same second can have different contents.
+                    if firstDeletes.contains(id), base.listId != list {
+                        var moved = base
+                        moved.listId = list
+                        guard moved.sameFields(as: item) else { return false }
+                    }
                     let siblings = (occurrences[external] ?? []).filter { inverse[$0.identifier] == nil }
                     return SurvivorOwner.accountsForCopies(value, original: base, siblings: siblings,
                         missing: missing, observations: shadow.protectedRows ?? [:],
@@ -1423,8 +1432,6 @@ public struct BridgeStatus: Equatable, Sendable {
                 }
                 var needsReview = false
                 var reviewDeletes = Set<String>()
-                let deleted = Set(owners.compactMap { remote.todos[$0.id] == nil ? $0.id : nil })
-                let firstDeletes = deleted.subtracting(shadow.exactDeletes ?? [])
                 let available = (occurrences[external] ?? []).filter {
                     inverse[$0.identifier] == nil && recovered[$0.identifier] == nil &&
                         !reservedCreates.contains($0.identifier)
@@ -1566,7 +1573,15 @@ public struct BridgeStatus: Equatable, Sendable {
                         ownershipReviews.append(review)
                         var involved: Set<String> = [list]
                         var unsent = false
-                        for id in reviewIDs {
+                        // Even siblings omitted from the picker affect whether the
+                        // next fetch can assign this reminder automatically.
+                        for id in unmatched {
+                            for identifier in shadow.protectedCopies?[id] ?? [] {
+                                if let calendar = shadow.protectedRows?[identifier]?.listId,
+                                    let source = documentList(for: calendar) {
+                                    involved.insert(source)
+                                }
+                            }
                             let base = shadow.snapshot.todos[id]
                             if let base { involved.insert(base.listId) }
                             if let current = remote.todos[id] {
@@ -1577,8 +1592,8 @@ public struct BridgeStatus: Equatable, Sendable {
                             }
                         }
                         if involved.count > 1 || unsent { ownershipBlockedLists.formUnion(involved) }
-                        awaitingOwner.formUnion(reviewIDs)
-                        ambiguous.formUnion(reviewIDs)
+                        awaitingOwner.formUnion(unmatched)
+                        ambiguous.formUnion(unmatched)
                         continue
                     }
                     // A choice isn't proof that the other reminders were deleted
