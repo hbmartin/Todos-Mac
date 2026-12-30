@@ -90,6 +90,39 @@ enum SurvivorOwner: Equatable {
         }
     }
 
+    // A missing identifier can represent a moved copy. Require evidence
+    // for each such copy before treating a rotated row as the original.
+    static func accountsForCopies(
+        _ row: AppleItem, original: TodoItem, siblings: [AppleItem],
+        missing: Set<String>, observations: [String: TodoItem], protected: Set<String>,
+        recovered: [String: String], reserved: Set<String>
+    ) -> Bool {
+        func matches(_ item: TodoItem, _ base: TodoItem) -> Bool {
+            var normalized = item
+            normalized.listId = base.listId
+            return normalized.sameFields(as: base) && (item.createdAt == .distantPast ||
+                base.createdAt == .distantPast || sameCreation(item.createdAt, base.createdAt))
+        }
+        // A reserved row may itself be the rotated original. It cannot
+        // establish the identity of a missing copy.
+        var replacements = siblings.filter {
+            $0.identifier != row.identifier && !protected.contains($0.identifier) &&
+                !matches($0.item, original)
+        }
+        let resolvedCreate = protected.contains { recovered[$0] != nil }
+        for identifier in missing {
+            guard let copy = observations[identifier] else { return false }
+            if copy.createdAt != .distantPast, row.item.createdAt != .distantPast,
+                !sameCreation(copy.createdAt, row.item.createdAt) { continue }
+            if let index = replacements.firstIndex(where: { matches($0.item, copy) }) {
+                replacements.remove(at: index)
+            } else if !resolvedCreate || matches(row.item, copy) {
+                return false
+            }
+        }
+        return !siblings.contains { reserved.contains($0.identifier) && matches($0.item, original) }
+    }
+
     /// Bind a deletion only to a unique reminder in the owner's list.
     /// A dated match still works after an edit or a local identifier change.
     static func deletionOwner(
