@@ -6735,7 +6735,57 @@ extension BridgeTests {
         }
     }
 
-    @Test(arguments: ["move", "restore", "disconnect", "interrupt"], [false, true])
+    @Test(arguments: ["journal", "saving", "recovered"])
+    func heldRecoveryMove(evidence: String) async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        fake.lists.append(AppleList(id: "work", name: "Work"))
+        let store = ShadowStore(url: file)
+        let document = try TodoDocument()
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        bridge.toggles = ["inbox": true, "work": true]
+        var owner = TodoItem(title: "Original", listId: "inbox")
+        owner.externalID = "shared"
+        fake.rows = [AppleItem(identifier: "old", item: owner)]
+        for index in 0..<5 {
+            fake.rows.append(AppleItem(identifier: "work-\(index)", item: TodoItem(title: "Task", listId: "work")))
+        }
+        try await bridge.pass()
+        let list = try #require(bridge.documentList(for: "work"))
+        let id = fake.rows[1].item.id
+        let original = try #require(bridge.shadow.snapshot.todos[id])
+        bridge.shadow.snapshot.todos[id] = nil
+        switch evidence {
+        case "journal": bridge.shadow.journal = [id: original]
+        case "saving": bridge.shadow.saving = [id: original]
+        default:
+            bridge.shadow.recoveredItems = [id]
+            bridge.shadow.recoveryHeads = document.heads
+        }
+        try store.save(bridge.shadow)
+        try document.edit {
+            $0.unlink(list)
+            $0.todos[owner.id] = nil
+        }
+        owner.id = newID()
+        owner.title = "Changed"
+        fake.rows[0] = AppleItem(identifier: "changed", item: owner)
+        try await bridge.pass()
+        let held = try store.load()
+        #expect(held.snapshot.todos[id] == nil)
+        #expect(held.identifiers[id] == "work-0")
+        #expect(held.journal?[id] != nil || held.saving?[id] != nil || held.recoveredItems?.contains(id) == true)
+        let resumed = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        try await resumed.pass()
+        fake.rows[1].item.listId = "inbox"
+        let review = try #require(resumed.status.ownershipReview)
+        resumed.resolveOwnership(review, owner: nil)
+        try await resumed.pass()
+        #expect(fake.rows.contains { $0.identifier == "work-0" })
+        #expect(try document.snapshot().todos[id]?.listId == resumed.documentList(for: "inbox"))
+    }
+
+    @Test(arguments: ["move", "restore", "disconnect", "interrupt", "copy", "discard"], [false, true])
     func separateImportSurvivesHeldListRestore(action: String, rotate: Bool) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
@@ -6775,9 +6825,44 @@ extension BridgeTests {
         try await bridge.pass()
         #expect(try store.load().separateImports?["a-work"] == "work-group")
         #expect(bridge.shadow.identifiers.values.contains("a-work"))
+        if action == "copy" {
+            var copy = work
+            copy.id = newID()
+            copy.listId = "inbox"
+            fake.rows.append(AppleItem(identifier: "history", item: copy))
+            try await bridge.pass()
+            if rotate {
+                let review = try #require(bridge.status.ownershipReview)
+                bridge.resolveOwnership(review, owner: inboxOwner)
+                try await bridge.pass()
+                fake.rejected.insert("work")
+                bridge.resolve(apply: true)
+                try await bridge.pass()
+            }
+            fake.rows.removeAll { $0.identifier == "a-work" }
+            try await bridge.pass()
+            #expect(try document.snapshot().todos.values.allSatisfy { !$0.completed })
+            #expect(fake.rows.contains { $0.identifier == "history" })
+            return
+        }
+        if action == "discard" {
+            let key = try #require(bridge.shadow.identifiers.first { $0.value == "a-work" }?.key)
+            bridge.shadow.snapshot.todos[key]?.externalID = nil
+            fake.rows[0].item.listId = "inbox"
+            let review = try #require(bridge.status.ownershipReview)
+            bridge.resolveOwnership(review, owner: nil)
+            try await bridge.pass()
+            #expect(fake.rows.contains { $0.identifier == "a-work" })
+            #expect(try document.snapshot().todos.values.filter { $0.completed }.count == 1)
+            return
+        }
         fake.rows[0].item.id = newID()
         let identifier = rotate ? "rotated-work" : "a-work"
         fake.rows[0] = AppleItem(identifier: identifier, item: fake.rows[0].item)
+        if rotate {
+            // Broad lookups can still resolve a retired identifier.
+            fake.rows[2].item.externalID = "a-work"
+        }
         var interrupt = false
         let resumed = try BridgeCoordinator(gateway: fake, document: document, store: store) {
             if interrupt { throw BridgeError.access }
