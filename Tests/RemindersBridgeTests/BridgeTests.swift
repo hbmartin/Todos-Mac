@@ -5941,7 +5941,7 @@ extension BridgeTests {
 }
 
 extension BridgeTests {
-    @Test(arguments: ["unrelated", "undated", "edited", "notes", "protected", "kept", "held", "blocked", "disconnect", "movedEdit"])
+    @Test(arguments: ["unrelated", "undated", "edited", "notes", "protected", "kept", "held", "blocked", "disconnect", "movedEdit", "roundedCopy"])
     func deletedOwnerEvidence(scenario: String) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
@@ -5958,8 +5958,9 @@ extension BridgeTests {
         let inbox = try #require(bridge.documentList(for: "inbox"))
         try document.edit { $0.todos[id] = nil }
         original.id = newID()
-        if ["unrelated", "edited", "movedEdit"].contains(scenario) {
-            if scenario == "movedEdit" { original.listId = "work" }
+        if ["unrelated", "edited", "movedEdit", "roundedCopy"].contains(scenario) {
+            if scenario == "roundedCopy" { original.createdAt.addTimeInterval(0.25) }
+            if scenario == "movedEdit" || scenario == "roundedCopy" { original.listId = "work" }
             original.title = "Changed"
             if scenario == "unrelated" { original.createdAt.addTimeInterval(100) }
         } else {
@@ -6033,7 +6034,16 @@ extension BridgeTests {
             #expect(try document.snapshot().todos.count == 1)
             return
         }
-        let keep = ["unrelated", "undated"].contains(scenario)
+        if scenario == "movedEdit" || scenario == "roundedCopy" {
+            let review = try #require(bridge.status.ownershipReview)
+            #expect(review.deletedCandidates == [id])
+            #expect(try document.snapshot().todos.isEmpty)
+            #expect(fake.rows.map(\.identifier) == ["new"])
+            bridge.resolveOwnership(review, owner: scenario == "movedEdit" ? id : nil)
+            try await bridge.pass()
+            #expect(try document.snapshot().todos.isEmpty == (scenario == "movedEdit"))
+        }
+        let keep = ["unrelated", "undated", "roundedCopy"].contains(scenario)
         #expect(fake.rows.contains { $0.identifier == "new" } == keep)
         if ["notes", "protected"].contains(scenario) {
             #expect(fake.rows.map(\.identifier) == ["copy"])
