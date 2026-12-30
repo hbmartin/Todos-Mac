@@ -95,7 +95,7 @@ enum SurvivorOwner: Equatable {
     static func accountsForCopies(
         _ row: AppleItem, original: TodoItem, siblings: [AppleItem],
         missing: Set<String>, observations: [String: TodoItem], protected: Set<String>,
-        recovered: [String: String], reserved: Set<String>
+        reserved: Set<String>
     ) -> Bool {
         func matches(_ item: TodoItem, _ base: TodoItem) -> Bool {
             var normalized = item
@@ -103,24 +103,39 @@ enum SurvivorOwner: Equatable {
             return normalized.sameFields(as: base) && (item.createdAt == .distantPast ||
                 base.createdAt == .distantPast || sameCreation(item.createdAt, base.createdAt))
         }
-        // A reserved row may itself be the rotated original. It cannot
-        // establish the identity of a missing copy.
-        var replacements = siblings.filter {
-            $0.identifier != row.identifier && !protected.contains($0.identifier) &&
-                !matches($0.item, original)
+        let available = siblings.filter {
+            $0.identifier != row.identifier && !protected.contains($0.identifier)
         }
-        let resolvedCreate = protected.contains { recovered[$0] != nil }
-        for identifier in missing {
-            guard let copy = observations[identifier] else { return false }
-            if copy.createdAt != .distantPast, row.item.createdAt != .distantPast,
-                !sameCreation(copy.createdAt, row.item.createdAt) { continue }
-            if let index = replacements.firstIndex(where: { matches($0.item, copy) }) {
-                replacements.remove(at: index)
-            } else if !resolvedCreate || matches(row.item, copy) {
-                return false
+        // A reserved row may itself be the rotated original, even when
+        // every previously protected identifier still resolves.
+        if available.contains(where: { reserved.contains($0.identifier) && matches($0.item, original) }) {
+            return false
+        }
+        let replacements = available.filter { !matches($0.item, original) }
+        // Use augmenting paths. An undated or rounded observation can fit
+        // several rows, including another copy's only possible replacement.
+        var assigned = [String: String]()
+        func assign(_ identifier: String, visited: inout Set<String>) -> Bool {
+            let copy = observations[identifier]
+            for replacement in replacements {
+                let key = replacement.identifier
+                // Older shadows recorded only identifiers. Require a distinct
+                // interrupted-create reservation for each unknown copy.
+                guard copy.map({ matches(replacement.item, $0) }) ?? reserved.contains(key),
+                    visited.insert(key).inserted else { continue }
+                if let previous = assigned[key], !assign(previous, visited: &visited) { continue }
+                assigned[key] = identifier
+                return true
             }
+            return false
         }
-        return !siblings.contains { reserved.contains($0.identifier) && matches($0.item, original) }
+        for identifier in missing {
+            if let date = observations[identifier]?.createdAt, date != .distantPast,
+                row.item.createdAt != .distantPast, !sameCreation(date, row.item.createdAt) { continue }
+            var visited = Set<String>()
+            if !assign(identifier, visited: &visited) { return false }
+        }
+        return true
     }
 
     /// Bind a deletion only to a unique reminder in the owner's list.
