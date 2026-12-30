@@ -6034,14 +6034,14 @@ extension BridgeTests {
             #expect(try document.snapshot().todos.count == 1)
             return
         }
-        if scenario == "movedEdit" || scenario == "roundedCopy" {
+        if ["edited", "movedEdit", "roundedCopy"].contains(scenario) {
             let review = try #require(bridge.status.ownershipReview)
             #expect(review.deletedCandidates == [id])
             #expect(try document.snapshot().todos.isEmpty)
             #expect(fake.rows.map(\.identifier) == ["new"])
-            bridge.resolveOwnership(review, owner: scenario == "movedEdit" ? id : nil)
+            bridge.resolveOwnership(review, owner: scenario == "roundedCopy" ? nil : id)
             try await bridge.pass()
-            #expect(try document.snapshot().todos.isEmpty == (scenario == "movedEdit"))
+            #expect(try document.snapshot().todos.isEmpty == (scenario != "roundedCopy"))
         }
         let keep = ["unrelated", "undated", "roundedCopy"].contains(scenario)
         #expect(fake.rows.contains { $0.identifier == "new" } == keep)
@@ -6112,7 +6112,7 @@ extension BridgeTests {
 }
 
 extension BridgeTests {
-    @Test(arguments: ["reviews", "sameSecond", "duplicates", "survivor"], [false, true])
+    @Test(arguments: ["reviews", "sameSecond", "duplicates", "survivor", "retryCopy"], [false, true])
     func overlappingDeletionReviews(scenario: String, reversed: Bool) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
@@ -6153,7 +6153,10 @@ extension BridgeTests {
             saved.protectedRows = ["missing": b]
         }
         try store.save(saved)
-        if scenario != "sameSecond" {
+        if scenario == "retryCopy" {
+            b.listId = "inbox"
+            a.title = "Unrelated"
+        } else if scenario != "sameSecond" {
             a.listId = "work"
             a.title = "Edited"
         }
@@ -6169,6 +6172,16 @@ extension BridgeTests {
         }
         let first = try #require(bridge.status.ownershipReview)
         #expect(first.deletedCandidates == [a.id])
+        if scenario == "retryCopy" {
+            bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+            try await bridge.pass()
+            #expect(bridge.status.ownershipReview == first)
+            bridge.resolveOwnership(first, owner: nil)
+            try await bridge.pass()
+            #expect(fake.rows.map(\.identifier) == ["a"])
+            #expect(try document.snapshot().todos.values.map(\.title) == ["Unrelated"])
+            return
+        }
         if scenario == "duplicates" {
             #expect(bridge.status.error?.contains("Multiple reminders") == true)
             #expect(bridge.shadow.ambiguousCreates?.contains(b.id) == true)

@@ -1425,7 +1425,7 @@ public struct BridgeStatus: Equatable, Sendable {
                     let missing = missingHeldCopies[id, default: []]
                     guard !protected.contains(value.identifier), missing.isEmpty || rejected.contains(id),
                         let base = appleBaseline(id) else { return false }
-                    if base.listId != list && dateOnlyMatch(value, owner: id) { return false }
+                    if dateOnlyMatch(value, owner: id) { return false }
                     let siblings = (occurrences[external] ?? []).filter { inverse[$0.identifier] == nil }
                     return SurvivorOwner.accountsForCopies(value, original: base, siblings: siblings,
                         missing: missing, observations: shadow.protectedRows ?? [:],
