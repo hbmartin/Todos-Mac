@@ -2077,11 +2077,19 @@ public struct BridgeStatus: Equatable, Sendable {
             Plan.needsApproval(for: independentCount + pendingDeletes) {
             waitingForOwners = plan.deleteTodos.subtracting(failedClears).filter { shadow.confirmedClears?[$0] == nil }
             waitingLists = plan.deleteLists.filter { approvedLists[$0] == nil }
+            // Restore must still cover rows already shown in the preview.
+            if let heldPlan {
+                waitingForOwners.subtract(heldPlan.deleteTodos)
+                waitingLists.subtract(heldPlan.deleteLists)
+            }
             plan.deleteTodos.subtract(waitingForOwners)
             plan.deleteLists.subtract(waitingLists)
             plan.deletionCount -= waitingForOwners.count
-            for id in waitingLists { plan.deletionCount -= sizes[id] ?? 0 }
-            unapprovedCount -= independentCount
+            unapprovedCount -= waitingForOwners.count
+            for id in waitingLists {
+                plan.deletionCount -= sizes[id] ?? 0
+                unapprovedCount -= sizes[id] ?? 0
+            }
             // Only retain previously synced rows. A fetched history item or
             // a new Apple reminder has never been part of the merge base.
             for item in apple.todos.values where waitingLists.contains(item.listId)

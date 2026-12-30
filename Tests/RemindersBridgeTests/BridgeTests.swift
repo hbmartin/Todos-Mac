@@ -6605,7 +6605,7 @@ extension BridgeTests {
 }
 
 extension BridgeTests {
-    @Test(arguments: ["calendar", "disconnect", "failedClear", "oneOwner", "answer"])
+    @Test(arguments: ["calendar", "disconnect", "failedClear", "restore", "oneOwner", "answer"])
     func pendingBatchOwnership(scenario: String) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
@@ -6622,14 +6622,14 @@ extension BridgeTests {
         for index in 0..<count {
             fake.rows.append(AppleItem(identifier: "work-\(index)", item: TodoItem(title: "Work", listId: "work")))
         }
-        if scenario == "failedClear" {
+        if scenario == "failedClear" || scenario == "restore" {
             for index in 0..<6 {
                 fake.rows.append(AppleItem(identifier: "clear-\(index)", item: TodoItem(title: "Clear", listId: "inbox")))
             }
         }
         try await bridge.pass()
         let work = try #require(bridge.documentList(for: "work"))
-        if scenario == "failedClear" {
+        if scenario == "failedClear" || scenario == "restore" {
             for index in fake.rows.indices where fake.rows[index].item.title == "Clear" {
                 fake.rows[index].item.completed = true
                 fake.rejected.insert(fake.rows[index].identifier)
@@ -6650,6 +6650,11 @@ extension BridgeTests {
             fake.rejected = ["old"]
             try await bridge.pass()
             fake.rejected = []
+        }
+        if scenario == "restore" {
+            try document.edit { $0.todos.removeAll() }
+            try await bridge.pass()
+            #expect(bridge.status.held == 12)
         }
         fake.rows.removeAll { $0.identifier == "old" }
         for index in 0..<(competing ? 3 : 1) {
@@ -6672,6 +6677,17 @@ extension BridgeTests {
         try document.edit { $0.todos.removeAll() }
         if scenario == "disconnect" { bridge.toggles["work"] = false }
         try await bridge.pass()
+        if scenario == "restore" {
+            #expect(bridge.status.held == 11)
+            bridge.resolve(apply: false)
+            try await bridge.pass()
+            let review = try #require(bridge.status.ownershipReview)
+            bridge.resolveOwnership(review, owner: nil)
+            try await bridge.pass()
+            #expect(fake.rows.count == 12)
+            #expect(try document.snapshot().todos.count == 12)
+            return
+        }
         if competing {
             #expect(!fake.rows.contains { $0.identifier.hasPrefix("work-") })
             #expect(fake.rows.count == (scenario == "answer" ? 2 : 3))
