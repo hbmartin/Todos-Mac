@@ -73,6 +73,17 @@ enum SurvivorOwner: Equatable {
         return created(lhs) == created(rhs)
     }
 
+    // CalDAV may round COMPLETED to whole seconds just like CREATED.
+    static func matchesFields(_ row: TodoItem, baseline: TodoItem) -> Bool {
+        var item = row
+        item.listId = baseline.listId
+        if let actual = item.completedAt, let expected = baseline.completedAt,
+            sameCreation(actual, expected) {
+            item.completedAt = expected
+        }
+        return item.sameFields(as: baseline)
+    }
+
     // Local identifiers can rotate during a move. Compare the fetched
     // contents independently of the old list, across the entire group.
     static func retryCandidates(
@@ -81,7 +92,6 @@ enum SurvivorOwner: Equatable {
     ) -> [String] {
         baselines.compactMap { base in
             var item = row.item
-            item.listId = base.listId
             let date = observedDates?[base.id] ?? .distantPast
             if date != .distantPast, item.createdAt != .distantPast {
                 guard sameCreation(date, item.createdAt) else { return nil }
@@ -91,7 +101,7 @@ enum SurvivorOwner: Equatable {
             } else if calendars[base.listId] != row.item.listId {
                 return nil
             }
-            return item.sameFields(as: base) ? base.id : nil
+            return matchesFields(item, baseline: base) ? base.id : nil
         }
     }
 
