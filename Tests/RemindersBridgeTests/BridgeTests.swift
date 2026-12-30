@@ -6735,8 +6735,8 @@ extension BridgeTests {
         }
     }
 
-    @Test(arguments: [false, true])
-    func separateImportSurvivesHeldListRestore(move: Bool) async throws {
+    @Test(arguments: [false, true], [false, true])
+    func separateImportSurvivesHeldListRestore(move: Bool, rotate: Bool) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
         fake.lists.append(AppleList(id: "work", name: "Work"))
@@ -6776,6 +6776,8 @@ extension BridgeTests {
         #expect(try store.load().separateImports?["a-work"] == "work-group")
         #expect(bridge.shadow.identifiers.values.contains("a-work"))
         fake.rows[0].item.id = newID()
+        let identifier = rotate ? "rotated-work" : "a-work"
+        fake.rows[0] = AppleItem(identifier: identifier, item: fake.rows[0].item)
         let resumed = try BridgeCoordinator(gateway: fake, document: document, store: store)
         try await resumed.pass()
         if move {
@@ -6783,7 +6785,7 @@ extension BridgeTests {
             let review = try #require(resumed.status.ownershipReview)
             resumed.resolveOwnership(review, owner: nil)
             try await resumed.pass()
-            #expect(fake.rows.contains { $0.identifier == "a-work" })
+            #expect(fake.rows.contains { $0.identifier == identifier })
             let reminders = try document.snapshot().todos.values.filter { $0.completed }
             #expect(reminders.count == 1)
             #expect(reminders.first?.listId == resumed.documentList(for: "inbox"))
