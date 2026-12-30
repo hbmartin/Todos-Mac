@@ -6603,3 +6603,138 @@ extension BridgeTests {
         }
     }
 }
+
+extension BridgeTests {
+    @Test(arguments: ["calendar", "disconnect", "failedClear", "oneOwner", "answer"])
+    func pendingBatchOwnership(scenario: String) async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        fake.lists.append(AppleList(id: "work", name: "Work"))
+        let store = ShadowStore(url: file)
+        let document = try TodoDocument()
+        var bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        bridge.toggles = ["inbox": true, "work": true]
+        var owner = TodoItem(title: "Original", listId: "inbox")
+        owner.externalID = "shared"
+        fake.rows = [AppleItem(identifier: "old", item: owner)]
+        let competing = scenario == "oneOwner" || scenario == "answer"
+        let count = competing || scenario == "calendar" ? 4 : 5
+        for index in 0..<count {
+            fake.rows.append(AppleItem(identifier: "work-\(index)", item: TodoItem(title: "Work", listId: "work")))
+        }
+        if scenario == "failedClear" {
+            for index in 0..<6 {
+                fake.rows.append(AppleItem(identifier: "clear-\(index)", item: TodoItem(title: "Clear", listId: "inbox")))
+            }
+        }
+        try await bridge.pass()
+        let work = try #require(bridge.documentList(for: "work"))
+        if scenario == "failedClear" {
+            for index in fake.rows.indices where fake.rows[index].item.title == "Clear" {
+                fake.rows[index].item.completed = true
+                fake.rejected.insert(fake.rows[index].identifier)
+            }
+            try await bridge.pass()
+            for item in try document.snapshot().todos.values where item.completed {
+                _ = try await bridge.clear(item) {
+                    try document.edit { $0.todos[item.id] = nil }
+                    return document.heads
+                }
+            }
+            try await bridge.pass()
+            try await bridge.pass()
+            #expect(bridge.status.reviewingFailedClear)
+        }
+        if competing {
+            try document.edit { $0.todos[owner.id] = nil }
+            fake.rejected = ["old"]
+            try await bridge.pass()
+            fake.rejected = []
+        }
+        fake.rows.removeAll { $0.identifier == "old" }
+        for index in 0..<(competing ? 3 : 1) {
+            var changed = owner
+            changed.id = newID()
+            changed.title = "Changed \(index)"
+            fake.rows.append(AppleItem(identifier: "changed-\(index)", item: changed))
+        }
+        if scenario == "calendar" {
+            var history = TodoItem(title: "History", listId: "work", now: Date(timeIntervalSince1970: 100))
+            history.completed = true
+            fake.rows.append(AppleItem(identifier: "history", item: history))
+            try document.edit { $0.unlink(work) }
+        }
+        if scenario == "answer" {
+            try await bridge.pass()
+            let review = try #require(bridge.status.ownershipReview)
+            bridge.resolveOwnership(review, owner: owner.id)
+        }
+        try document.edit { $0.todos.removeAll() }
+        if scenario == "disconnect" { bridge.toggles["work"] = false }
+        try await bridge.pass()
+        if competing {
+            #expect(!fake.rows.contains { $0.identifier.hasPrefix("work-") })
+            #expect(fake.rows.count == (scenario == "answer" ? 2 : 3))
+            return
+        }
+        for _ in 0..<2 {
+            #expect(bridge.status.ownershipReview != nil)
+            #expect(fake.rows.filter { $0.identifier.hasPrefix("work-") }.count == count)
+            #expect(!bridge.shadow.identifiers.values.contains("history"))
+            if scenario == "disconnect" { #expect(!bridge.scheduled) }
+            bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+            try await bridge.pass()
+        }
+        if scenario == "disconnect" || scenario == "calendar" {
+            let review = try #require(bridge.status.ownershipReview)
+            bridge.resolveOwnership(review, owner: scenario == "calendar" ? owner.id : nil)
+            try await bridge.pass()
+            if scenario == "calendar" {
+                #expect(bridge.status.held == 6)
+                bridge.resolve(apply: false)
+                try await bridge.pass()
+                #expect(try document.snapshot().todos.count == 5)
+                #expect(fake.rows.contains { $0.identifier == "history" })
+            } else {
+                try await bridge.pass()
+                #expect(bridge.status.disconnecting.isEmpty)
+                #expect(fake.rows.count == 1)
+            }
+        }
+        if scenario == "failedClear" {
+            let review = try #require(bridge.status.ownershipReview)
+            bridge.resolveOwnership(review, owner: owner.id)
+            try await bridge.pass()
+            #expect(fake.rows.count == 12)
+            #expect(bridge.status.held == 12)
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func threeUnchangedSiblings(reversed: Bool) async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        fake.lists.append(AppleList(id: "work", name: "Work"))
+        let document = try TodoDocument()
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: .init(url: file))
+        bridge.toggles = ["inbox": true, "work": true]
+        var item = TodoItem(title: "Same", listId: "inbox")
+        item.externalID = "shared"
+        for index in 0..<3 {
+            item.id = newID()
+            item.notes = index == 1 ? "Different" : ""
+            item.listId = index == 2 ? "work" : "inbox"
+            fake.rows.append(AppleItem(identifier: String(index), item: item))
+        }
+        try await bridge.pass()
+        try document.edit { $0.todos.removeAll() }
+        fake.rejected = ["0", "1", "2"]
+        try await bridge.pass()
+        fake.rejected = []
+        fake.rows = fake.rows.map { AppleItem(identifier: newID(), item: $0.item) }
+        if reversed { fake.rows.reverse() }
+        try await bridge.pass()
+        #expect(bridge.status.healthy)
+        #expect(fake.rows.isEmpty)
+    }
+}

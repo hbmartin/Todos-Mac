@@ -1466,9 +1466,15 @@ public struct BridgeStatus: Equatable, Sendable {
                 // count a distinct, unambiguous row for each exact match.
                 var exactMatches = Set<String>()
                 var sharedMatches = Set<String>()
+                var inPlace = [String: String]()
                 if available.count > 1 && !deleted.isEmpty {
                     for row in available {
                         let exact = exactOwners(row)
+                        let local = exact.filter { id in
+                            guard let base = appleBaseline(id) else { return false }
+                            return shadow.calendars[base.listId] == row.item.listId
+                        }
+                        if local.count == 1 { inPlace[row.identifier] = local.first }
                         if exact.count == 1, let id = exact.first {
                             exactMatches.insert(id)
                         } else {
@@ -1476,6 +1482,7 @@ public struct BridgeStatus: Equatable, Sendable {
                         }
                     }
                 }
+                let complete = available.count == deleted.count && Set(inPlace.values) == deleted
                 func possibleOwners(_ row: AppleItem) -> [String] {
                     let candidates = SurvivorOwner.retryCandidates(row, baselines: owners,
                         observedDates: shadow.appleCreatedAt, calendars: shadow.calendars,
@@ -1483,12 +1490,14 @@ public struct BridgeStatus: Equatable, Sendable {
                         .filter { shadow.protectedCopies?[$0]?.contains(row.identifier) != true }
                     guard available.count > 1 else { return candidates }
                     let exact = exactOwners(row)
-                    // Within one list a complete assignment distinguishes
-                    // unchanged siblings that differ only in notes.
-                    if available.count == deleted.count, deleted == exactMatches,
-                        owners.allSatisfy({ shadow.calendars[$0.listId] == row.item.listId }),
-                        available.allSatisfy({ $0.item.listId == row.item.listId }) {
-                        return Array(exact)
+                    // Break identical field ties across calendars only when
+                    // every deleted owner has a distinct unchanged reminder.
+                    if complete, let owner = inPlace[row.identifier] {
+                        let localOrShared = candidates.allSatisfy { id in
+                            guard let base = appleBaseline(id) else { return false }
+                            return sharedMatches.contains(id) || shadow.calendars[base.listId] == row.item.listId
+                        }
+                        if localOrShared || sharedMatches.contains(owner) { return [owner] }
                     }
                     let inPlaceEdit = candidates.contains { id in
                         guard relaxed.contains(id), var base = appleBaseline(id),
@@ -2056,6 +2065,34 @@ public struct BridgeStatus: Equatable, Sendable {
                 || !$0.deleteLists.isDisjoint(with: plan.deleteLists)
         } ?? false
         let failedClears = (shadow.rejectedClears ?? []).intersection(plan.deleteTodos)
+        // Check the independent batch before setting it aside for a failed
+        // Clear. Answering a picker must not split six deletes into five and one.
+        let pendingDeletes = OwnershipReview.pendingDeletions(ownershipReviews, excluding: matchedDeletes)
+        let independentCount = unapprovedCount - failedClears.count
+        var waitingForOwners = Set<String>()
+        var waitingLists = Set<String>()
+        if !stillUnderReview || status.reviewingFailedClear,
+            !needsListReview, pendingDeletes > 0, independentCount > 0,
+            !Plan.needsApproval(for: independentCount),
+            Plan.needsApproval(for: independentCount + pendingDeletes) {
+            waitingForOwners = plan.deleteTodos.subtracting(failedClears).filter { shadow.confirmedClears?[$0] == nil }
+            waitingLists = plan.deleteLists.filter { approvedLists[$0] == nil }
+            plan.deleteTodos.subtract(waitingForOwners)
+            plan.deleteLists.subtract(waitingLists)
+            plan.deletionCount -= waitingForOwners.count
+            for id in waitingLists { plan.deletionCount -= sizes[id] ?? 0 }
+            unapprovedCount -= independentCount
+            // Only retain previously synced rows. A fetched history item or
+            // a new Apple reminder has never been part of the merge base.
+            for item in apple.todos.values where waitingLists.contains(item.listId)
+                && plan.target.todos[item.id] == nil && planningBase.todos[item.id] != nil {
+                waitingForOwners.insert(item.id)
+            }
+            retry.items.formUnion(waitingForOwners)
+            retry.lists.formUnion(waitingLists)
+            ownershipBlockedLists.formUnion(waitingForOwners.compactMap { apple.todos[$0]?.listId })
+            shadow.ownershipBlockedLists = ownershipBlockedLists
+        }
         // Keep independent small deletes and newly confirmed Clears out of
         // the failed batch's preview. They follow their normal write path.
         var independentDeletes = Set<String>()
@@ -2073,24 +2110,6 @@ public struct BridgeStatus: Equatable, Sendable {
         var holdingClear = false
         let requiresConsent = Plan.needsApproval(for: unapprovedCount) || stillUnderReview || needsListReview
             || !failedClears.isEmpty
-        // Each picker represents one reminder, regardless of how many
-        // deleted owners it offers. A pending choice can push a small batch
-        // over the limit. Keep its Apple baselines while other writes proceed.
-        let pendingDeletes = ownershipReviews.count { !$0.deletedCandidates.isEmpty }
-        var waitingForOwners = Set<String>()
-        var waitingLists = Set<String>()
-        if !requiresConsent, pendingDeletes > 0, unapprovedCount > 0,
-            Plan.needsApproval(for: unapprovedCount + pendingDeletes) {
-            waitingForOwners = plan.deleteTodos.filter { shadow.confirmedClears?[$0] == nil }
-            waitingLists = plan.deleteLists.filter { approvedLists[$0] == nil }
-            plan.deleteTodos.subtract(waitingForOwners)
-            plan.deleteLists.subtract(waitingLists)
-            for item in apple.todos.values where waitingLists.contains(item.listId) && plan.target.todos[item.id] == nil {
-                waitingForOwners.insert(item.id)
-            }
-            retry.items.formUnion(waitingForOwners)
-            retry.lists.formUnion(waitingLists)
-        }
         if requiresConsent {
             let affected = Set(
                 apple.todos.values.compactMap { item in
