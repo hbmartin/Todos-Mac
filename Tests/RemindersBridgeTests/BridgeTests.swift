@@ -6112,7 +6112,7 @@ extension BridgeTests {
 }
 
 extension BridgeTests {
-    @Test(arguments: ["reviews", "sameSecond", "duplicates", "survivor", "retryCopy", "movedRival", "editedRival"], [false, true])
+    @Test(arguments: ["reviews", "sameSecond", "duplicates", "survivor", "retryCopy", "movedRival", "editedRival", "reviewedMoves"], [false, true])
     func overlappingDeletionReviews(scenario: String, reversed: Bool) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
@@ -6152,7 +6152,8 @@ extension BridgeTests {
         var saved = try store.load()
         saved.exactDeletes = [b.id]
         saved.rejectedExactDeletes = [b.id]
-        if scenario == "movedRival" {
+        if scenario == "reviewedMoves" { saved.reviewedDeletes = [b.id] }
+        if scenario == "movedRival" || scenario == "reviewedMoves" {
             saved.exactDeletes = [a.id, b.id]
             saved.rejectedExactDeletes = [a.id, b.id]
         }
@@ -6161,7 +6162,10 @@ extension BridgeTests {
             saved.protectedRows = ["missing": b]
         }
         try store.save(saved)
-        if scenario == "editedRival" {
+        if scenario == "reviewedMoves" {
+            b.listId = "inbox"
+            a.listId = "work"
+        } else if scenario == "editedRival" {
             b.listId = "inbox"
             b.notes = "Edited"
         } else if scenario == "retryCopy" {
@@ -6186,7 +6190,7 @@ extension BridgeTests {
             #expect(try document.snapshot().todos.isEmpty)
             return
         }
-        if scenario == "sameSecond" {
+        if scenario == "sameSecond" || scenario == "reviewedMoves" {
             #expect(fake.rows.isEmpty)
             #expect(bridge.status.error == nil)
             return

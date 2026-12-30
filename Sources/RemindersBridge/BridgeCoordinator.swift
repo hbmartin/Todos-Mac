@@ -1467,7 +1467,12 @@ public struct BridgeStatus: Equatable, Sendable {
                         return base.sameFields(as: row.item)
                     }
                     if exact.isEmpty { return candidates }
-                    return candidates.filter { exact.contains($0) || retries.contains($0) }
+                    // A reviewed retry can enter candidates on date alone.
+                    // Retain only rivals that also match apart from notes.
+                    let rivals = SurvivorOwner.retryCandidates(row, baselines: owners,
+                        observedDates: shadow.appleCreatedAt, calendars: shadow.calendars,
+                        allowNotesEdit: relaxed.union(movedRetries))
+                    return candidates.filter { rivals.contains($0) }
                 }
                 let matches = possibleOwners(value).filter { deleted.contains($0) }
                 if !deleted.isEmpty, !deletedCopies.contains(external), deleted.count == unmatched.count,
