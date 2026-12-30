@@ -258,13 +258,19 @@ private struct OwnershipChoices: View {
         VStack(alignment: .leading, spacing: 8) {
             let title = review.reminder.title.isEmpty ? "Untitled" : review.reminder.title
             Text("Whose reminder is “\(title)”?").font(.headline)
-            Text("One reminder is left in Apple Reminders for these todos. Choose the todo it belongs to. The other todos stay here and are added to Reminders again.")
-                .font(.caption).fixedSize(horizontal: false, vertical: true)
+            if review.deletedCandidates.isEmpty {
+                Text("One reminder is left in Apple Reminders for these todos. Choose the todo it belongs to. The other todos stay here and are added to Reminders again.")
+                    .font(.caption).fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text("This reminder may belong to a deleted todo. Choosing a deleted todo removes this reminder from Apple Reminders. Other existing todos stay here and are added to Reminders again.")
+                    .font(.caption).fixedSize(horizontal: false, vertical: true)
+            }
             Text("Reminders · " + summary(review.reminder)).font(.caption).lineLimit(2)
             details(review.reminder, label: "Full reminder details")
             Picker("Belongs to", selection: $owner) {
                 ForEach(review.candidates) { todo in
-                    Text(summary(todo)).lineLimit(2).tag(Optional(Owner.todo(todo.id)))
+                    let prefix = review.deletedCandidates.contains(todo.id) ? "Deleted · Remove reminder · " : ""
+                    Text(prefix + summary(todo)).lineLimit(2).tag(Optional(Owner.todo(todo.id)))
                 }
                 if review.deletingList != nil {
                     Text("None of these · Delete with the list").tag(Optional(Owner.separate))
