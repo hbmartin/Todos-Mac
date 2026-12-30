@@ -6735,8 +6735,8 @@ extension BridgeTests {
         }
     }
 
-    @Test(arguments: [false, true], [false, true])
-    func separateImportSurvivesHeldListRestore(move: Bool, rotate: Bool) async throws {
+    @Test(arguments: ["move", "restore", "disconnect", "interrupt"], [false, true])
+    func separateImportSurvivesHeldListRestore(action: String, rotate: Bool) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
         fake.lists.append(AppleList(id: "work", name: "Work"))
@@ -6778,9 +6778,23 @@ extension BridgeTests {
         fake.rows[0].item.id = newID()
         let identifier = rotate ? "rotated-work" : "a-work"
         fake.rows[0] = AppleItem(identifier: identifier, item: fake.rows[0].item)
-        let resumed = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        var interrupt = false
+        let resumed = try BridgeCoordinator(gateway: fake, document: document, store: store) {
+            if interrupt { throw BridgeError.access }
+        }
         try await resumed.pass()
-        if move {
+        if action == "disconnect" {
+            resumed.toggles["inbox"] = false
+            fake.rows[0].item.listId = "inbox"
+            try await resumed.pass()
+            #expect(try document.snapshot().todos.values.allSatisfy { !$0.completed })
+            #expect(try store.load().separateImports?[identifier] == "work-group")
+            resumed.toggles["inbox"] = true
+            try await resumed.pass()
+            #expect(try document.snapshot().todos.values.filter { $0.completed }.count == 1)
+            return
+        }
+        if action == "move" {
             fake.rows[0].item.listId = "inbox"
             let review = try #require(resumed.status.ownershipReview)
             resumed.resolveOwnership(review, owner: nil)
@@ -6798,6 +6812,17 @@ extension BridgeTests {
         try await resumed.pass()
         #expect(resumed.status.held == 6)
         resumed.resolve(apply: false)
+        if action == "interrupt" {
+            interrupt = true
+            await #expect(throws: BridgeError.self) { try await resumed.pass() }
+            let imported = try #require(try document.snapshot().todos.values.first(where: \.completed))
+            try document.edit { $0.todos[imported.id] = nil }
+            let restarted = try BridgeCoordinator(gateway: fake, document: document, store: store)
+            try await restarted.pass()
+            #expect(try document.snapshot().todos.values.allSatisfy { !$0.completed })
+            #expect(!fake.rows.contains { $0.identifier == identifier })
+            return
+        }
         try await resumed.pass()
         try await resumed.pass()
         #expect(try document.snapshot().todos.values.filter { $0.completed }.count == 1)

@@ -2359,8 +2359,9 @@ public struct BridgeStatus: Equatable, Sendable {
         // import but before the final snapshot and heads reach disk.
         let imported = ids.filter { plan.target.todos[$0.key] != nil || retry.items.contains($0.key) }
         let publishing = plan.target.todos.filter { id, _ in
-            imported[id] != nil && shadow.snapshot.todos[id] == nil && !retry.ambiguous.contains(id) &&
-                held[id] == nil && !deferredFields.contains(id) && disconnectExports[id] == nil && !retry.items.contains(id)
+            imported[id] != nil && (shadow.snapshot.todos[id] == nil || unpublished.contains(id)) &&
+                !retry.ambiguous.contains(id) && held[id] == nil && !deferredFields.contains(id) &&
+                disconnectExports[id] == nil && !retry.items.contains(id)
         }
         if !publishing.isEmpty || imported != shadow.identifiers {
             if !publishing.isEmpty {
