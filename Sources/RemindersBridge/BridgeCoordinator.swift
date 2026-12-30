@@ -2067,11 +2067,13 @@ public struct BridgeStatus: Equatable, Sendable {
         let failedClears = (shadow.rejectedClears ?? []).intersection(plan.deleteTodos)
         // Held lists and Restore need the same evidence of a prior sync
         // or explicit import. A fetch alone can include pre-sharing history.
+        func separateImport(_ item: TodoItem) -> Bool {
+            guard let identifier = ids[item.id], let external = shadow.separateImports?[identifier] else { return false }
+            return item.externalID == external
+        }
         func restorable(_ item: TodoItem) -> Bool {
             let id = item.id
-            if let identifier = ids[id], let external = shadow.separateImports?[identifier],
-                item.externalID == external { return true }
-            return planningBase.todos[id] != nil || shadow.journal?[id] != nil
+            return separateImport(item) || planningBase.todos[id] != nil || shadow.journal?[id] != nil
                 || shadow.saving?[id] != nil || shadow.recoveredItems?.contains(id) == true
         }
         // Check the independent batch before setting it aside for a failed
@@ -2191,8 +2193,8 @@ public struct BridgeStatus: Equatable, Sendable {
         }
         // Resolve explicit imports after Restore has finalized list membership.
         // A completed reminder from before sharing is otherwise omitted as history.
-        for (key, identifier) in ids where shadow.separateImports?[identifier] != nil {
-            guard let row = apple.todos[key], row.externalID == shadow.separateImports?[identifier],
+        for key in ids.keys {
+            guard let row = apple.todos[key], separateImport(row),
                 plan.target.todos[key] == nil, plan.target.lists[row.listId] != nil else { continue }
             plan.target.todos[key] = row
         }
@@ -2396,6 +2398,9 @@ public struct BridgeStatus: Equatable, Sendable {
         // Keep the observed Apple values as the merge base for pending writes.
         // The document retains the peer's intent, including absent (deleted) rows.
         for id in retry.items {
+            // An unpublished separate import still needs its identifier, but
+            // a baseline would turn a later move into a document deletion.
+            if let row = apple.todos[id], separateImport(row) { continue }
             // Failed disconnect exports still need both pre-save baselines.
             shadow.snapshot.todos[id] = disconnectExports[id] == nil ? apple.todos[id] : nil
         }
