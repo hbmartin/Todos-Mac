@@ -2065,13 +2065,22 @@ public struct BridgeStatus: Equatable, Sendable {
                 || !$0.deleteLists.isDisjoint(with: plan.deleteLists)
         } ?? false
         let failedClears = (shadow.rejectedClears ?? []).intersection(plan.deleteTodos)
+        // Held lists and Restore need the same evidence of a prior sync
+        // or explicit import. A fetch alone can include pre-sharing history.
+        func restorable(_ item: TodoItem) -> Bool {
+            let id = item.id
+            if let identifier = ids[id], let external = shadow.separateImports?[identifier],
+                item.externalID == external { return true }
+            return planningBase.todos[id] != nil || shadow.journal?[id] != nil
+                || shadow.saving?[id] != nil || shadow.recoveredItems?.contains(id) == true
+        }
         // Check the independent batch before setting it aside for a failed
         // Clear. Answering a picker must not split six deletes into five and one.
         let pendingDeletes = OwnershipReview.pendingDeletions(ownershipReviews, excluding: matchedDeletes)
         let independentCount = unapprovedCount - failedClears.count
         var waitingForOwners = Set<String>()
         var waitingLists = Set<String>()
-        if !stillUnderReview || status.reviewingFailedClear,
+        if !stillUnderReview || !failedClears.isEmpty,
             !needsListReview, pendingDeletes > 0, independentCount > 0,
             !Plan.needsApproval(for: independentCount),
             Plan.needsApproval(for: independentCount + pendingDeletes) {
@@ -2090,10 +2099,8 @@ public struct BridgeStatus: Equatable, Sendable {
                 plan.deletionCount -= sizes[id] ?? 0
                 unapprovedCount -= sizes[id] ?? 0
             }
-            // Only retain previously synced rows. A fetched history item or
-            // a new Apple reminder has never been part of the merge base.
             for item in apple.todos.values where waitingLists.contains(item.listId)
-                && plan.target.todos[item.id] == nil && planningBase.todos[item.id] != nil {
+                && plan.target.todos[item.id] == nil && restorable(item) {
                 waitingForOwners.insert(item.id)
             }
             retry.items.formUnion(waitingForOwners)
@@ -2173,10 +2180,7 @@ public struct BridgeStatus: Equatable, Sendable {
                 }
                 for item in apple.todos.values
                 where plan.deleteTodos.contains(item.id)
-                    || (plan.deleteLists.contains(item.listId) && (
-                        planningBase.todos[item.id] != nil || shadow.journal?[item.id] != nil
-                            || shadow.saving?[item.id] != nil || shadow.recoveredItems?.contains(item.id) == true
-                    ))
+                    || (plan.deleteLists.contains(item.listId) && restorable(item))
                 {
                     // A pending move may already carry newer edits in its destination.
                     if plan.target.todos[item.id] == nil { plan.target.todos[item.id] = item }
@@ -2529,9 +2533,10 @@ public struct BridgeStatus: Equatable, Sendable {
             && pending == 0 && shadow.unlinking.isEmpty && held.isEmpty
         var committed = shadow
         committed.publication = nil
-        // A rejected calendar deletion may still be restored on a later pass.
+        // Both rejected and deferred calendar deletions can still be restored.
+        let restorableLists = survivingLists.union(waitingLists)
         let deferredImports = shadow.separateImports?.filter { identifier, _ in
-            frozenImports.contains(identifier) || survivingLists.contains { contents[$0]?.rows[identifier] != nil }
+            frozenImports.contains(identifier) || restorableLists.contains { contents[$0]?.rows[identifier] != nil }
         }
         committed.separateImports = deferredImports?.isEmpty == false ? deferredImports : nil
         let keepChoice = deferredFields.union(retry.ambiguous)
