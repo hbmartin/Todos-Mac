@@ -6112,7 +6112,7 @@ extension BridgeTests {
 }
 
 extension BridgeTests {
-    @Test(arguments: ["reviews", "sameSecond", "duplicates", "survivor", "retryCopy", "movedRival"], [false, true])
+    @Test(arguments: ["reviews", "sameSecond", "duplicates", "survivor", "retryCopy", "movedRival", "editedRival"], [false, true])
     func overlappingDeletionReviews(scenario: String, reversed: Bool) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
@@ -6161,7 +6161,10 @@ extension BridgeTests {
             saved.protectedRows = ["missing": b]
         }
         try store.save(saved)
-        if scenario == "retryCopy" {
+        if scenario == "editedRival" {
+            b.listId = "inbox"
+            b.notes = "Edited"
+        } else if scenario == "retryCopy" {
             b.listId = "inbox"
             a.title = "Unrelated"
         } else if scenario != "sameSecond" && scenario != "movedRival" {
@@ -6173,7 +6176,7 @@ extension BridgeTests {
         if reversed { fake.rows.reverse() }
         bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
         try await bridge.pass()
-        if scenario == "movedRival" {
+        if scenario == "movedRival" || scenario == "editedRival" {
             // Either row may be the other list's original after a move
             // and notes edit. A same-list copy must not win by elimination.
             #expect(fake.rows.count == 2)

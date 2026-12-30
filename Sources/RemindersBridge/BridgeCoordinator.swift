@@ -1459,10 +1459,15 @@ public struct BridgeStatus: Equatable, Sendable {
                     // With just one survivor, a field match cannot rule out
                     // an edited sibling that moved into the same list.
                     if available.count == 1 { return candidates }
-                    let supported = candidates.filter { id in
-                        movedRetries.contains(id) || !dateOnlyMatch(row, owner: id)
+                    // Ignoring a notes edit can keep a rival in contention,
+                    // but only an exact field match can narrow the group.
+                    let exact = candidates.filter { id in
+                        guard var base = appleBaseline(id) else { return false }
+                        base.listId = row.item.listId
+                        return base.sameFields(as: row.item)
                     }
-                    return supported.isEmpty ? candidates : supported
+                    if exact.isEmpty { return candidates }
+                    return candidates.filter { exact.contains($0) || retries.contains($0) }
                 }
                 let matches = possibleOwners(value).filter { deleted.contains($0) }
                 if !deleted.isEmpty, !deletedCopies.contains(external), deleted.count == unmatched.count,
