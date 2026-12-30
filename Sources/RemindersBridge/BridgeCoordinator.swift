@@ -1345,6 +1345,7 @@ public struct BridgeStatus: Equatable, Sendable {
         let missingHeldCopies = Set((shadow.protectedCopies ?? [:]).compactMap { id, copies in
             copies.contains { !currentIDs.contains($0) && inverse[$0] == nil } ? id : nil
         })
+        let reservedCreates = reserved
         let initialIDs = ids
         var exactDeletes = Set<String>()
         for value in reminders {
@@ -1383,11 +1384,20 @@ public struct BridgeStatus: Equatable, Sendable {
                         inverse[$0.identifier] == nil && recovered[$0.identifier] == nil
                             && !reserved.contains($0.identifier)
                     }
+                    let reservedCopies = Set((occurrences[external] ?? []).map(\.identifier)).intersection(reservedCreates)
                     func possibleOwners(_ row: AppleItem) -> [String] {
                         SurvivorOwner.retryCandidates(row, baselines: owners, observedDates: shadow.appleCreatedAt,
                             rejected: copies.count == 1 ? shadow.rejectedExactDeletes ?? [] : [])
-                            .filter { !missingHeldCopies.contains($0) &&
-                                shadow.protectedCopies?[$0]?.contains(row.identifier) != true
+                            .filter { id in
+                                let protected = shadow.protectedCopies?[id] ?? []
+                                guard !protected.contains(row.identifier) else { return false }
+                                if !missingHeldCopies.contains(id) { return true }
+                                // A confirmed rejection left the original in place.
+                                // Only retry if the other copies are accounted for.
+                                let missing = protected.subtracting(currentIDs)
+                                return shadow.rejectedExactDeletes?.contains(id) == true &&
+                                    copies.count == 1 && reservedCopies.subtracting(protected).count == missing.count &&
+                                    knownItems[id].flatMap { shadow.calendars[$0.listId] } == row.item.listId
                             }
                     }
                     let matches = possibleOwners(value)
@@ -2028,11 +2038,9 @@ public struct BridgeStatus: Equatable, Sendable {
             if shadow.protectedCopies == nil { shadow.protectedCopies = [:] }
             for id in exactDeletes {
                 guard let external = observed[id]?.externalID, let identifier = ids[id] else { continue }
-                // Rows removed with their entire calendar are expected to
-                // disappear and cannot establish a missing held copy.
-                let others = (occurrences[external] ?? []).compactMap { row in
-                    row.identifier != identifier && !deletedCalendars.contains(row.item.listId) ? row.identifier : nil
-                }
+                // A copy can move before its calendar is removed. Protect it
+                // until EventKit confirms the calendar deletion.
+                let others = (occurrences[external] ?? []).map(\.identifier).filter { $0 != identifier }
                 shadow.protectedCopies?[id, default: []].formUnion(others)
             }
             for (id, row) in observed {
@@ -2138,7 +2146,10 @@ public struct BridgeStatus: Equatable, Sendable {
         for id in retry.lists { shadow.snapshot.lists[id] = apple.lists[id] }
         shadow.identifiers = imported
         shadow.exactDeletes?.formIntersection(retry.items.union(ambiguousBaselines.keys))
+        let removedCalendars = deletedCalendars.subtracting(shadow.calendars.values)
+        let removedCopies = reminders.filter { removedCalendars.contains($0.item.listId) }.map(\.identifier)
         shadow.protectedCopies = shadow.protectedCopies?.filter { shadow.exactDeletes?.contains($0.key) == true }
+            .mapValues { $0.subtracting(removedCopies) }
         // Observations bridge an interrupted write only. A committed retry
         // already has the current Apple row in its new snapshot.
         shadow.deletionObservations = nil
