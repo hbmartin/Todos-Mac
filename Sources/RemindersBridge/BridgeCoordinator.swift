@@ -1849,7 +1849,7 @@ public struct BridgeStatus: Equatable, Sendable {
             for key in keys where apple.todos[key]?.listId == id || shadow.snapshot.todos[key]?.listId == id
                 || remote.todos[key]?.listId == id {
                 if awaitingOwner.contains(key) { continue }
-                let base = shadow.snapshot.todos[key]
+                let base = unpublished.contains(key) ? nil : shadow.snapshot.todos[key]
                 guard let current = remote.todos[key] else {
                     if base == nil, let row = apple.todos[key],
                         let saved = shadow.appleJournal?[key] ?? shadow.journal?[key],
