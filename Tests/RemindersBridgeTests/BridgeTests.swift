@@ -6112,7 +6112,7 @@ extension BridgeTests {
 }
 
 extension BridgeTests {
-    @Test(arguments: ["reviews", "sameSecond", "duplicates"], [false, true])
+    @Test(arguments: ["reviews", "sameSecond", "duplicates", "survivor"], [false, true])
     func overlappingDeletionReviews(scenario: String, reversed: Bool) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
@@ -6126,11 +6126,25 @@ extension BridgeTests {
         b.id = newID()
         b.title = "Second"
         b.listId = "work"
-        if scenario != "sameSecond" { b.createdAt.addTimeInterval(100) }
+        if scenario == "reviews" || scenario == "duplicates" { b.createdAt.addTimeInterval(100) }
         fake.rows = [AppleItem(identifier: "oldA", item: a), AppleItem(identifier: "oldB", item: b)]
         bridge.toggles = ["inbox": true, "work": true]
         try await bridge.pass()
         try document.edit { $0.todos.removeAll() }
+        if scenario == "survivor" {
+            var copy = reversed ? a : b
+            copy.id = newID()
+            copy.title = "Unrelated"
+            fake.rows = [AppleItem(identifier: "copy", item: copy)]
+            try await bridge.pass()
+            let review = try #require(bridge.status.ownershipReview)
+            #expect(review.deletedCandidates == [a.id, b.id])
+            bridge.resolveOwnership(review, owner: nil)
+            try await bridge.pass()
+            #expect(fake.rows.map(\.identifier) == ["copy"])
+            #expect(try document.snapshot().todos.values.map(\.title) == ["Unrelated"])
+            return
+        }
         var saved = try store.load()
         saved.exactDeletes = [b.id]
         saved.rejectedExactDeletes = [b.id]

@@ -1413,11 +1413,10 @@ public struct BridgeStatus: Equatable, Sendable {
                 let rejected = shadow.rejectedExactDeletes ?? []
                 let deleted = Set(owners.compactMap { remote.todos[$0.id] == nil ? $0.id : nil })
                 let firstDeletes = deleted.subtracting(shadow.exactDeletes ?? [])
-                // A date-only move needs review and cannot compete with
-                // a sibling whose list or fields already explain this row.
-                func dateOnlyMove(_ row: AppleItem, owner id: String) -> Bool {
-                    guard firstDeletes.contains(id), var base = appleBaseline(id),
-                        shadow.calendars[base.listId] != row.item.listId else { return false }
+                // List membership cannot break a timestamp tie between
+                // siblings when neither one's contents match the survivor.
+                func dateOnlyMatch(_ row: AppleItem, owner id: String) -> Bool {
+                    guard firstDeletes.contains(id), var base = appleBaseline(id) else { return false }
                     base.listId = row.item.listId
                     return !base.sameFields(as: row.item)
                 }
@@ -1426,7 +1425,7 @@ public struct BridgeStatus: Equatable, Sendable {
                     let missing = missingHeldCopies[id, default: []]
                     guard !protected.contains(value.identifier), missing.isEmpty || rejected.contains(id),
                         let base = appleBaseline(id) else { return false }
-                    guard !dateOnlyMove(value, owner: id) else { return false }
+                    if base.listId != list && dateOnlyMatch(value, owner: id) { return false }
                     let siblings = (occurrences[external] ?? []).filter { inverse[$0.identifier] == nil }
                     return SurvivorOwner.accountsForCopies(value, original: base, siblings: siblings,
                         missing: missing, observations: shadow.protectedRows ?? [:],
@@ -1446,7 +1445,7 @@ public struct BridgeStatus: Equatable, Sendable {
                         observedDates: shadow.appleCreatedAt, calendars: shadow.calendars,
                         allowNotesEdit: relaxed, firstDeletes: firstDeletes)
                         .filter { shadow.protectedCopies?[$0]?.contains(row.identifier) != true }
-                    let supported = candidates.filter { !dateOnlyMove(row, owner: $0) }
+                    let supported = candidates.filter { !dateOnlyMatch(row, owner: $0) }
                     return supported.isEmpty ? candidates : supported
                 }
                 let matches = possibleOwners(value).filter { deleted.contains($0) }
