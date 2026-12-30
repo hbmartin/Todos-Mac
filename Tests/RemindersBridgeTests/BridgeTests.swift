@@ -6693,6 +6693,15 @@ extension BridgeTests {
             #expect(fake.rows.count == (scenario == "answer" ? 2 : 3))
             return
         }
+        if scenario == "failedClear" {
+            #expect(bridge.status.reviewingFailedClear)
+            fake.access = false
+            await #expect(throws: BridgeError.self) { try await bridge.pass() }
+            #expect(!bridge.status.reviewingFailedClear)
+            fake.access = true
+            try await bridge.pass()
+            #expect(bridge.status.reviewingFailedClear)
+        }
         for _ in 0..<2 {
             #expect(bridge.status.ownershipReview != nil)
             #expect(fake.rows.filter { $0.identifier.hasPrefix("work-") }.count == count)
@@ -6724,6 +6733,74 @@ extension BridgeTests {
             #expect(fake.rows.count == 12)
             #expect(bridge.status.held == 12)
         }
+    }
+
+    @Test(arguments: [false, true])
+    func separateImportSurvivesHeldListRestore(move: Bool) async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        fake.lists.append(AppleList(id: "work", name: "Work"))
+        let store = ShadowStore(url: file)
+        let document = try TodoDocument()
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        bridge.toggles = ["inbox": true, "work": true]
+        var inbox = TodoItem(title: "Inbox owner", listId: "inbox")
+        inbox.externalID = "inbox-group"
+        var work = TodoItem(title: "Work owner", listId: "inbox")
+        work.externalID = "work-group"
+        fake.rows = [AppleItem(identifier: "old-work", item: work), AppleItem(identifier: "old-inbox", item: inbox)]
+        for index in 0..<4 {
+            fake.rows.append(AppleItem(identifier: "work-\(index)", item: TodoItem(title: "Work", listId: "work")))
+        }
+        try await bridge.pass()
+        let list = try #require(bridge.documentList(for: "work"))
+        try document.edit {
+            $0.unlink(list)
+            $0.todos[inbox.id] = nil
+            $0.todos[work.id] = nil
+        }
+        work.id = newID()
+        work.listId = "work"
+        work.completed = true
+        work.updatedAt = Date(timeIntervalSinceNow: -3600)
+        let inboxOwner = inbox.id
+        inbox.id = newID()
+        inbox.title = "Changed"
+        fake.rows[0] = AppleItem(identifier: "a-work", item: work)
+        fake.rows[1] = AppleItem(identifier: "b-inbox", item: inbox)
+        try await bridge.pass()
+        let first = try #require(bridge.status.ownershipReview)
+        #expect(first.identifier == "a-work")
+        bridge.resolveOwnership(first, owner: nil)
+        try await bridge.pass()
+        #expect(try store.load().separateImports?["a-work"] == "work-group")
+        #expect(bridge.shadow.identifiers.values.contains("a-work"))
+        fake.rows[0].item.id = newID()
+        let resumed = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        try await resumed.pass()
+        if move {
+            fake.rows[0].item.listId = "inbox"
+            let review = try #require(resumed.status.ownershipReview)
+            resumed.resolveOwnership(review, owner: nil)
+            try await resumed.pass()
+            #expect(fake.rows.contains { $0.identifier == "a-work" })
+            let reminders = try document.snapshot().todos.values.filter { $0.completed }
+            #expect(reminders.count == 1)
+            #expect(reminders.first?.listId == resumed.documentList(for: "inbox"))
+            return
+        }
+        let second = try #require(resumed.status.ownershipReview)
+        #expect(second.identifier == "b-inbox")
+        #expect(second.deletedCandidates.contains(inboxOwner))
+        resumed.resolveOwnership(second, owner: inboxOwner)
+        try await resumed.pass()
+        #expect(resumed.status.held == 6)
+        resumed.resolve(apply: false)
+        try await resumed.pass()
+        try await resumed.pass()
+        #expect(try document.snapshot().todos.values.filter { $0.completed }.count == 1)
+        #expect(try store.load().separateImports == nil)
+        #expect(fake.rows.count == 6)
     }
 
     @Test(arguments: [false, true])
