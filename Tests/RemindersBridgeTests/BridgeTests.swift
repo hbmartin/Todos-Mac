@@ -6051,7 +6051,8 @@ extension BridgeTests {
         if scenario == "kept" { #expect(fake.rows.map(\.item.title) == ["Kept"]) }
     }
 
-    @Test func pendingReviewRetainsUnlistedDeletedSibling() async throws {
+    @Test(arguments: [false, true])
+    func pendingReviewRetainsUnlistedDeletedSibling(moved: Bool) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
         let document = try TodoDocument()
@@ -6062,17 +6063,23 @@ extension BridgeTests {
         var deleted = live
         deleted.id = newID()
         deleted.title = "Deleted"
+        if moved { deleted.createdAt = Date(timeIntervalSince1970: 100) }
         fake.rows = [AppleItem(identifier: "live", item: live), AppleItem(identifier: "deleted", item: deleted)]
         bridge.toggles["inbox"] = true
         try await bridge.pass()
         try document.edit { $0.todos[deleted.id] = nil }
         var survivor = live
         survivor.id = newID()
-        survivor.title = "Survivor"
+        survivor.title = moved ? live.title : "Survivor"
+        if moved { survivor.createdAt = deleted.createdAt }
         fake.rows = [AppleItem(identifier: "new", item: survivor)]
         try await bridge.pass()
         let review = try #require(bridge.status.ownershipReview)
-        #expect(review.candidates.map(\.id) == [live.id])
+        if moved {
+            #expect(review.deletedCandidates == [deleted.id])
+        } else {
+            #expect(review.candidates.map(\.id) == [live.id])
+        }
         bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
         try await bridge.pass()
         #expect(bridge.status.ownershipReview == review)
@@ -6080,7 +6087,7 @@ extension BridgeTests {
         try await bridge.pass()
         let todos = try document.snapshot().todos
         #expect(todos[live.id]?.title == "Live")
-        #expect(todos.values.map(\.title).sorted() == ["Live", "Survivor"])
+        #expect(todos.values.map(\.title).sorted() == ["Live", survivor.title])
     }
 
     @Test func survivingSubsetOfDeletedSiblings() async throws {
@@ -6112,7 +6119,7 @@ extension BridgeTests {
 }
 
 extension BridgeTests {
-    @Test(arguments: ["reviews", "sameSecond", "duplicates", "survivor", "retryCopy", "movedRival", "editedRival"], [false, true])
+    @Test(arguments: ["reviews", "sameSecond", "duplicates", "survivor", "retryCopy", "movedRival", "editedRival", "reviewedMoves", "retitledRival", "strictReview", "deleteSibling"], [false, true])
     func overlappingDeletionReviews(scenario: String, reversed: Bool) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
@@ -6152,6 +6159,39 @@ extension BridgeTests {
         var saved = try store.load()
         saved.exactDeletes = [b.id]
         saved.rejectedExactDeletes = [b.id]
+        if ["reviewedMoves", "retitledRival", "strictReview"].contains(scenario) {
+            saved.reviewedDeletes = [b.id]
+            saved.exactDeletes = [a.id, b.id]
+            saved.rejectedExactDeletes = [a.id, b.id]
+        }
+        if scenario == "strictReview" {
+            saved.strictDeleteNotes = [a.id]
+            try store.save(saved)
+            a.notes = "New note"
+            fake.rows = [AppleItem(identifier: "rotated", item: a)]
+            bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+            try await bridge.pass()
+            #expect(bridge.status.ownershipReview?.deletedCandidates == [a.id, b.id])
+            return
+        }
+        if scenario == "deleteSibling" {
+            saved.exactDeletes = nil
+            saved.rejectedExactDeletes = nil
+            try store.save(saved)
+            a.title = "Keep"
+            fake.rows = [AppleItem(identifier: "rotated", item: a)]
+            try await bridge.pass()
+            let review = try #require(bridge.status.ownershipReview)
+            let work = try #require(bridge.documentList(for: "work"))
+            try document.edit { $0.unlink(work) }
+            try await bridge.pass()
+            #expect(fake.calendarDeleteAttempts == 0)
+            bridge.resolveOwnership(review, owner: nil)
+            try await bridge.pass()
+            #expect(fake.rows.count == 1)
+            #expect(try document.snapshot().todos.values.map(\.title) == ["Keep"])
+            return
+        }
         if scenario == "movedRival" {
             saved.exactDeletes = [a.id, b.id]
             saved.rejectedExactDeletes = [a.id, b.id]
@@ -6161,7 +6201,15 @@ extension BridgeTests {
             saved.protectedRows = ["missing": b]
         }
         try store.save(saved)
-        if scenario == "editedRival" {
+        if scenario == "retitledRival" {
+            b.listId = "inbox"
+            b.title = a.title
+            a.listId = "work"
+            a.title = "Retitled"
+        } else if scenario == "reviewedMoves" {
+            b.listId = "inbox"
+            a.listId = "work"
+        } else if scenario == "editedRival" {
             b.listId = "inbox"
             b.notes = "Edited"
         } else if scenario == "retryCopy" {
@@ -6176,17 +6224,25 @@ extension BridgeTests {
         if reversed { fake.rows.reverse() }
         bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
         try await bridge.pass()
-        if scenario == "movedRival" || scenario == "editedRival" {
+        if ["movedRival", "editedRival", "retitledRival"].contains(scenario) {
             // Either row may be the other list's original after a move
             // and notes edit. A same-list copy must not win by elimination.
             #expect(fake.rows.count == 2)
+            let review = try #require(bridge.status.ownershipReview)
+            #expect(bridge.status.error == nil)
             bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
             try await bridge.pass()
             #expect(fake.rows.count == 2)
             #expect(try document.snapshot().todos.isEmpty)
+            if scenario == "retitledRival" {
+                bridge.resolveOwnership(review, owner: nil)
+                try await bridge.pass()
+                #expect(bridge.shadow.snapshot.todos[b.id] != nil)
+                #expect(try document.snapshot().todos.values.map(\.title) == ["Retitled"])
+            }
             return
         }
-        if scenario == "sameSecond" {
+        if scenario == "sameSecond" || scenario == "reviewedMoves" {
             #expect(fake.rows.isEmpty)
             #expect(bridge.status.error == nil)
             return
@@ -6228,7 +6284,7 @@ extension BridgeTests {
 }
 
 extension BridgeTests {
-    @Test(arguments: ["unchanged", "retitled", "movedNotes", "sameDate"])
+    @Test(arguments: ["unchanged", "retitled", "movedNotes", "sameDate", "extraCopy"])
     func rejectedOwnershipChoice(scenario: String) async throws {
         defer { try? FileManager.default.removeItem(at: file) }
         let fake = Fake()
@@ -6268,8 +6324,19 @@ extension BridgeTests {
         }
         item.id = newID()
         fake.rows = [AppleItem(identifier: "rotated", item: item)]
+        if scenario == "extraCopy" {
+            var copy = item
+            copy.id = newID()
+            copy.title = "Copy"
+            fake.rows.append(AppleItem(identifier: "copy", item: copy))
+        }
         bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
         try await bridge.pass()
+        if scenario == "extraCopy" {
+            #expect(fake.rows.map(\.identifier) == ["copy"])
+            #expect(try document.snapshot().todos.values.map(\.title) == ["Copy"])
+            return
+        }
         #expect(try document.snapshot().todos.isEmpty)
         if scenario == "retitled" || scenario == "movedNotes" {
             let retry = try #require(bridge.status.ownershipReview)
@@ -6278,6 +6345,98 @@ extension BridgeTests {
             try await bridge.pass()
             #expect(try document.snapshot().todos.values.map(\.title) == [item.title])
         } else {
+            #expect(fake.rows.isEmpty)
+        }
+    }
+}
+
+extension BridgeTests {
+    @Test(arguments: ["restore", "batch", "disconnect", "rounded", "rejected", "published", "moved", "live"])
+    func rotatedDeletion(scenario: String) async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        fake.lists.append(AppleList(id: "work", name: "Work"))
+        let document = try TodoDocument()
+        let store = ShadowStore(url: file)
+        var bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        var original = TodoItem(title: "Original", listId: "inbox", now: Date(timeIntervalSince1970: 100))
+        original.externalID = "old"
+        fake.rows = [AppleItem(identifier: "old", item: original)]
+        if scenario == "restore" || scenario == "batch" {
+            for index in 1...5 {
+                let other = TodoItem(title: "Other \(index)", listId: "inbox")
+                fake.rows.append(AppleItem(identifier: other.id, item: other))
+            }
+        }
+        if scenario == "live" {
+            var other = TodoItem(title: "Live", listId: "work")
+            other.externalID = original.externalID
+            fake.rows.append(AppleItem(identifier: "live", item: other))
+        }
+        bridge.toggles = ["inbox": true, "work": true]
+        try await bridge.pass()
+        let inbox = try #require(bridge.documentList(for: "inbox"))
+        let work = try #require(bridge.documentList(for: "work"))
+        if scenario == "rounded" {
+            try document.edit {
+                $0.todos[original.id]?.completed = true
+                $0.todos[original.id]?.completedAt = Date(timeIntervalSince1970: 1700.25)
+            }
+            try await bridge.pass()
+            #expect(fake.rows[0].item.completed)
+        }
+        if scenario == "published" {
+            try document.edit { $0.todos[original.id]?.title = "Renamed" }
+            let failing = try BridgeCoordinator(gateway: fake, document: document.reader, store: store) { _, _ in
+                throw CocoaError(.fileWriteOutOfSpace)
+            }
+            await #expect(throws: CocoaError.self) { try await failing.pass() }
+        }
+        try document.edit {
+            if scenario == "restore" || scenario == "live" { $0.unlink(inbox) }
+            else { $0.todos.removeAll() }
+        }
+        if scenario == "moved" || scenario == "rejected" {
+            fake.rejected = ["old"]
+            try await bridge.pass()
+            fake.rejected.removeAll()
+            fake.rows[0].item.notes = "Edited"
+            if scenario == "moved" {
+                fake.rows[0].item.listId = "work"
+                try document.edit { $0.unlink(work) }
+            }
+        } else if scenario == "rounded" {
+            fake.rows[0].item.completedAt = Date(timeIntervalSince1970: 1700)
+        } else if scenario != "published" {
+            fake.rows[0].item.title = "Edited"
+        }
+        if scenario == "live" { fake.rows.removeLast() }
+        fake.rows[0] = AppleItem(identifier: "new", item: fake.rows[0].item)
+        fake.rows[0].item.id = newID()
+        bridge = try BridgeCoordinator(gateway: fake, document: document, store: store)
+        var notified = false
+        bridge.changed = { if $0.ownershipReview != nil { notified = true } }
+        if scenario == "disconnect" { bridge.toggles["inbox"] = false }
+        try await bridge.pass()
+        switch scenario {
+        case "batch", "restore":
+            #expect(fake.rows.count == 6)
+            if scenario == "batch" {
+                let review = try #require(bridge.status.ownershipReview)
+                #expect(!bridge.status.healthy)
+                bridge.resolveOwnership(review, owner: original.id)
+                try await bridge.pass()
+            }
+            #expect(bridge.status.held == 6)
+            bridge.resolve(apply: false)
+            try await bridge.pass()
+            #expect(try document.snapshot().todos[original.id]?.title == "Edited")
+        case "disconnect", "moved":
+            #expect(notified)
+            #expect(bridge.status.ownershipReview?.deletedCandidates == [original.id])
+            #expect(fake.rows.count == 1)
+        default:
+            #expect(bridge.status.ownershipReview == nil)
             #expect(fake.rows.isEmpty)
         }
     }

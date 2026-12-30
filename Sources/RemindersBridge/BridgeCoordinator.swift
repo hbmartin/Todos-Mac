@@ -1427,15 +1427,17 @@ public struct BridgeStatus: Equatable, Sendable {
                     if relaxed.contains(id), shadow.calendars[base.listId] == row.item.listId {
                         base.notes = row.item.notes
                     }
-                    base.listId = row.item.listId
-                    return !base.sameFields(as: row.item)
+                    return !SurvivorOwner.matchesFields(row.item, baseline: base)
                 }
                 func canRetryDeletion(_ id: String) -> Bool {
                     let protected = shadow.protectedCopies?[id] ?? []
                     let missing = missingHeldCopies[id, default: []]
                     guard !protected.contains(value.identifier), missing.isEmpty || rejected.contains(id),
                         let base = appleBaseline(id) else { return false }
-                    if dateOnlyMatch(value, owner: id) { return false }
+                    // Restore needs the original ID for an edited member of
+                    // the deleted list. A move into that list still needs review.
+                    let removedWithList = base.listId == list && deletedCalendars.contains(value.item.listId)
+                    if !removedWithList && dateOnlyMatch(value, owner: id) { return false }
                     let siblings = (occurrences[external] ?? []).filter { inverse[$0.identifier] == nil }
                     return SurvivorOwner.accountsForCopies(value, original: base, siblings: siblings,
                         missing: missing, observations: shadow.protectedRows ?? [:],
@@ -1445,9 +1447,14 @@ public struct BridgeStatus: Equatable, Sendable {
                 var reviewDeletes = Set<String>()
                 let reviewed = (shadow.reviewedDeletes ?? []).intersection(deleted)
                 let dateCandidates = firstDeletes.union(reviewed)
+                func exactOwners(_ row: AppleItem) -> Set<String> {
+                    let exact = SurvivorOwner.retryCandidates(row, baselines: owners,
+                        observedDates: shadow.appleCreatedAt, calendars: shadow.calendars, allowNotesEdit: [])
+                    return Set(exact.filter { shadow.protectedCopies?[$0]?.contains(row.identifier) != true })
+                }
+                let exactMatches = available.count > 1 && !deleted.isEmpty
+                    ? Set(available.flatMap(exactOwners)) : []
                 func possibleOwners(_ row: AppleItem) -> [String] {
-                    // A moved notes edit can still compete after a duplicate
-                    // hold disables automatic retries. Keep it in the review.
                     let movedRetries = retries.filter { id in
                         guard let base = appleBaseline(id) else { return false }
                         return shadow.calendars[base.listId] != row.item.listId
@@ -1456,30 +1463,43 @@ public struct BridgeStatus: Equatable, Sendable {
                         observedDates: shadow.appleCreatedAt, calendars: shadow.calendars,
                         allowNotesEdit: relaxed.union(movedRetries), allowDateMatch: dateCandidates)
                         .filter { shadow.protectedCopies?[$0]?.contains(row.identifier) != true }
-                    // With just one survivor, a field match cannot rule out
-                    // an edited sibling that moved into the same list.
-                    if available.count == 1 { return candidates }
-                    // Ignoring a notes edit can keep a rival in contention,
-                    // but only an exact field match can narrow the group.
-                    let exact = candidates.filter { id in
-                        guard var base = appleBaseline(id) else { return false }
-                        base.listId = row.item.listId
-                        return base.sameFields(as: row.item)
+                    guard available.count > 1 else { return candidates }
+                    let exact = exactOwners(row)
+                    return candidates.filter { id in
+                        if exact.contains(id) { return true }
+                        // A notes edit after a move can mimic a sibling even
+                        // when a second reminder matches the old contents.
+                        if movedRetries.contains(id), let base = appleBaseline(id) {
+                            var edited = row.item
+                            edited.notes = base.notes
+                            if SurvivorOwner.matchesFields(edited, baseline: base) { return true }
+                        }
+                        if exact.isEmpty && firstDeletes.contains(id) { return true }
+                        if exactMatches.contains(id) { return false }
+                        // A reviewed owner without its own exact match may
+                        // have been retitled to match a different sibling.
+                        return exact.isEmpty || retries.contains(id)
                     }
-                    if exact.isEmpty { return candidates }
-                    return candidates.filter { exact.contains($0) || retries.contains($0) }
                 }
                 let matches = possibleOwners(value).filter { deleted.contains($0) }
                 if !deleted.isEmpty, !deletedCopies.contains(external), deleted.count == unmatched.count,
                     retrying || remaining == 1 {
                     // A protected row cannot be its owner's original. Other
                     // blocked rows still compete, even when they cannot be deleted.
-                    let unique = matches.allSatisfy { id in
-                        !available.contains { $0.identifier != value.identifier && possibleOwners($0).contains(id) }
+                    let competing = available.filter { row in
+                        row.identifier != value.identifier && !Set(possibleOwners(row)).isDisjoint(with: matches)
                     }
-                    if !matches.isEmpty && !unique {
-                        duplicates.formUnion(matches)
-                        continue
+                    if !competing.isEmpty {
+                        // Two unchanged copies need cleanup in Reminders. When
+                        // a changed row competes, let the user identify it.
+                        let exact = exactOwners(value)
+                        let duplicate = competing.contains { !exactOwners($0).isDisjoint(with: exact) }
+                        if duplicate || deleted.count == 1 {
+                            duplicates.formUnion(matches)
+                            continue
+                        }
+                        needsReview = true
+                        reviewDeletes = Set(matches)
                     } else if let owner = matches.min(), matches.allSatisfy(canRetryDeletion) {
                         // Any matching identity was explicitly deleted, even
                         // if other deleted siblings have different fields.
@@ -1488,16 +1508,18 @@ public struct BridgeStatus: Equatable, Sendable {
                     } else if !matches.isEmpty {
                         needsReview = true
                         reviewDeletes = Set(matches)
-                    } else if available.count == 1, let strict = shadow.strictDeleteNotes,
+                    }
+                    if key == nil, available.count == 1, let strict = shadow.strictDeleteNotes,
                         !strict.isDisjoint(with: deleted) {
                         // After ambiguity, a notes edit is neither proof of a
                         // new reminder nor consent to delete the survivor.
                         let edited = SurvivorOwner.retryCandidates(value, baselines: owners,
                             observedDates: shadow.appleCreatedAt, calendars: shadow.calendars,
                             allowNotesEdit: strict)
-                        reviewDeletes = strict.intersection(edited)
+                        reviewDeletes.formUnion(strict.intersection(edited).intersection(deleted))
                         needsReview = !reviewDeletes.isEmpty
-                    } else if remaining > 1 && unmatched.count > 1 {
+                    } else if matches.isEmpty, remaining > 1, unmatched.count > 1,
+                        !deleted.isSubset(of: exactMatches) {
                         duplicates.formUnion(unmatched)
                         continue
                     }
@@ -1517,7 +1539,14 @@ public struct BridgeStatus: Equatable, Sendable {
                 } else if unmatched.count == 1, let only = unmatched.first, remaining == 1,
                     !recoveringIDs.contains(only) || (candidates.count == 1 && occurrences[external]?.count == 1) {
                     if deleted.contains(only) {
-                        if matches.contains(only), canRetryDeletion(only) { key = only }
+                        if matches.contains(only) {
+                            if canRetryDeletion(only) {
+                                key = only
+                            } else {
+                                needsReview = true
+                                reviewDeletes.insert(only)
+                            }
+                        }
                     } else if let date = shadow.appleCreatedAt?[only], date != .distantPast,
                         item.createdAt != .distantPast, !SurvivorOwner.sameCreation(date, item.createdAt) {
                         needsReview = true
@@ -1553,7 +1582,9 @@ public struct BridgeStatus: Equatable, Sendable {
                     let datedOwner = !matchingKept && dated.count == 1 && (
                         (completeDates && remote.todos[dated[0]] != nil) ||
                         (knownLiveDates && datedDeletion && canRetryDeletion(dated[0])))
-                    if datedDeletion && !datedOwner && !matchingKept { reviewDeletes.insert(dated[0]) }
+                    if !datedOwner && !matchingKept && (datedDeletion || !knownLiveDates) {
+                        reviewDeletes.formUnion(matches)
+                    }
                     let options = unmatched.map { id -> SurvivorOwner.Candidate in
                         let base = appleBaseline(id)
                         var known = base ?? shadow.appleJournal?[id] ?? shadow.journal?[id] ?? remote.todos[id]
@@ -1626,6 +1657,11 @@ public struct BridgeStatus: Equatable, Sendable {
                     // the owner's identifier, before a crash can make their missing
                     // reminders look like deletions.
                     for id in reviewIDs where id != choice.1 {
+                        // Rejecting this row as the owner says nothing about
+                        // another rotated row still awaiting its own choice.
+                        if reviewDeletes.contains(id), available.contains(where: {
+                            $0.identifier != value.identifier && possibleOwners($0).contains(id)
+                        }) { continue }
                         shadow.snapshot.todos[id] = nil
                         shadow.identifiers[id] = nil
                         shadow.keptMoves?.remove(id)
@@ -1882,7 +1918,10 @@ public struct BridgeStatus: Equatable, Sendable {
                 }
             }
         }
-        if blockedByDuplicates || blockedByOwnership {
+        let pendingDeletes = Set(ownershipReviews.flatMap(\.deletedCandidates)).subtracting(plan.deleteTodos)
+        let pendingBatch = !pendingDeletes.isEmpty && Plan.needsApproval(for: plan.deletionCount + pendingDeletes.count)
+        let removingSibling = !ownershipBlockedLists.isDisjoint(with: plan.deleteLists)
+        if blockedByDuplicates || blockedByOwnership || removingSibling || pendingBatch {
             status.error = blockedByDuplicates ? "Resolve duplicate reminders in Reminders, then refresh." : nil
             hideDeletionReview()
             status.healthy = false
@@ -2155,8 +2194,8 @@ public struct BridgeStatus: Equatable, Sendable {
             waiting.subtract(forced.intersection(requestedUnlinks))
         }
         for item in apple.todos.values where remote.todos[item.id] == nil && shadow.snapshot.todos[item.id] != nil {
-            if let external = item.externalID, (occurrences[external]?.count ?? 0) > 1,
-                plan.deleteTodos.contains(item.id) || plan.deleteLists.contains(item.listId) {
+            if plan.deleteTodos.contains(item.id) || (plan.deleteLists.contains(item.listId)
+                && (occurrences[item.externalID]?.count ?? 0) > 1) {
                 exactDeletes.insert(item.id)
             }
         }
@@ -2417,7 +2456,8 @@ public struct BridgeStatus: Equatable, Sendable {
                 self?.schedule()
             }
         }
-        let healthy = deferredFields.isEmpty && retry.errors.isEmpty && pending == 0 && shadow.unlinking.isEmpty && held.isEmpty
+        let healthy = ownershipReviews.isEmpty && deferredFields.isEmpty && retry.errors.isEmpty
+            && pending == 0 && shadow.unlinking.isEmpty && held.isEmpty
         var committed = shadow
         committed.publication = nil
         // A rejected calendar deletion may still be restored on a later pass.
@@ -2465,12 +2505,14 @@ public struct BridgeStatus: Equatable, Sendable {
         // Refresh the menu only after the published revision has a durable merge base.
         status.lists = try gateway.calendars()
         if needsFollowUp { schedule() }
-        if !shadow.unlinking.isEmpty, deferredFields.isEmpty, pending == 0, retry.errors.isEmpty {
+        if !shadow.unlinking.isEmpty, ownershipReviews.isEmpty, deferredFields.isEmpty, pending == 0, retry.errors.isEmpty {
             return
         }
         status.healthy = healthy
         status.pendingWrites = writes
-        if healthy || ((!deferredFields.isEmpty || !reviewing.isEmpty) && retry.errors.isEmpty && writes == 0) {
+        let waitingForChoice = !deferredFields.isEmpty || !reviewing.isEmpty
+            || (!ownershipReviews.isEmpty && duplicates.isEmpty)
+        if healthy || (waitingForChoice && retry.errors.isEmpty && writes == 0) {
             status.error = nil
         } else if holdingClear && retry.errors.isEmpty {
             status.error = listDeletionError
@@ -2624,6 +2666,10 @@ public struct BridgeStatus: Equatable, Sendable {
             actual.createdAt = item.createdAt
             if shadow.snapshot.todos[item.id] == nil, let before = remote.todos[item.id] {
                 shadow.record(before, apple: actual, sent: item)
+            } else if shadow.snapshot.todos[item.id] != nil {
+                // A peer can delete this todo before publication succeeds.
+                if shadow.deletionObservations == nil { shadow.deletionObservations = [:] }
+                shadow.deletionObservations?[item.id] = actual
             }
             shadow.identifiers[item.id] = saved.identifier
             shadow.pending[item.id] = nil
