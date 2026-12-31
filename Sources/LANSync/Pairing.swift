@@ -118,7 +118,7 @@ struct TLSIdentityStore {
         return nil
     }
 
-    init(directory: URL, ephemeral: Bool, tag: Data = Data("com.hbmartin.TodosSync.tls".utf8),
+    init(directory: URL, ephemeral: Bool, tag: Data = Data("me.haroldmartin.TodosSync.tls".utf8),
         allowCreation: Bool = true
     ) throws {
         let file = directory.appendingPathComponent("certificate.der")
@@ -134,7 +134,7 @@ struct TLSIdentityStore {
         } else {
             guard ephemeral || allowCreation else { throw SigningFailure.missing }
             generatedIdentity = true
-            if !ephemeral, Bundle.main.bundleIdentifier == "com.hbmartin.TodosSync",
+            if !ephemeral, Bundle.main.bundleIdentifier == "me.haroldmartin.TodosSync",
                 !defaultKeychainUnlocked() { throw SigningFailure.denied }
             let attributes: [CFString: Any] = [
                 kSecAttrKeyType: kSecAttrKeyTypeECSECPrimeRandom, kSecAttrKeySizeInBits: 256,
@@ -207,7 +207,7 @@ public enum SigningProbe: String {
         if self == .unlock { return promptToUnlockKeychain() ? 0 : 1 }
         guard self == .authorize || disableKeychainPrompts(),
             let data = Data(base64Encoded: certificate) else { return 1 }
-        let check = TLSIdentityStore.SigningCheck(certificate: data, tag: Data("com.hbmartin.TodosSync.tls".utf8))
+        let check = TLSIdentityStore.SigningCheck(certificate: data, tag: Data("me.haroldmartin.TodosSync.tls".utf8))
         do {
             try check.sign()
             return 0
@@ -220,7 +220,7 @@ public enum SigningProbe: String {
     }
 
     @AutomergeRepo func run(_ process: Process, certificate: Data) async throws {
-        guard Bundle.main.bundleIdentifier == "com.hbmartin.TodosSync",
+        guard Bundle.main.bundleIdentifier == "me.haroldmartin.TodosSync",
             let executable = Bundle.main.executableURL else { throw SigningFailure.denied }
         process.executableURL = executable
         process.arguments = [rawValue, certificate.base64EncodedString()]

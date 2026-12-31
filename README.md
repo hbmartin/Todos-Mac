@@ -1,8 +1,8 @@
 # Riso Todos Sync
 
-Quit previous copies before upgrading. Riso Todos Sync migrates data to `~/Library/Application Support/com.hbmartin.RisoTodos` and archives the previous folder inside it. Leave the marker at `~/Library/Application Support/com.hbmartin.TodosSync` in place. It blocks older builds from syncing stale reminders or accepting revoked devices.
+Data lives in `~/Library/Application Support/me.haroldmartin.RisoTodos`. The app also keeps a small marker file at `~/Library/Application Support/me.haroldmartin.TodosSync`. Leave it in place.
 
-This app was previously named Riso Todos. The new name installs beside `Riso Todos.app` instead of replacing it, so quit and delete the old app. If **Launch at login** was on, turn it off and on again in Settings. The bundle ID and data folder keep their earlier names, so data, permissions and paired devices carry over.
+Earlier builds, including `Riso Todos.app`, used different identifiers. This version doesn’t import their data, settings, permissions or pairings, and can’t detect one that is still running. Turn off **Launch at login** in the old app, then quit and delete it before opening this one, or both can sync the same lists. Then grant access, choose your lists and pair your devices again.
 
 A macOS 15+ menu bar app that bridges selected Apple Reminders lists to a single Automerge document. One Mac listens for paired peers.
 
@@ -25,7 +25,7 @@ Disabling a list removes it from the shared document and leaves the Apple list i
 
 Allow Local Network access. In the gear menu choose **Pair Android device**. Select the Mac from the peer’s discovery list and enter the six-digit PIN. The window closes after two minutes, three incorrect proofs, Cancel, or success.
 
-For Tailscale, enter the Mac’s hostname and port manually. The Mac listens on TCP 47321 by default. Set `TODOS_PORT` or run `defaults write com.hbmartin.TodosSync SyncPort -int 47322` before launch to override it. If the port is busy the menu shows the fallback port.
+For Tailscale, enter the Mac’s hostname and port manually. The Mac listens on TCP 47321 by default. Set `TODOS_PORT` or run `defaults write me.haroldmartin.TodosSync SyncPort -int 47322` before launch to override it. If the port is busy the menu shows the fallback port.
 
 **Create and copy CLI pairing link…** asks for confirmation. Each link grants full access until you revoke its credential.
 
@@ -69,7 +69,7 @@ scripts/release.sh 1.1 --draft-release  # also drafts a GitHub release
 scripts/release.sh 1.1 --dry-run        # checks the process without credentials
 ```
 
-The version comes from the command and the build number from the commit count. Test the disk image before publishing the draft. To confirm macOS still asks for Reminders access, run `tccutil reset Reminders com.hbmartin.TodosSync`, open the app and choose **Grant access**. Moving from a development build to a release can prompt again for Reminders, Full Disk Access and Keychain access.
+The version comes from the command and the build number from the commit count. Test the disk image before publishing the draft. To confirm macOS still asks for Reminders access, run `tccutil reset Reminders me.haroldmartin.TodosSync`, open the app and choose **Grant access**. Moving from a development build to a release can prompt again for Reminders, Full Disk Access and Keychain access.
 
 The **Release** workflow drafts the same release from `main`. It builds in one job without secrets, then signs in another. Restrict the GitHub `release` environment’s deployment branches to `main` (if you add required reviewers, approve within 24 hours before the archive artifact expires), add the secrets to the `release` environment, and add the variables to the repository:
 

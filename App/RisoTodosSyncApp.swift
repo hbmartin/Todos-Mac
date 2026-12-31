@@ -29,7 +29,7 @@ struct RisoTodosSyncApp: App {
     }
 }
 
-private let startupLog = Logger(subsystem: "com.hbmartin.TodosSync", category: "Startup")
+private let startupLog = Logger(subsystem: "me.haroldmartin.TodosSync", category: "Startup")
 
 private struct MenuContent: View {
     @ObservedObject var delegate: Delegate

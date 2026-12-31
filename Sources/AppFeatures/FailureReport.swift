@@ -50,7 +50,7 @@ public enum ReportingPreference {
     public static let key = "shareFailureReports"
     // Apps outside the sandbox share the Caches folder, so use a private one.
     public static let storage = URL.cachesDirectory
-        .appending(path: "com.hbmartin.TodosSync/Reports", directoryHint: .isDirectory)
+        .appending(path: "me.haroldmartin.TodosSync/Reports", directoryHint: .isDirectory)
 
     public static func validDSN(_ raw: String?) -> String? {
         guard let candidate = raw?.trimmingCharacters(in: .whitespacesAndNewlines),

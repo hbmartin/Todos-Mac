@@ -19,7 +19,7 @@ targets:
     settings:
       base:
         PRODUCT_NAME: Riso Todos Sync
-        PRODUCT_BUNDLE_IDENTIFIER: com.hbmartin.TodosSync
+        PRODUCT_BUNDLE_IDENTIFIER: me.haroldmartin.TodosSync
         SWIFT_VERSION: "6.0"
         SWIFT_TREAT_WARNINGS_AS_ERRORS: YES
         CODE_SIGN_STYLE: Automatic
@@ -65,7 +65,7 @@ targets:
     sources: [AppTests, App/CrashReporting.swift]
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.hbmartin.TodosSync.CrashReportingTests
+        PRODUCT_BUNDLE_IDENTIFIER: me.haroldmartin.TodosSync.CrashReportingTests
         SWIFT_VERSION: "6.0"
         SWIFT_TREAT_WARNINGS_AS_ERRORS: YES
         GENERATE_INFOPLIST_FILE: YES

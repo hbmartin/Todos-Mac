@@ -227,7 +227,7 @@ enum KeychainEvent: Sendable {
         let port: UInt16
 
         var usesLoginKeychain: Bool {
-            !ephemeral && Bundle.main.bundleIdentifier == "com.hbmartin.TodosSync"
+            !ephemeral && Bundle.main.bundleIdentifier == "me.haroldmartin.TodosSync"
         }
 
         var certificateURL: URL { directory.appendingPathComponent("certificate.der") }
@@ -452,7 +452,7 @@ enum KeychainEvent: Sendable {
 
     public convenience init(directory: URL, ephemeral: Bool = false, preferredPort: UInt16 = 47321) async throws {
         try await self.init(directory: directory, ephemeral: ephemeral, preferredPort: preferredPort,
-            identityTag: Data("com.hbmartin.TodosSync.tls".utf8))
+            identityTag: Data("me.haroldmartin.TodosSync.tls".utf8))
     }
 
     init(directory: URL, ephemeral: Bool, preferredPort: UInt16, identityTag: Data,

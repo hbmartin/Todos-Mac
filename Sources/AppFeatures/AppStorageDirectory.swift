@@ -9,8 +9,8 @@ public struct AppStorageDirectory: Sendable {
     private let legacy: URL
 
     public init(root: URL = .applicationSupportDirectory) {
-        directory = root.appending(path: "com.hbmartin.RisoTodos", directoryHint: .isDirectory)
-        legacy = root.appending(path: "com.hbmartin.TodosSync", directoryHint: .isDirectory)
+        directory = root.appending(path: "me.haroldmartin.RisoTodos", directoryHint: .isDirectory)
+        legacy = root.appending(path: "me.haroldmartin.TodosSync", directoryHint: .isDirectory)
     }
 
     // Use Darwin's persistent per-user local directory, outside temp cleanup.
@@ -28,7 +28,7 @@ public struct AppStorageDirectory: Sendable {
         let length = confstr(location, &path, path.count)
         guard length > 0, length <= path.count else { throw CocoaError(.fileNoSuchFile) }
         let root = FileManager.default.string(withFileSystemRepresentation: path, length: length - 1)
-        let lock = URL(filePath: root).appending(path: "com.hbmartin.RisoTodos.lock")
+        let lock = URL(filePath: root).appending(path: "me.haroldmartin.RisoTodos.lock")
         let fd = open(lock.path, O_CREAT | O_RDWR | O_EXLOCK | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW, 0o600)
         guard fd >= 0 else {
             if errno == EWOULDBLOCK { return nil }
