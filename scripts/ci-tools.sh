@@ -23,13 +23,6 @@ for tool in "$@"; do
             unzip -qo "$tools/xcodegen.zip" -d "$tools"
             echo "$tools/xcodegen/bin" >>"$GITHUB_PATH"
             ;;
-        sentry-cli)
-            mkdir -p "$tools/bin"
-            download getsentry/sentry-cli/releases/download/3.8.4/sentry-cli-Darwin-universal "$tools/bin/sentry-cli" \
-                b13d1efc827ba06b202e539c44e3ba3633b9b3f028e415de3392f320225ed91b
-            chmod +x "$tools/bin/sentry-cli"
-            echo "$tools/bin" >>"$GITHUB_PATH"
-            ;;
         *)
             echo "error: unknown tool $tool" >&2
             exit 1

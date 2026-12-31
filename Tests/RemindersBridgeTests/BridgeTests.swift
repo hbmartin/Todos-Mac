@@ -14,7 +14,6 @@ import TodoModel
     var access = true
     var authorized: Bool { access }
     var rejected = Set<String>()
-    var onReject: (() -> Void)?
     var missingOnDelete = false
     var normalizedTitle: String?
     var afterDelete: ((String) throws -> Void)?
@@ -41,7 +40,6 @@ import TodoModel
     func save(_ item: TodoItem, calendar: String, identifier: String?) throws -> AppleItem {
         attempts += 1
         if rejected.contains(item.id) {
-            onReject?()
             throw CocoaError(.fileWriteUnknown)
         }
         writes += 1
@@ -209,31 +207,6 @@ import TodoModel
         #expect(fake.rows.contains { $0.item.title == "Rejected" })
         #expect(!fake.rows.contains { $0.identifier == items[1].id })
         #expect(fake.rows.filter { $0.item.title == "Retry" }.count == 1)
-    }
-
-    @Test func reportsRejectedWritesButNotMissingAccess() async throws {
-        defer { try? FileManager.default.removeItem(at: file) }
-        let fake = Fake()
-        let document = try TodoDocument()
-        var failures = [NSError]()
-        let waiting = try BridgeCoordinator(gateway: fake, document: document, store: .init(url: file))
-        waiting.failed = { failures.append($0 as NSError) }
-        fake.access = false
-        await #expect(throws: BridgeError.self) { try await waiting.pass() }
-        #expect(failures.isEmpty)
-        fake.access = true
-        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: .init(url: file))
-        bridge.failed = { failures.append($0 as NSError) }
-        bridge.toggles["inbox"] = true
-        try await bridge.pass()
-        #expect(failures.isEmpty)
-        let list = try #require(bridge.shadow.calendars.keys.first)
-        let item = TodoItem(title: "Rejected", listId: list)
-        fake.rejected = [item.id]
-        try document.edit { $0.todos[item.id] = item }
-        try await bridge.pass()
-        #expect(failures.map(\.domain) == [NSCocoaErrorDomain])
-        #expect(failures.first?.code == CocoaError.Code.fileWriteUnknown.rawValue)
     }
 
     @Test func sameNameRecoveryAndMissingDeletes() async throws {
@@ -5196,29 +5169,6 @@ extension BridgeTests {
         bridge.resolve(apply: false)
         try await bridge.pass()
         #expect(try document.snapshot().todos[done.id]?.completed == true)
-    }
-
-    @Test func reportsEventKitSaveErrorBeforeShadowSaveFails() async throws {
-        defer { try? FileManager.default.removeItem(at: file) }
-        let fake = Fake()
-        let document = try TodoDocument()
-        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: .init(url: file))
-        var failures = [NSError]()
-        bridge.failed = { failures.append($0 as NSError) }
-        bridge.toggles["inbox"] = true
-        try await bridge.pass()
-        let list = try #require(bridge.shadow.calendars.keys.first)
-        let item = TodoItem(title: "Rejected", listId: list)
-        fake.rejected = [item.id]
-        fake.onReject = { [file] in
-            try? FileManager.default.removeItem(at: file)
-            try? FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
-        }
-        try document.edit { $0.todos[item.id] = item }
-        await #expect(throws: (any Error).self) { try await bridge.pass() }
-        #expect(failures.count == 2)
-        #expect(failures.first?.domain == NSCocoaErrorDomain)
-        #expect(failures.first?.code == CocoaError.Code.fileWriteUnknown.rawValue)
     }
 }
 extension BridgeTests {

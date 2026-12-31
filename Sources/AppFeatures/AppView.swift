@@ -342,7 +342,6 @@ public struct AppView: View {
     @State private var revoking: PairedDevice?
     @State private var restoring: PairedDevice?
     @State private var addresses: [ManualAddress] = []
-    @AppStorage(ReportingPreference.key) private var sharesReports = true
     @Environment(\.colorScheme) private var scheme
 
     private var networkWarning: String? {
@@ -612,24 +611,6 @@ public struct AppView: View {
             }
             Divider()
             Toggle("Launch at login", isOn: Binding(get: { store.login }, set: { store.send(.login($0)) }))
-            if ReportingPreference.dsn != nil {
-                Toggle("Share crash and error reports", isOn: Binding(
-                    get: { sharesReports },
-                    set: { enabled in
-                        if enabled {
-                            // Clear any envelope written asynchronously right after a prior opt-out
-                            // before re-enabling network retries.
-                            ReportingPreference.purgeQueuedReports()
-                            sharesReports = true
-                        } else {
-                            sharesReports = false
-                            ReportingPreference.purgeQueuedReports()
-                        }
-                    }
-                ))
-                Text("Reports contain error types and stack traces, never reminder text. After turning this on, reopen Riso Todos Sync to start sharing.")
-                    .font(.caption).fixedSize(horizontal: false, vertical: true)
-            }
             Text("Local Network lets paired devices find this Mac and sync shared lists.")
                 .font(.caption)
             if let devices = store.network?.devices, !devices.isEmpty {

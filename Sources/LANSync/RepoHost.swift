@@ -169,9 +169,6 @@ public enum CheckpointHistory {
 @AutomergeRepo final class Checkpoint {
     let url: URL
     private(set) var failure: String?
-    // Kept after a later save succeeds, so brief failures can still be reported.
-    private var pendingErrors = [Error]()
-    private static let maxPendingErrors = 16
 
     init(directory: URL) {
         url = directory.appendingPathComponent("checkpoint")
@@ -183,15 +180,8 @@ public enum CheckpointHistory {
             failure = nil
         } catch {
             failure = "Could not save edits. Check available disk space and permissions."
-            if pendingErrors.count < Self.maxPendingErrors { pendingErrors.append(error) }
             throw error
         }
-    }
-
-    func drainErrors() -> [Error] {
-        let errors = pendingErrors
-        pendingErrors.removeAll()
-        return errors
     }
 }
 
@@ -249,13 +239,7 @@ enum KeychainEvent: Sendable {
                 allowCreation: allowCreation)
         }
     }
-    private var startupError: Error? {
-        didSet {
-            if let startupError { recordFailure(startupError) }
-        }
-    }
-    private var pendingFailures = [Error]()
-    private static let maxPendingFailures = 16
+    private var startupError: Error?
     private var pendingAuthorization: TLSIdentityStore.SigningCheck?
     private var listenerRetry: SigningFailure?
     private var lastBoundPort: UInt16?
@@ -280,18 +264,6 @@ enum KeychainEvent: Sendable {
     public var port: UInt16? { listener?.port }
     public var failure: Error? { startupError ?? listener?.failure }
 
-    private static func isReportableFailure(_ error: Error) -> Bool {
-        if case SigningFailure.denied = error { return false }
-        if case SigningFailure.singleUse = error { return false }
-        if case NWError.posix(let code) = error, code == .ENETDOWN || code == .ENETUNREACH { return false }
-        return true
-    }
-
-    private func recordFailure(_ error: Error) {
-        guard Self.isReportableFailure(error), pendingFailures.count < Self.maxPendingFailures else { return }
-        pendingFailures.append(error)
-    }
-
     private var identityWarning: String?
     public var warning: String? {
         let lockWarning = keychainLocked ? "Unlock the Riso Todos Sync signing keychain to resume LAN connections." : nil
@@ -301,12 +273,6 @@ enum KeychainEvent: Sendable {
         return warnings.isEmpty ? nil : warnings.joined(separator: " ")
     }
     public var storageFailure: String? { storage.failure }
-    public func drainStorageErrors() -> [Error] { storage.drainErrors() }
-    public func drainFailures() -> [Error] {
-        let errors = pendingFailures
-        pendingFailures.removeAll()
-        return errors
-    }
     public var pairingStatus: (pin: String, seconds: Int)? {
         guard let current = listener?.window.current else { return nil }
         return (current.pin, Int(ContinuousClock.now.duration(to: current.deadline).components.seconds) + 1)
@@ -322,10 +288,6 @@ enum KeychainEvent: Sendable {
             pin: current?.pin, seconds: current?.seconds ?? 0, message: pendingAuthorization == nil ? (failure?.localizedDescription ?? warning)
                 : "Choose Pair Android device to authorize the Mac’s signing key and resume LAN sync.",
             storageFailure: storageFailure)
-    }
-
-    public func pollStatus() -> (status: NetworkStatus, lanErrors: [Error], storageErrors: [Error]) {
-        (networkStatus, drainFailures(), drainStorageErrors())
     }
 
     public func openPairing(replaceIdentity: Bool = false) async throws {
@@ -519,9 +481,7 @@ enum KeychainEvent: Sendable {
             try checkpoint()
             try id.id.write(to: file, atomically: true, encoding: .utf8)
         }
-        if let startupError {
-            recordFailure(startupError)
-        } else {
+        if startupError == nil {
             firstIdentityPending = !pairing.hasCredentials && !configuration.hasCertificate
             if configuration.usesLoginKeychain || registerObserver != nil {
                 let events = NotificationCenter.default.notifications(named: KeychainEvent.changed)
@@ -668,7 +628,6 @@ enum KeychainEvent: Sendable {
                 }
             } catch {
                 guard !Task.isCancelled else { return }
-                if !(error is SigningFailure) { recordFailure(error) }
                 pendingAuthorization = .init(certificate: certificate, tag: configuration.tag)
                 startupError = SigningFailure.denied
                 return
@@ -680,7 +639,6 @@ enum KeychainEvent: Sendable {
             identity = try await configuration.loadIdentity(allowCreation: allowCreation)
         } catch {
             guard !Task.isCancelled else { return }
-            if !(error is SigningFailure) { recordFailure(error) }
             if listener == nil {
                 startupError = error as? SigningFailure ?? SigningFailure.denied
                 if case SigningFailure.missing = error {
@@ -715,7 +673,6 @@ enum KeychainEvent: Sendable {
         let listener = WebSocketListenerProvider(
             document: configuration.document, pairing: pairing, identity: identity, storage: storage)
         self.listener = listener
-        listener.onFailure = { [weak self] in self?.recordFailure($0) }
         if !configuration.ephemeral {
             await refreshSigningKey(listener, checkPresence: false)
         }

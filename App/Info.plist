@@ -30,7 +30,5 @@
 	<string>Sync your todos with paired devices on your local network.</string>
 	<key>NSRemindersFullAccessUsageDescription</key>
 	<string>Sync reminders in the lists you choose with your paired devices.</string>
-	<key>SentryDSN</key>
-	<string>$(SENTRY_DSN)</string>
 </dict>
 </plist>

@@ -173,7 +173,7 @@ load_env() {
             _env_skip=false
             case "$_env_key" in
                 # Looking up a credential can fail in modes that don't need one.
-                SENTRY_AUTH_TOKEN | NOTARY_*)
+                NOTARY_*)
                     if $dry_run || ! $signing; then _env_skip=true; fi
                     ;;
                 # Only a draft release uses GitHub.
