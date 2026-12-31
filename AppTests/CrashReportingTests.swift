@@ -10,7 +10,7 @@ import Testing
         defer { UserDefaults.standard.removeObject(forKey: ReportingPreference.key) }
         let frame = Frame()
         frame.function = "BridgeCoordinator.pass"
-        frame.package = "/Users/private/Riso Todos.app/Contents/MacOS/Riso Todos"
+        frame.package = "/Users/private/Riso Todos Sync.app/Contents/MacOS/Riso Todos Sync"
         frame.fileName = "/Users/private/BridgeCoordinator.swift"
         frame.module = "private.module"
         frame.contextLine = "let note = \"private\""
@@ -25,7 +25,7 @@ import Testing
         thread.stacktrace = SentryStacktrace(frames: [threadFrame], registers: [:])
         let topFrame = Frame()
         topFrame.function = "Launcher.main"
-        topFrame.package = "/Users/private/Riso Todos.app/Contents/MacOS/Riso Todos"
+        topFrame.package = "/Users/private/Riso Todos Sync.app/Contents/MacOS/Riso Todos Sync"
         topFrame.contextLine = "private"
         let exception = Exception(value: "private reminder", type: "NSRangeException")
         exception.module = "private.exception"
@@ -36,7 +36,7 @@ import Testing
         exception.mechanism?.helpLink = "https://private.invalid/help"
         let image = DebugMeta()
         image.debugID = "debug-id"
-        image.codeFile = "/Users/private/Riso Todos.app/Contents/MacOS/Riso Todos"
+        image.codeFile = "/Users/private/Riso Todos Sync.app/Contents/MacOS/Riso Todos Sync"
         let user = User()
         user.userId = "installation"
         user.name = "private"
@@ -68,7 +68,7 @@ import Testing
         let text = String(decoding: data, as: UTF8.self)
         #expect(!text.contains("private"))
         for kept in ["NSRangeException", "BridgeCoordinator.pass", "RepoHost.pollStatus", "Launcher.main",
-            "Riso Todos", "debug-id", "installation", "1.0", "Mac16,1", "macOS", "reminders"] {
+            "Riso Todos Sync", "debug-id", "installation", "1.0", "Mac16,1", "macOS", "reminders"] {
             #expect(text.contains(kept), "\(kept) is missing")
         }
     }

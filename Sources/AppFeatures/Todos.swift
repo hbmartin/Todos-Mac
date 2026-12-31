@@ -70,7 +70,7 @@ struct Todos {
                 (bridge.mode == "Waiting for access" ? "Waiting for access" : "Transaction watching")
             let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
             return [
-                "Riso Todos " + version,
+                "Riso Todos Sync " + version,
                 "Automerge Repo v1 · " + NetworkStatus.capabilities.joined(separator: ", "),
                 "Listening port " + (network?.port.map(String.init) ?? "unavailable"),
                 network?.message == nil ? nil : "LAN warning",

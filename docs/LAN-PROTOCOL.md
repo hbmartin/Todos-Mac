@@ -1,4 +1,6 @@
-# Todos Sync LAN protocol
+# Riso Todos Sync LAN protocol
+
+The service type, link scheme, headers and `TodosSync` strings below predate the app's current name. They are part of the protocol, so peers must use them exactly as written.
 
 The Mac advertises `_todos-sync._tcp.local.` on TCP 47321 by default, advertising the actual bound port. TXT entries are `version=1`, `name` (host display name) and `fp` (first 12 lowercase hex characters of the certificate fingerprint). Treat discovery as an address hint. Android can use NsdManager.
 

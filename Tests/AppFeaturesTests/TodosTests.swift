@@ -100,6 +100,27 @@ import TodoModel
         #expect(try Data(contentsOf: newFile) == Data([2]))
     }
 
+    // The marker is stored data, so it keeps the app's earlier name.
+    @Test func acceptsMarkerFromEarlierVersions() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        try files.createDirectory(at: root, withIntermediateDirectories: true)
+        let legacy = root.appending(path: "com.hbmartin.TodosSync")
+        let marker = Data("Migrated to Riso Todos\n".utf8)
+        try marker.write(to: legacy)
+        let storage = AppStorageDirectory(root: root)
+        #expect(storage.directory.lastPathComponent == "com.hbmartin.RisoTodos")
+        try storage.prepare { false }
+        try storage.retireLegacy { false }
+        #expect(try Data(contentsOf: legacy) == marker)
+
+        // A new install writes the same marker, which earlier versions also check.
+        try files.removeItem(at: legacy)
+        try storage.retireLegacy { false }
+        #expect(try Data(contentsOf: legacy) == marker)
+    }
+
     @Test(arguments: [false, true]) func migrateLinkedData(repair: Bool) throws {
         let files = FileManager.default
         let root = files.temporaryDirectory.appending(path: UUID().uuidString)

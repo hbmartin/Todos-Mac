@@ -138,7 +138,7 @@ struct TLSIdentityStore {
                 !defaultKeychainUnlocked() { throw SigningFailure.denied }
             let attributes: [CFString: Any] = [
                 kSecAttrKeyType: kSecAttrKeyTypeECSECPrimeRandom, kSecAttrKeySizeInBits: 256,
-                kSecPrivateKeyAttrs: [kSecAttrIsPermanent: !ephemeral, kSecAttrApplicationTag: tag, kSecAttrLabel: "Todos Sync TLS"]
+                kSecPrivateKeyAttrs: [kSecAttrIsPermanent: !ephemeral, kSecAttrApplicationTag: tag, kSecAttrLabel: "Riso Todos Sync TLS"]
                     as [CFString: Any],
             ]
             guard let generated = SecKeyCreateRandomKey(attributes as CFDictionary, nil) else {
@@ -153,7 +153,7 @@ struct TLSIdentityStore {
                 }
             }
             let signer = try Certificate.PrivateKey(key)
-            let name = try DistinguishedName { CommonName("Todos Sync") }
+            let name = try DistinguishedName { CommonName("Riso Todos Sync") }
             // The default serial initializer crashes under Thread Sanitizer on arm64.
             var serial = [UInt8](repeating: 0, count: 20)
             guard SecRandomCopyBytes(kSecRandomDefault, serial.count, &serial) == errSecSuccess else {
@@ -183,9 +183,9 @@ enum SigningFailure: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .lookup: "Couldn’t check the Riso Todos signing key. Check Keychain access and retry."
+        case .lookup: "Couldn’t check the Riso Todos Sync signing key. Check Keychain access and retry."
         case .listener: "Couldn’t verify the Mac’s TLS listener. Check Keychain access and retry."
-        case .missing: "The Riso Todos signing identity is missing. Restore it or choose Retry to create a new identity and pair devices again."
+        case .missing: "The Riso Todos Sync signing identity is missing. Restore it or choose Retry to create a new identity and pair devices again."
         case .denied: "Keychain couldn’t sign. Unlock your login keychain and retry. Choose Always Allow for automatic reconnections."
         case .singleUse: "Automatic signing failed. Allow works only once. Retry and choose Always Allow so your phone can reconnect."
         }

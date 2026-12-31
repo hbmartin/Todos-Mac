@@ -388,7 +388,7 @@ public struct AppView: View {
                 if store.lists.isEmpty {
                     VStack(spacing: 12) {
                         Image(systemName: "checklist").font(.system(size: 40)).foregroundStyle(.orange)
-                        Text("Riso Todos").font(.system(size: 30, weight: .bold, design: .rounded))
+                        Text("Riso Todos Sync").font(.system(size: 30, weight: .bold, design: .rounded))
                         Text("Choose the Reminders lists you want here.").foregroundStyle(.secondary)
                         Button("Choose Lists…") { settings = true }.buttonStyle(.borderedProminent)
                     }.frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -439,7 +439,7 @@ public struct AppView: View {
             RelinkLists(review: review) { store.send(.bridge(.relink(review, $0))) }
         } else if let review = store.bridge.unlinkReview {
             Text("Stop sharing “\(review.calendar.name)”?").font(.headline)
-            Text("Reminders sync is paused. Discarding removes this entire list and all its reminders from Riso Todos and paired devices.")
+            Text("Reminders sync is paused. Discarding removes this entire list and all its reminders from Riso Todos Sync and paired devices.")
                 .font(.caption).fixedSize(horizontal: false, vertical: true)
             if review.mayLoseOnlyCopy {
                 Text("This Mac can’t confirm that a copy still exists in Apple Reminders. You may lose the only copy.")
@@ -465,7 +465,7 @@ public struct AppView: View {
         } else if store.bridge.hasDeletionReview {
             let revision = store.bridge.deletionRevision
             if store.bridge.reviewingFailedClear {
-                Text("Apple Reminders couldn’t delete items you cleared. Restore brings them back to Riso Todos. Apply retries the deletions shown below.")
+                Text("Apple Reminders couldn’t delete items you cleared. Restore brings them back to Riso Todos Sync. Apply retries the deletions shown below.")
                     .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             }
             if store.bridge.held == 0 {
@@ -536,7 +536,7 @@ public struct AppView: View {
             GroupBox("Pair Android device") {
                 VStack(alignment: .leading) {
                     Text("Checking Keychain access…")
-                    Text("Choose Always Allow so Riso Todos can sign new connections automatically.")
+                    Text("Choose Always Allow so Riso Todos Sync can sign new connections automatically.")
                         .font(.caption).fixedSize(horizontal: false, vertical: true)
                     Button("Cancel") { store.send(.lan(.cancel)) }
                 }.frame(maxWidth: .infinity, alignment: .leading)
@@ -627,7 +627,7 @@ public struct AppView: View {
                         }
                     }
                 ))
-                Text("Reports contain error types and stack traces, never reminder text. After turning this on, reopen Riso Todos to start sharing.")
+                Text("Reports contain error types and stack traces, never reminder text. After turning this on, reopen Riso Todos Sync to start sharing.")
                     .font(.caption).fixedSize(horizontal: false, vertical: true)
             }
             Text("Local Network lets paired devices find this Mac and sync shared lists.")

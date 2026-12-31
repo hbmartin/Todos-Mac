@@ -13,11 +13,11 @@ import SwiftUI
         if args.count == 3, let probe = SigningProbe(rawValue: args[1]) {
             exit(probe.exitCode(certificate: args[2]))
         }
-        TodosSyncApp.main()
+        RisoTodosSyncApp.main()
     }
 }
 
-struct TodosSyncApp: App {
+struct RisoTodosSyncApp: App {
     @NSApplicationDelegateAdaptor(Delegate.self) var delegate
     var body: some Scene {
         Settings { EmptyView() }
@@ -56,7 +56,7 @@ private struct MenuContent: View {
     private var directory: URL { storage.directory }
     private var draftsURL: URL { directory.appending(path: "menu-drafts.json") }
     @Published var controller: MenuController?
-    @Published var message = "Starting Riso Todos…"
+    @Published var message = "Starting Riso Todos Sync…"
     @Published var settings = false
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let popover = NSPopover()
@@ -71,7 +71,7 @@ private struct MenuContent: View {
     private let warningDot = CALayer()
 
     private func updateIcon(attention: Bool) {
-        let label = attention ? "Riso Todos needs attention" : "Riso Todos"
+        let label = attention ? "Riso Todos Sync needs attention" : "Riso Todos Sync"
         item.button?.image = NSImage(systemSymbolName: "checklist", accessibilityDescription: label)
         warningDot.isHidden = !attention
         item.button?.toolTip = label + " · Right-click for settings"
@@ -298,17 +298,17 @@ private struct MenuContent: View {
                     claim = try await openStorage()
                 } catch AppStorageDirectory.MigrationError.anotherCopyRunning {
                     let alert = NSAlert()
-                    alert.messageText = "An older copy of Todos is running"
-                    alert.informativeText = "Quit the previous version before opening Riso Todos."
+                    alert.messageText = "An older copy of this app is running"
+                    alert.informativeText = "Quit the previous version before opening Riso Todos Sync."
                     alert.runModal()
                     NSApp.terminate(nil)
                     return
                 }
                 guard let claim else {
-                    startupLog.error("Another instance holds the shared Riso Todos data lock")
+                    startupLog.error("Another instance holds the shared Riso Todos Sync data lock")
                     let alert = NSAlert()
-                    alert.messageText = "Riso Todos is already using this data folder"
-                    alert.informativeText = "Quit Riso Todos on the other Mac sharing this home folder, then reopen it here."
+                    alert.messageText = "Riso Todos Sync is already using this data folder"
+                    alert.informativeText = "Quit Riso Todos Sync on the other Mac sharing this home folder, then reopen it here."
                     alert.runModal()
                     NSApp.terminate(nil)
                     return
@@ -327,9 +327,9 @@ private struct MenuContent: View {
                 let failure = error as NSError
                 startupLog.error("Startup failed: \(failure.domain, privacy: .public) code \(failure.code)")
                 if failure.domain == NSPOSIXErrorDomain && failure.code == Int(ENOLCK) {
-                    message = "The data folder’s lock service is unavailable. Check the network volume and reopen Riso Todos."
+                    message = "The data folder’s lock service is unavailable. Check the network volume and reopen Riso Todos Sync."
                 } else {
-                    message = "Riso Todos couldn’t start. " + String(describing: error)
+                    message = "Riso Todos Sync couldn’t start. " + String(describing: error)
                 }
                 updateIcon(attention: true)
             }
@@ -357,7 +357,7 @@ private struct MenuContent: View {
             } else if !promptedForDrafts {
                 NSApp.activate()
                 let alert = NSAlert()
-                alert.messageText = "Riso Todos couldn’t quit"
+                alert.messageText = "Riso Todos Sync couldn’t quit"
                 alert.informativeText = "A pending change couldn’t be saved. Review it in Settings and retry."
                 alert.addButton(withTitle: "Review Changes")
                 alert.runModal()

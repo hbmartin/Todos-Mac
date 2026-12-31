@@ -1,4 +1,4 @@
-# Todos Sync schema v1
+# Riso Todos Sync schema v1
 
 One Automerge document has a signed integer `schemaVersion` of 1 and two maps, `lists` and `todos`. Keys are lowercase UUID strings. Each value is a map. Update individual fields and preserve unknown extension entries. Only the Mac initializes the root maps.
 

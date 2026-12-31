@@ -344,7 +344,7 @@ public struct BridgeStatus: Equatable, Sendable {
     public fileprivate(set) var deletionRevision: UInt64 = 0
     public var pendingWrites: Int?
     public var lastSync: Date?
-    fileprivate static let accessMessage = "Allow full Reminders access in Privacy & Security. If prompted, quit and reopen Riso Todos."
+    fileprivate static let accessMessage = "Allow full Reminders access in Privacy & Security. If prompted, quit and reopen Riso Todos Sync."
     public var error: String?
     public init() {}
 }
@@ -470,7 +470,7 @@ public struct BridgeStatus: Equatable, Sendable {
         // like a peer deletion. Refuse it before enabling any EventKit writes.
         incompatibleShadow = !shadow.isCompatible(with: document)
         if incompatibleShadow {
-            status.error = "Reminders sync paused. The saved sync record belongs to another document. Quit Riso Todos, restore the matching shadow.json and document files from the same backup, then reopen."
+            status.error = "Reminders sync paused. The saved sync record belongs to another document. Quit Riso Todos Sync, restore the matching shadow.json and document files from the same backup, then reopen."
             return
         }
         status.lastSync = shadow.lastSuccess

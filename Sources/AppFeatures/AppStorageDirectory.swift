@@ -72,6 +72,8 @@ public struct AppStorageDirectory: Sendable {
         return locks
     }
 
+    // Compared with the file earlier versions left on disk. Keep this text when
+    // the app is renamed, or migrated Macs can't start.
     private static let marker = Data("Migrated to Riso Todos\n".utf8)
 
     private var pending: URL { directory.appending(path: ".upgrade-pending") }
