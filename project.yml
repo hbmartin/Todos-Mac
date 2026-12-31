@@ -2,11 +2,6 @@ name: RisoTodosSync
 packages:
   RisoTodosSyncCore:
     path: .
-  # Only the app links Sentry. The version-update workflow reads
-  # Package.swift, so raise this version by hand.
-  Sentry:
-    url: https://github.com/getsentry/sentry-cocoa
-    exactVersion: 9.38.0
 targets:
   RisoTodosSync:
     type: application
@@ -28,10 +23,9 @@ targets:
         # Notarization requires this. Local builds match release permissions.
         ENABLE_HARDENED_RUNTIME: YES
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        # scripts/release.sh sets these three for release builds.
+        # scripts/release.sh sets these two for release builds.
         MARKETING_VERSION: "1.0"
         CURRENT_PROJECT_VERSION: "1"
-        SENTRY_DSN: ""
     info:
       path: App/Info.plist
       properties:
@@ -42,7 +36,6 @@ targets:
         NSRemindersFullAccessUsageDescription: Sync reminders in the lists you choose with your paired devices.
         NSLocalNetworkUsageDescription: Sync your todos with paired devices on your local network.
         NSBonjourServices: ["_todos-sync._tcp"]
-        SentryDSN: $(SENTRY_DSN)
     entitlements:
       path: App/RisoTodosSync.entitlements
       properties:
@@ -54,22 +47,6 @@ targets:
         product: LANSync
       - package: RisoTodosSyncCore
         product: RemindersBridge
-      - package: Sentry
+    # scripts/release.sh builds this scheme.
     scheme:
-      testTargets: [CrashReportingTests]
-  # Compiles the reporting code directly so its tests don't launch the app.
-  CrashReportingTests:
-    type: bundle.unit-test
-    platform: macOS
-    deploymentTarget: "15.0"
-    sources: [AppTests, App/CrashReporting.swift]
-    settings:
-      base:
-        PRODUCT_BUNDLE_IDENTIFIER: me.haroldmartin.TodosSync.CrashReportingTests
-        SWIFT_VERSION: "6.0"
-        SWIFT_TREAT_WARNINGS_AS_ERRORS: YES
-        GENERATE_INFOPLIST_FILE: YES
-    dependencies:
-      - package: RisoTodosSyncCore
-        product: AppFeatures
-      - package: Sentry
+      testTargets: []

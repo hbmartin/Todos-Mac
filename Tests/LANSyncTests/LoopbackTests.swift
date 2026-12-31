@@ -257,9 +257,6 @@ struct LoopbackTests {
         try FileManager.default.removeItem(at: file)
         try await host.checkpoint()
         #expect(await host.storageFailure == nil)
-        let (_, _, storageErrors) = await host.pollStatus()
-        #expect(storageErrors.count == 1)
-        #expect(await host.drainStorageErrors().isEmpty)
         await host.stop()
     }
 }
@@ -541,13 +538,12 @@ extension LoopbackTests {
     }
 
     @Test(.timeLimit(.minutes(1)))
-    func failureDrainReportsInitErrorsAndFiltersExpectedStates() async throws {
+    func startupErrorsRemainVisible() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(newID())
         defer { try? FileManager.default.removeItem(at: directory) }
         let initial = try await RepoHost(directory: directory, ephemeral: true, preferredPort: 0)
         await initial.stop()
 
-        // Expected Keychain denial remains visible to the UI without queuing a crash report.
         try Data([1]).write(to: directory.appendingPathComponent("certificate.der"))
         let denied = try await RepoHost(
             directory: directory, ephemeral: true, preferredPort: 0,
@@ -555,28 +551,21 @@ extension LoopbackTests {
             verifyStartup: { _ in throw SigningFailure.denied }
         )
         #expect(await denied.failure as? SigningFailure == .denied)
-        #expect(await denied.drainFailures().isEmpty)
         await denied.stop()
 
-        // Unexpected startup errors are still queued even when UI maps them to SigningFailure.denied.
+        // The UI offers the same recovery for an unexpected signing error.
         let unexpected = try await RepoHost(
             directory: directory, ephemeral: true, preferredPort: 0,
             identityTag: Data("test".utf8),
             verifyStartup: { _ in throw LANError.identity }
         )
         #expect(await unexpected.failure as? SigningFailure == .denied)
-        let unexpectedErrors = await unexpected.drainFailures()
-        #expect(unexpectedErrors.count == 1)
-        #expect(unexpectedErrors.first as? LANError == .identity)
         await unexpected.stop()
 
-        // A broken pairing store set during init still queues once for reporting.
         try Data("{".utf8).write(to: directory.appendingPathComponent("devices.json"))
         let broken = try await RepoHost(directory: directory, ephemeral: true, preferredPort: 0)
-        let (_, lanErrors, _) = await broken.pollStatus()
-        #expect(lanErrors.count == 1)
-        #expect((try #require(lanErrors.first) as NSError).domain == "TodosSync.LAN")
-        #expect(await broken.drainFailures().isEmpty)
+        let failure = try #require(await broken.failure)
+        #expect((failure as NSError).domain == "TodosSync.LAN")
         await broken.stop()
     }
 }

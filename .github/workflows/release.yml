@@ -31,7 +31,6 @@ jobs:
       - name: Build the archive
         env:
           VERSION: ${{ inputs.version }}
-          SENTRY_DSN: ${{ vars.SENTRY_DSN }}
         run: |
           scripts/release.sh "$VERSION" --build
           # Artifacts drop symbolic links and permissions, so upload a tar file.
@@ -63,7 +62,6 @@ jobs:
         run: |
           mkdir -p build/release
           tar -xf "$RUNNER_TEMP/archive/archive.tar" -C build/release
-      - run: scripts/ci-tools.sh sentry-cli
       - name: Import the signing certificate
         env:
           DEVELOPER_ID_P12: ${{ secrets.DEVELOPER_ID_P12 }}
@@ -88,10 +86,6 @@ jobs:
           NOTARY_KEY: ${{ secrets.NOTARY_KEY }}
           NOTARY_KEY_ID: ${{ vars.NOTARY_KEY_ID }}
           NOTARY_ISSUER_ID: ${{ vars.NOTARY_ISSUER_ID }}
-          SENTRY_DSN: ${{ vars.SENTRY_DSN }}
-          SENTRY_ORG: ${{ vars.SENTRY_ORG }}
-          SENTRY_PROJECT: ${{ vars.SENTRY_PROJECT }}
-          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
           GH_TOKEN: ${{ github.token }}
         run: scripts/release.sh "$VERSION" --sign --draft-release
       - name: Delete the signing credentials

@@ -81,15 +81,14 @@ fi
 
 # Package macros and build tools run during the build. Keep secrets out of
 # their environment.
-sentry_token=${SENTRY_AUTH_TOKEN:-}
 github_token=${GH_TOKEN:-${GITHUB_TOKEN:-}}
 notary_profile=${NOTARY_PROFILE:-}
 notary_key=${NOTARY_KEY:-}
 notary_key_path=${NOTARY_KEY_PATH:-}
 notary_key_id=${NOTARY_KEY_ID:-}
 notary_issuer_id=${NOTARY_ISSUER_ID:-}
-export -n sentry_token github_token notary_profile notary_key notary_key_path notary_key_id notary_issuer_id
-unset SENTRY_AUTH_TOKEN GH_TOKEN GITHUB_TOKEN NOTARY_PROFILE NOTARY_KEY NOTARY_KEY_PATH NOTARY_KEY_ID NOTARY_ISSUER_ID
+export -n github_token notary_profile notary_key notary_key_path notary_key_id notary_issuer_id
+unset GH_TOKEN GITHUB_TOKEN NOTARY_PROFILE NOTARY_KEY NOTARY_KEY_PATH NOTARY_KEY_ID NOTARY_ISSUER_ID
 # The file may also export a secret for its own lookups, such as a password
 # manager token. Pass on only the exports that Xcode needs to build.
 build_env=(env)
@@ -115,15 +114,11 @@ step "Checking the setup"
 tools="plutil"
 if $building; then tools="$tools xcodegen xcodebuild"; fi
 if $signing; then tools="$tools codesign ditto hdiutil xattr"; fi
-if $signing && ! $dry_run; then tools="$tools jq security sentry-cli spctl xcrun"; fi
+if $signing && ! $dry_run; then tools="$tools jq security spctl xcrun"; fi
 if $draft; then tools="$tools gh"; fi
 for tool in $tools; do
     command -v "$tool" >/dev/null || die "$tool is not installed"
 done
-# Version 4 is a different tool that prefers a saved login over the token.
-if $signing && ! $dry_run && [[ $(sentry-cli --version) != "sentry-cli 3."* ]]; then
-    die "sentry-cli 3 is required. Install getsentry/tools/sentry-cli@3"
-fi
 require() {
     local setting
     for setting in "$@"; do
@@ -132,12 +127,9 @@ require() {
 }
 
 if $dry_run; then
-    # The slashes check that a real DSN survives the build settings.
-    SENTRY_DSN="https://dry-run@example.invalid/1"
     identity=-
     timestamp=--timestamp=none
 else
-    require SENTRY_DSN
     [ -z "$(git status --porcelain)" ] || die "commit or stash your changes first"
     # The build number counts commits, so a partial history would repeat one.
     [ "$(git rev-parse --is-shallow-repository)" = false ] || die "fetch the full history first"
@@ -152,8 +144,7 @@ if ! $building; then
 fi
 
 if $signing && ! $dry_run; then
-    require APPLE_TEAM_ID SENTRY_ORG SENTRY_PROJECT
-    [ -n "$sentry_token" ] || die "SENTRY_AUTH_TOKEN is not set"
+    require APPLE_TEAM_ID
     if [ -z "$notary_profile" ]; then
         [ -n "$notary_key_id" ] || die "NOTARY_KEY_ID is not set"
         [ -n "$notary_issuer_id" ] || die "NOTARY_ISSUER_ID is not set"
@@ -196,14 +187,13 @@ if $building; then
         -destination "generic/platform=macOS" \
         -archivePath "$archive" -derivedDataPath "$out/DerivedData" \
         -skipMacroValidation CODE_SIGNING_ALLOWED=NO \
-        "MARKETING_VERSION=$version" "CURRENT_PROJECT_VERSION=$build" "SENTRY_DSN=$SENTRY_DSN"
+        "MARKETING_VERSION=$version" "CURRENT_PROJECT_VERSION=$build"
     printf '%s\n' "$commit" > "$archive_commit"
 fi
 
 step "Checking the archive"
 built="$archive/Products/Applications/$app_name"
 [ -d "$built" ] || die "the archive doesn't contain $app_name"
-[ -d "$archive/dSYMs/$app_name.dSYM" ] || die "the archive has no debug symbols for the app"
 expect() {
     local actual
     actual=$(plutil -extract "$1" raw -o - "$built/Contents/Info.plist") || die "$1 is missing from Info.plist"
@@ -211,7 +201,6 @@ expect() {
 }
 expect CFBundleShortVersionString "$version"
 expect CFBundleVersion "$build"
-expect SentryDSN "$SENTRY_DSN"
 
 if ! $signing; then
     step "Finished. The unsigned archive is $archive"
@@ -314,10 +303,6 @@ xcrun stapler validate "$dmg"
 spctl --assess --type execute --verbose=2 "$app"
 spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
 shasum -a 256 "$dmg"
-
-step "Uploading debug symbols to Sentry"
-SENTRY_AUTH_TOKEN="$sentry_token" sentry-cli debug-files upload --wait \
-    --org "$SENTRY_ORG" --project "$SENTRY_PROJECT" "$archive/dSYMs"
 
 if $draft; then
     step "Drafting the GitHub release"

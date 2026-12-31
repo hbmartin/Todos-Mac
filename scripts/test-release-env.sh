@@ -53,7 +53,7 @@ check() {
     fi
 }
 
-unset A B C TOKEN SENTRY_AUTH_TOKEN GH_TOKEN GITHUB_TOKEN NOTARY_PROFILE NOTARY_KEY
+unset A B C TOKEN GH_TOKEN GITHUB_TOKEN NOTARY_PROFILE NOTARY_KEY
 
 check "plain value" "A=one" full 'A=one' A
 check "spaces around the value" "A=one two" full 'A =  one two  ' A
@@ -109,11 +109,11 @@ A=caller check "the environment wins" "A=caller" full 'A=file' A
 A=caller check "no command runs for a set value" "A=caller" full 'A=$(false)' A
 A= check "an empty environment value is replaced" "A=file" full 'A=file' A
 
-secrets=$'SENTRY_AUTH_TOKEN=$(false)\nNOTARY_KEY=$(false)\nNOTARY_PROFILE=$(false)\nA=$(printf token)'
-check "dry run skips credential lookups" $'SENTRY_AUTH_TOKEN=\nNOTARY_KEY=\nA=token' dry-run "$secrets" SENTRY_AUTH_TOKEN NOTARY_KEY A
-check "build skips credential lookups" $'SENTRY_AUTH_TOKEN=\nNOTARY_KEY=\nA=token' build "$secrets" SENTRY_AUTH_TOKEN NOTARY_KEY A
+secrets=$'NOTARY_KEY=$(false)\nNOTARY_PROFILE=$(false)\nA=$(printf token)'
+check "dry run skips credential lookups" $'NOTARY_KEY=\nNOTARY_PROFILE=\nA=token' dry-run "$secrets" NOTARY_KEY NOTARY_PROFILE A
+check "build skips credential lookups" $'NOTARY_KEY=\nNOTARY_PROFILE=\nA=token' build "$secrets" NOTARY_KEY NOTARY_PROFILE A
 check "a release runs credential lookups" "error at line 1: $failed" full "$secrets" A
-check "a release reads credentials" "SENTRY_AUTH_TOKEN=token" full 'SENTRY_AUTH_TOKEN=$(printf token)' SENTRY_AUTH_TOKEN
+check "a release reads credentials" "NOTARY_KEY=token" full 'NOTARY_KEY=$(printf token)' NOTARY_KEY
 github=$'GH_TOKEN=$(false)\nGITHUB_TOKEN=$(false)\nA=one'
 check "only a draft release looks up the GitHub token" $'GH_TOKEN=\nA=one' full "$github" GH_TOKEN A
 check "dry run skips the GitHub token" $'GITHUB_TOKEN=\nA=one' dry-run "$github" GITHUB_TOKEN A

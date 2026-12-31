@@ -43,12 +43,6 @@ swift test --sanitize=thread
 
 For a signed check, toggle a real list, edit in both apps, complete a recurring reminder, check a timed alarm, pair over Bonjour, delete six synced items in one batch and exercise Restore. Revoke Full Disk Access and relaunch to verify the fallback reason. Check diagnostics if a macOS update changes the private schema.
 
-## Crash and error reports
-
-Release builds send crashes, app hangs and sync, network, storage and startup errors to Sentry. A report holds error types and codes, stack traces, the app and macOS versions, the Mac model and a random installation ID. The app removes error messages, reminder text, list and device names and folder paths before sending. Turn off **Share crash and error reports** in Settings to stop.
-
-Local builds send nothing. To test reporting, launch one with the `SENTRY_DSN` environment variable set. Crash and hang reporting are off while a debugger is attached.
-
 ## Release
 
 Riso Todos Sync ships as a notarized disk image. TestFlight and the Mac App Store require App Sandbox, which blocks the Reminders databases used for transaction watching and the child process that checks the signing key.
@@ -57,9 +51,8 @@ Set up once:
 
 1. Create a Developer ID Application certificate. Only the Apple Developer account holder can do this.
 2. Create an App Store Connect API key and save it with `xcrun notarytool store-credentials riso-todos`.
-3. Create a Sentry project and an auth token that can upload debug files. Turn on **Prevent Storing of IP Addresses** in the project’s security settings.
-4. Install the tools with `brew install xcodegen getsentry/tools/sentry-cli@3`. Version 4 is a different tool that prefers a saved login over the token.
-5. Copy `Config/Release.env.example` to `Config/Release.env` and fill it in. This file stays local. The release script runs any `$(command)` in it, so keep it as private as a script. Use a direct lookup such as `$(op read ...)` so the script can detect failures. Bash uses the outer command’s exit status, so `$(printf "%s" "$(false)")` can succeed with an empty value. Backticks stay literal. The example lists supported expansions and reserved names.
+3. Install XcodeGen with `brew install xcodegen`.
+4. Copy `Config/Release.env.example` to `Config/Release.env` and fill it in. This file stays local. The release script runs any `$(command)` in it, so keep it as private as a script. Use a direct lookup such as `$(op read ...)` so the script can detect failures. Bash uses the outer command’s exit status, so `$(printf "%s" "$(false)")` can succeed with an empty value. Backticks stay literal. The example lists supported expansions and reserved names.
 
 Then build from a clean checkout:
 
@@ -77,7 +70,6 @@ The **Release** workflow drafts the same release from `main`. It builds in one j
 | --- | --- |
 | `DEVELOPER_ID_P12` (certificate and private key, base64) | `APPLE_TEAM_ID` |
 | `DEVELOPER_ID_P12_PASSWORD` | `NOTARY_KEY_ID`, `NOTARY_ISSUER_ID` |
-| `NOTARY_KEY` (contents of the `.p8` file) | `SENTRY_DSN`, `SENTRY_ORG`, `SENTRY_PROJECT` |
-| `SENTRY_AUTH_TOKEN` | |
+| `NOTARY_KEY` (contents of the `.p8` file) | |
 
 See [Schema](docs/SCHEMA.md) and [LAN protocol](docs/LAN-PROTOCOL.md).
