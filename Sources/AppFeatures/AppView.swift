@@ -474,8 +474,9 @@ public struct AppView: View {
             }
             ScrollView {
                 LazyVStack(alignment: .leading) {
-                    ForEach(store.bridge.deletionPreview.indices, id: \.self) { index in
-                        Text(store.bridge.deletionPreview[index]).font(.caption)
+                    // Lazy rows can render after Restore or Apply clears the live preview.
+                    ForEach(Array(store.bridge.deletionPreview.enumerated()), id: \.offset) { _, title in
+                        Text(title).font(.caption)
                     }
                 }
             }.frame(maxHeight: 110)
