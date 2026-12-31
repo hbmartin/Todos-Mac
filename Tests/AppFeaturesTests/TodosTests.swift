@@ -68,7 +68,7 @@ import TodoModel
         let files = FileManager.default
         let root = files.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? files.removeItem(at: root) }
-        let legacy = root.appending(path: "com.hbmartin.TodosSync")
+        let legacy = root.appending(path: "me.haroldmartin.TodosSync")
         let storage = AppStorageDirectory(root: root)
         let oldFile = legacy.appending(path: "checkpoint")
         let newFile = storage.directory.appending(path: "checkpoint")
@@ -106,11 +106,11 @@ import TodoModel
         let root = files.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? files.removeItem(at: root) }
         try files.createDirectory(at: root, withIntermediateDirectories: true)
-        let legacy = root.appending(path: "com.hbmartin.TodosSync")
+        let legacy = root.appending(path: "me.haroldmartin.TodosSync")
         let marker = Data("Migrated to Riso Todos\n".utf8)
         try marker.write(to: legacy)
         let storage = AppStorageDirectory(root: root)
-        #expect(storage.directory.lastPathComponent == "com.hbmartin.RisoTodos")
+        #expect(storage.directory.lastPathComponent == "me.haroldmartin.RisoTodos")
         try storage.prepare { false }
         try storage.retireLegacy { false }
         #expect(try Data(contentsOf: legacy) == marker)
@@ -125,7 +125,7 @@ import TodoModel
         let files = FileManager.default
         let root = files.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? files.removeItem(at: root) }
-        let legacy = root.appending(path: "com.hbmartin.TodosSync")
+        let legacy = root.appending(path: "me.haroldmartin.TodosSync")
         let storage = AppStorageDirectory(root: root)
         try files.createDirectory(at: legacy, withIntermediateDirectories: true)
         if repair { try storage.prepare { false } }
@@ -145,7 +145,7 @@ import TodoModel
         let root = files.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? files.removeItem(at: root) }
         let storage = AppStorageDirectory(root: root)
-        let legacy = root.appending(path: "com.hbmartin.TodosSync")
+        let legacy = root.appending(path: "me.haroldmartin.TodosSync")
         try files.createDirectory(at: legacy, withIntermediateDirectories: true)
         try files.createSymbolicLink(at: legacy.appending(path: "folder"), withDestinationURL: root)
         try files.createSymbolicLink(at: legacy.appending(path: "unused"), withDestinationURL: root.appending(path: "missing"))
@@ -162,7 +162,7 @@ import TodoModel
         let root = files.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? files.removeItem(at: root) }
         let storage = AppStorageDirectory(root: root)
-        let legacy = root.appending(path: "com.hbmartin.TodosSync")
+        let legacy = root.appending(path: "me.haroldmartin.TodosSync")
         try files.createDirectory(at: legacy, withIntermediateDirectories: true)
         let devices = legacy.appending(path: "devices.json")
         let digest = String(repeating: "a", count: 64)
@@ -186,7 +186,7 @@ import TodoModel
         defer { try? files.removeItem(at: root) }
         let storage = AppStorageDirectory(root: root)
         try storage.prepare { false }
-        let legacy = root.appending(path: "com.hbmartin.TodosSync")
+        let legacy = root.appending(path: "me.haroldmartin.TodosSync")
         try files.createDirectory(at: legacy, withIntermediateDirectories: true)
         try Data("{}".utf8).write(to: legacy.appending(path: "devices.json"))
         let current = storage.directory.appending(path: "devices.json")
@@ -201,7 +201,7 @@ import TodoModel
         defer { try? files.removeItem(at: root) }
         let storage = AppStorageDirectory(root: root)
         try storage.prepare { false }
-        let legacy = root.appending(path: "com.hbmartin.TodosSync")
+        let legacy = root.appending(path: "me.haroldmartin.TodosSync")
         try files.createDirectory(at: legacy, withIntermediateDirectories: true)
         try files.createSymbolicLink(at: legacy.appending(path: "document-id"), withDestinationURL: root.appending(path: "missing"))
         try Data("doc".utf8).write(to: storage.directory.appending(path: "document-id"))
@@ -221,7 +221,7 @@ import TodoModel
         let root = files.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? files.removeItem(at: root) }
         let storage = AppStorageDirectory(root: root)
-        let legacy = root.appending(path: "com.hbmartin.TodosSync")
+        let legacy = root.appending(path: "me.haroldmartin.TodosSync")
         try files.createDirectory(at: legacy, withIntermediateDirectories: true)
         let document = try TodoDocument()
         let list = TodoList(name: "Saved")
@@ -271,7 +271,7 @@ import TodoModel
         let storage = AppStorageDirectory(root: root)
         try storage.prepare { false }
         let local = storage.directory
-        let legacy = root.appending(path: "com.hbmartin.TodosSync")
+        let legacy = root.appending(path: "me.haroldmartin.TodosSync")
         try files.createDirectory(at: legacy, withIntermediateDirectories: true)
         let id = DocumentId().id
         try Data(id.utf8).write(to: local.appending(path: "document-id"))
@@ -328,7 +328,7 @@ import TodoModel
         let storage = AppStorageDirectory(root: root)
         try storage.prepare { false }
         let local = storage.directory
-        let legacy = root.appending(path: "com.hbmartin.TodosSync")
+        let legacy = root.appending(path: "me.haroldmartin.TodosSync")
         try files.createDirectory(at: legacy, withIntermediateDirectories: true)
         let id = DocumentId().id
         let document = try TodoDocument()
@@ -385,7 +385,7 @@ import TodoModel
         let storage = AppStorageDirectory(root: root)
         try storage.prepare { false }
         let local = storage.directory
-        let legacy = root.appending(path: "com.hbmartin.TodosSync")
+        let legacy = root.appending(path: "me.haroldmartin.TodosSync")
         try files.createDirectory(at: legacy, withIntermediateDirectories: true)
         let id = DocumentId().id
         let original = try TodoDocument().raw.save()
@@ -436,7 +436,7 @@ import TodoModel
         let root = files.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? files.removeItem(at: root) }
         let storage = AppStorageDirectory(root: root)
-        let legacy = root.appending(path: "com.hbmartin.TodosSync")
+        let legacy = root.appending(path: "me.haroldmartin.TodosSync")
         let external = root.appending(path: "volume/Todos")
         let folder = scenario == "linkedFolder" ? external : legacy
         try files.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -479,7 +479,7 @@ import TodoModel
         let storage = AppStorageDirectory(root: root)
         try storage.prepare { false }
         let local = storage.directory
-        let legacy = root.appending(path: "com.hbmartin.TodosSync")
+        let legacy = root.appending(path: "me.haroldmartin.TodosSync")
         try files.createDirectory(at: legacy, withIntermediateDirectories: true)
         let document = try TodoDocument()
         let id = DocumentId().id
@@ -620,7 +620,7 @@ import TodoModel
         let root = files.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? files.removeItem(at: root) }
         let storage = AppStorageDirectory(root: root)
-        let legacy = root.appending(path: "com.hbmartin.TodosSync")
+        let legacy = root.appending(path: "me.haroldmartin.TodosSync")
         try files.createDirectory(at: legacy, withIntermediateDirectories: true)
         let local = storage.directory
         let doc = try TodoDocument()
@@ -761,7 +761,7 @@ import TodoModel
         defer { try? files.removeItem(at: root) }
         let storage = AppStorageDirectory(root: root)
         try storage.prepare { false }
-        let legacy = root.appending(path: "com.hbmartin.TodosSync")
+        let legacy = root.appending(path: "me.haroldmartin.TodosSync")
         try files.createDirectory(at: legacy, withIntermediateDirectories: true)
         let doc = try TodoDocument()
         let original = doc.raw.save()
@@ -799,7 +799,7 @@ import TodoModel
         let storage = AppStorageDirectory(root: root)
         try storage.prepare { false }
         let local = storage.directory
-        let legacy = root.appending(path: "com.hbmartin.TodosSync")
+        let legacy = root.appending(path: "me.haroldmartin.TodosSync")
         let ready = local.appending(path: ".upgrade-ready")
         let id = Data("doc".utf8)
         let checkpoint = local.appending(path: "checkpoint")
@@ -849,7 +849,7 @@ import TodoModel
         defer { try? files.removeItem(at: root) }
         let storage = AppStorageDirectory(root: root)
         try storage.prepare { false }
-        let legacy = root.appending(path: "com.hbmartin.TodosSync")
+        let legacy = root.appending(path: "me.haroldmartin.TodosSync")
         try files.createDirectory(at: legacy, withIntermediateDirectories: true)
         let current = storage.directory.appending(path: "devices.json")
         let previous = legacy.appending(path: "devices.json")
@@ -914,7 +914,7 @@ import TodoModel
         defer { try? files.removeItem(at: root) }
         let storage = AppStorageDirectory(root: root)
         try storage.prepare { false }
-        let legacy = root.appending(path: "com.hbmartin.TodosSync")
+        let legacy = root.appending(path: "me.haroldmartin.TodosSync")
         try files.createDirectory(at: legacy, withIntermediateDirectories: true)
         for folder in [legacy, storage.directory] {
             try Data("doc".utf8).write(to: folder.appending(path: "document-id"))
@@ -944,7 +944,7 @@ import TodoModel
         try files.createDirectory(at: ready, withIntermediateDirectories: false)
         for name in ["devices.json", "checkpoint"] { try Data([2]).write(to: ready.appending(path: name)) }
         if recreated {
-            try files.createDirectory(at: root.appending(path: "com.hbmartin.TodosSync"), withIntermediateDirectories: false)
+            try files.createDirectory(at: root.appending(path: "me.haroldmartin.TodosSync"), withIntermediateDirectories: false)
         }
         try storage.retireLegacy { false }
         try storage.retireLegacy { false }
@@ -960,7 +960,7 @@ import TodoModel
         defer { try? files.removeItem(at: root) }
         let storage = AppStorageDirectory(root: root)
         try storage.prepare { false }
-        let legacy = root.appending(path: "com.hbmartin.TodosSync")
+        let legacy = root.appending(path: "me.haroldmartin.TodosSync")
         try files.createDirectory(at: legacy, withIntermediateDirectories: true)
         let source = root.appending(path: "id")
         try Data("doc".utf8).write(to: source)
@@ -980,7 +980,7 @@ import TodoModel
         let root = files.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? files.removeItem(at: root) }
         let storage = AppStorageDirectory(root: root)
-        let legacy = root.appending(path: "com.hbmartin.TodosSync")
+        let legacy = root.appending(path: "me.haroldmartin.TodosSync")
         try files.createDirectory(at: legacy, withIntermediateDirectories: true)
         let names = ["checkpoint", "doc", "doc.changes", "shadow.json", "menu-drafts.json", "certificate.der"]
         try Data("doc".utf8).write(to: legacy.appending(path: "document-id"))
@@ -1021,7 +1021,7 @@ import TodoModel
         let root = files.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? files.removeItem(at: root) }
         let storage = AppStorageDirectory(root: root)
-        let legacy = root.appending(path: "com.hbmartin.TodosSync")
+        let legacy = root.appending(path: "me.haroldmartin.TodosSync")
         try files.createDirectory(at: legacy, withIntermediateDirectories: true)
         let devices = legacy.appending(path: "devices.json")
         let digest = String(repeating: "a", count: 64)
@@ -1042,7 +1042,7 @@ import TodoModel
         defer { try? files.removeItem(at: root) }
         let storage = AppStorageDirectory(root: root)
         try storage.prepare { false }
-        let legacy = root.appending(path: "com.hbmartin.TodosSync")
+        let legacy = root.appending(path: "me.haroldmartin.TodosSync")
         try files.createDirectory(at: legacy, withIntermediateDirectories: true)
         try Data("doc".utf8).write(to: storage.directory.appending(path: "document-id"))
         if name != "document-id" { try Data("doc".utf8).write(to: legacy.appending(path: "document-id")) }
@@ -1057,7 +1057,7 @@ import TodoModel
         defer { try? files.removeItem(at: root) }
         let storage = AppStorageDirectory(root: root)
         try storage.prepare { false }
-        let legacy = root.appending(path: "com.hbmartin.TodosSync")
+        let legacy = root.appending(path: "me.haroldmartin.TodosSync")
         try files.createDirectory(at: legacy, withIntermediateDirectories: true)
         try Data([1]).write(to: legacy.appending(path: "document-id"))
         let data = current == "checkpoint" ? try TodoDocument().raw.save() : Data([2])

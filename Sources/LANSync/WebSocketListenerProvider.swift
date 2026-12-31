@@ -7,7 +7,7 @@ import OSLog
 import Security
 import TodoDocument
 
-private let pairingLog = Logger(subsystem: "com.hbmartin.TodosSync", category: "Pairing")
+private let pairingLog = Logger(subsystem: "me.haroldmartin.TodosSync", category: "Pairing")
 
 struct PendingHandshakes {
     private struct Entry {
