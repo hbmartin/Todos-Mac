@@ -36,5 +36,5 @@ jobs:
         run: scripts/release.sh 0.0.0 --dry-run
       - name: Test crash report scrubbing
         run: >-
-          xcodebuild test -quiet -project TodosSync.xcodeproj -scheme TodosSync
+          xcodebuild test -quiet -project RisoTodosSync.xcodeproj -scheme RisoTodosSync
           -destination "platform=macOS,arch=$(uname -m)" -skipMacroValidation CODE_SIGNING_ALLOWED=NO

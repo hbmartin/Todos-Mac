@@ -1,6 +1,8 @@
-# Riso Todos
+# Riso Todos Sync
 
-Quit previous copies before upgrading. Riso Todos migrates data to `~/Library/Application Support/com.hbmartin.RisoTodos` and archives the previous folder inside it. Leave the marker at `~/Library/Application Support/com.hbmartin.TodosSync` in place. It blocks older builds from syncing stale reminders or accepting revoked devices.
+Quit previous copies before upgrading. Riso Todos Sync migrates data to `~/Library/Application Support/com.hbmartin.RisoTodos` and archives the previous folder inside it. Leave the marker at `~/Library/Application Support/com.hbmartin.TodosSync` in place. It blocks older builds from syncing stale reminders or accepting revoked devices.
+
+This app was previously named Riso Todos. The new name installs beside `Riso Todos.app` instead of replacing it, so quit and delete the old app. If **Launch at login** was on, turn it off and on again in Settings. The bundle ID and data folder keep their earlier names, so data, permissions and paired devices carry over.
 
 A macOS 15+ menu bar app that bridges selected Apple Reminders lists to a single Automerge document. One Mac listens for paired peers.
 
@@ -8,12 +10,12 @@ A macOS 15+ menu bar app that bridges selected Apple Reminders lists to a single
 
 1. Install Xcode 26 or later (Swift 6.2+) and XcodeGen. Select the full Xcode developer directory.
 2. Copy `Config/Local.xcconfig.example` to `Config/Local.xcconfig` and set your Apple Development team ID. This file stays local.
-3. Run `xcodegen generate` at the repository root, open `TodosSync.xcodeproj` and run the TodosSync scheme with Apple Development signing. Use a consistent signing identity so macOS retains permission grants.
+3. Run `xcodegen generate` at the repository root, open `RisoTodosSync.xcodeproj` and run the RisoTodosSync scheme with Apple Development signing. Use a consistent signing identity so macOS retains permission grants.
 4. Open the checklist menu, choose **Grant access**, then **Choose Lists…**. The first import includes incomplete reminders. A completed reminder joins if modified after linking.
 5. Use the dots or ⌘1–7 to switch lists. Right-click a dot to pin it. The overflow menu includes additional lists and pin controls. Active reminders appear newest first. Hover a row and click the info button to edit details.
-6. Right-click the menu bar icon for **Sync now**, **Copy diagnostics** and **Settings…**. Settings manages lists, pairing and launch at login. For transaction watching, grant Riso Todos Full Disk Access in System Settings, relaunch and check the mode. **Copy diagnostics** includes the app version, protocol capabilities, listening port, bridge mode, pending writes and last successful Reminders sync. EventKit-only mode uses change notifications and a periodic full diff.
+6. Right-click the menu bar icon for **Sync now**, **Copy diagnostics** and **Settings…**. Settings manages lists, pairing and launch at login. For transaction watching, grant Riso Todos Sync Full Disk Access in System Settings, relaunch and check the mode. **Copy diagnostics** includes the app version, protocol capabilities, listening port, bridge mode, pending writes and last successful Reminders sync. EventKit-only mode uses change notifications and a periodic full diff.
 
-All Apple reads and writes use EventKit. The non-sandboxed app opens the private databases read-only to check history. It stores the repo, checkpoint, selected calendars, shadow and pending creates in the private Riso Todos data folder. The signing key for LAN TLS lives in Keychain.
+All Apple reads and writes use EventKit. The non-sandboxed app opens the private databases read-only to check history. It stores the repo, checkpoint, selected calendars, shadow and pending creates in the private Riso Todos Sync data folder. The signing key for LAN TLS lives in Keychain.
 
 If a linked calendar disappears, reconciliation pauses until it returns or you disable the unavailable list in settings. EventKit can hide calendars when an account is offline or disabled. If Reminders rejects a write, the bridge keeps the peer change and retries it on the next pass. Ambiguous reminder creates wait for a unique match while unrelated changes continue.
 
@@ -49,7 +51,7 @@ Local builds send nothing. To test reporting, launch one with the `SENTRY_DSN` e
 
 ## Release
 
-Riso Todos ships as a notarized disk image. TestFlight and the Mac App Store require App Sandbox, which blocks the Reminders databases used for transaction watching and the child process that checks the signing key.
+Riso Todos Sync ships as a notarized disk image. TestFlight and the Mac App Store require App Sandbox, which blocks the Reminders databases used for transaction watching and the child process that checks the signing key.
 
 Set up once:
 

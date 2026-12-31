@@ -4,7 +4,7 @@ import PackageDescription
 let modules = ["TodoModel", "SyncEngine", "TodoDocument", "RemindersBridge", "LANSync", "AppFeatures"]
 let strictSettings: [SwiftSetting] = [.swiftLanguageMode(.v6), .treatAllWarnings(as: .error)]
 let package = Package(
-    name: "TodosSync",
+    name: "RisoTodosSync",
     platforms: [.macOS(.v15)],
     products: modules.map { .library(name: $0, targets: [$0]) },
     dependencies: [

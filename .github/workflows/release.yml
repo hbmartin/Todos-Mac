@@ -35,7 +35,7 @@ jobs:
         run: |
           scripts/release.sh "$VERSION" --build
           # Artifacts drop symbolic links and permissions, so upload a tar file.
-          tar -cf "$RUNNER_TEMP/archive.tar" -C build/release TodosSync.xcarchive
+          tar -cf "$RUNNER_TEMP/archive.tar" -C build/release RisoTodosSync.xcarchive
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: archive

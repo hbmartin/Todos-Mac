@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build, sign, notarize and package Riso Todos for direct download.
+# Build, sign, notarize and package Riso Todos Sync for direct download.
 # This runs under the Bash 3.2 that ships with macOS.
 set -euo pipefail
 
@@ -104,12 +104,12 @@ tag="v$version"
 commit=$(git rev-parse HEAD)
 build=$(git rev-list --count HEAD)
 out=build/release
-archive="$out/TodosSync.xcarchive"
+archive="$out/RisoTodosSync.xcarchive"
 archive_commit="$archive/source-commit"
-app_name="Riso Todos.app"
+app_name="Riso Todos Sync.app"
 app="$out/signed/$app_name"
-entitlements=App/TodosSync.entitlements
-dmg="$out/Riso-Todos-$version.dmg"
+entitlements=App/RisoTodosSync.entitlements
+dmg="$out/Riso-Todos-Sync-$version.dmg"
 
 step "Checking the setup"
 tools="plutil"
@@ -183,16 +183,16 @@ if $building; then
         die "XcodeGen changed files in App. Commit them first"
     }
     # A generated project resolves packages again. Start from the tested versions.
-    resolved=TodosSync.xcodeproj/project.xcworkspace/xcshareddata/swiftpm
+    resolved=RisoTodosSync.xcodeproj/project.xcworkspace/xcshareddata/swiftpm
     mkdir -p "$resolved"
     cp Package.resolved "$resolved/Package.resolved"
 
-    step "Building Riso Todos $version ($build)"
+    step "Building Riso Todos Sync $version ($build)"
     rm -rf "$out"
     mkdir -p "$out"
     # Xcode asks before running package macros, which a script can't answer.
     "${build_env[@]}" xcodebuild archive -quiet \
-        -project TodosSync.xcodeproj -scheme TodosSync -configuration Release \
+        -project RisoTodosSync.xcodeproj -scheme RisoTodosSync -configuration Release \
         -destination "generic/platform=macOS" \
         -archivePath "$archive" -derivedDataPath "$out/DerivedData" \
         -skipMacroValidation CODE_SIGNING_ALLOWED=NO \
@@ -290,7 +290,7 @@ ln -s /Applications "$out/dmg/Applications"
 attempt=1
 while true; do
     rm -f "$dmg"
-    if hdiutil create -quiet -volname "Riso Todos" -srcfolder "$out/dmg" -fs HFS+ -format UDZO "$dmg"; then
+    if hdiutil create -quiet -volname "Riso Todos Sync" -srcfolder "$out/dmg" -fs HFS+ -format UDZO "$dmg"; then
         break
     fi
     [ "$attempt" -lt 3 ] || die "couldn't create the disk image"
@@ -322,7 +322,7 @@ SENTRY_AUTH_TOKEN="$sentry_token" sentry-cli debug-files upload --wait \
 if $draft; then
     step "Drafting the GitHub release"
     GH_TOKEN="$github_token" gh release create "$tag" "$dmg" --draft \
-        --target "$commit" --title "Riso Todos $version" --generate-notes
+        --target "$commit" --title "Riso Todos Sync $version" --generate-notes
     echo "Test the disk image, then publish the draft on GitHub."
 else
     step "Finished. The disk image is $dmg"

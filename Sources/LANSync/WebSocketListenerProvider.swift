@@ -149,7 +149,7 @@ final class WebSocketListenerProvider {
         parameters.allowLocalEndpointReuse = true
         let listener = try NWListener(using: parameters, on: NWEndpoint.Port(rawValue: port) ?? .any)
         self.listener = listener
-        let host = Host.current().localizedName ?? "Riso Todos"
+        let host = Host.current().localizedName ?? "Riso Todos Sync"
         listener.service = .init(
             name: host, type: "_todos-sync._tcp",
             txtRecord: NWTXTRecord(["version": "1", "name": host, "fp": String(identity.fingerprint.prefix(12))]))
