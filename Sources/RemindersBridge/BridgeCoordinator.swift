@@ -2378,6 +2378,12 @@ public struct BridgeStatus: Equatable, Sendable {
             plan.target.todos[key] = remote.todos[key]
         }
         try branch.write(plan.target)
+        // Color is presentation metadata. Keep it out of list conflict and deletion decisions.
+        for (id, identifier) in shadow.calendars where plan.target.lists[id] != nil && !shadow.unlinking.contains(id) {
+            guard let color = calendars.first(where: { $0.id == identifier })?.color,
+                let rgb = ListColor.rgb(color) else { continue }
+            try branch.setListColor(ListColor.name(for: rgb), for: id)
+        }
         // Keep newly assigned UUIDs stable if the Mac stops after publishing the
         // import but before the final snapshot and heads reach disk.
         let imported = ids.filter { plan.target.todos[$0.key] != nil || retry.items.contains($0.key) }

@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import SQLite3
 import Testing
@@ -73,6 +74,56 @@ import TodoModel
 
 @MainActor struct BridgeTests {
     let file = FileManager.default.temporaryDirectory.appendingPathComponent(newID())
+
+    @Test(arguments: [
+        (0x007AFF, "blue"),
+        (0x9D8563, "brown"),
+        (0x5B6770, "gray"),
+        (0x19C759, "green"),
+        (0x5856D6, "indigo"),
+        (0x51AAF2, "light-blue"),
+        (0xFF9500, "orange"),
+        (0xEA426A, "pink"),
+        (0xC077DB, "purple"),
+        (0xFF3B30, "red"),
+        (0xD9A69F, "rose"),
+        (0xFFCC00, "yellow"),
+    ])
+    func stableListColor(rgb: Int, name: String) {
+        #expect(ListColor.name(for: rgb) == name)
+    }
+
+    @Test func listColorBackfillAndRefresh() async throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fake = Fake()
+        let document = try TodoDocument()
+        let bridge = try BridgeCoordinator(gateway: fake, document: document, store: .init(url: file))
+        bridge.toggles["inbox"] = true
+        try await bridge.pass()
+        let id = try #require(bridge.shadow.calendars.keys.first)
+        guard case .Object(let lists, _) = try document.raw.get(obj: .ROOT, key: "lists"),
+            case .Object(let row, _) = try document.raw.get(obj: lists, key: id),
+            case .Object(let ext, _) = try document.raw.get(obj: row, key: "ext")
+        else { Issue.record("Missing list extension map"); return }
+        let key = "apple.reminders.color"
+        try document.raw.put(obj: ext, key: "other", value: .String("keep"))
+        fake.lists[0].color = CGColor(srgbRed: 0, green: 122.0 / 255, blue: 1, alpha: 1)
+        try await bridge.pass()
+        #expect(try document.raw.get(obj: ext, key: key) == .Scalar(.String("blue")))
+        let heads = document.heads
+        fake.lists[0].color = CGColor(srgbRed: 10.0 / 255, green: 132.0 / 255, blue: 1, alpha: 1)
+        try await bridge.pass()
+        fake.lists[0].color = nil
+        try await bridge.pass()
+        #expect(document.heads == heads)
+        fake.lists[0].color = CGColor(srgbRed: 217.0 / 255, green: 166.0 / 255, blue: 159.0 / 255, alpha: 1)
+        try await bridge.pass()
+        #expect(try document.raw.get(obj: ext, key: key) == .Scalar(.String("rose")))
+        fake.lists[0].color = CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1)
+        try await bridge.pass()
+        #expect(try document.raw.get(obj: ext, key: key) == nil)
+        #expect(try document.raw.get(obj: ext, key: "other") == .Scalar(.String("keep")))
+    }
 
     @Test func diskAccessRequiresRemindersAuthorization() throws {
         let manager = FileManager.default
