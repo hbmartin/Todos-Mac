@@ -29,6 +29,6 @@ The bridge compares the last synced snapshot with EventKit and the document per 
 
 The Mac writes an optional Automerge scalar string at `lists[id].ext["apple.reminders.color"]`. The dots belong to one literal key. The stable names are `red`, `orange`, `yellow`, `green`, `light-blue`, `blue`, `indigo`, `purple`, `pink`, `rose`, `brown` and `gray`. Each device chooses the display shade locally.
 
-A successful read of a custom color clears the key. Missing access or an unavailable color preserves the previous value. Readers use their default presentation for absent, unknown or malformed values and preserve the extension on edits. This remains schema v1 and uses the existing Automerge sync and checkpoint paths.
+The Mac writes only recognized presets. EventKit cannot distinguish a custom color from a preset with different RGB values on another OS version. Both cases preserve the last known name, as does an unavailable color. If there is no previous name the key stays absent. Readers use their default presentation for absent, unknown or malformed values and preserve the extension on edits. This remains schema v1 and uses the existing Automerge sync and checkpoint paths.
 
 JVM clients decode exact tokens into a nullable `TodoList.color` in sync-core. Include color in snapshot equality so a color-only sync refreshes Android list controls and editor destinations. Keep the original Automerge extension through edits and reloads, including unrecognized values. The CLI keeps its existing output format.

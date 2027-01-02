@@ -2381,8 +2381,10 @@ public struct BridgeStatus: Equatable, Sendable {
         // Color is presentation metadata. Keep it out of list conflict and deletion decisions.
         for (id, identifier) in shadow.calendars where plan.target.lists[id] != nil && !shadow.unlinking.contains(id) {
             guard let color = calendars.first(where: { $0.id == identifier })?.color,
-                let rgb = ListColor.rgb(color) else { continue }
-            try branch.setListColor(ListColor.name(for: rgb), for: id)
+                let rgb = ListColor.rgb(color),
+                let name = ListColor.name(for: rgb) else { continue }
+            // An unfamiliar color can be a preset from another OS version. Keep the last known name.
+            try branch.setListColor(name, for: id)
         }
         // Keep newly assigned UUIDs stable if the Mac stops after publishing the
         // import but before the final snapshot and heads reach disk.

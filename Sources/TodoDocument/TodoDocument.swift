@@ -155,16 +155,11 @@ public final class TodoDocument: Sendable {
         try merge(branch)
     }
 
-    package func setListColor(_ name: String?, for id: String) throws {
+    package func setListColor(_ name: String, for id: String) throws {
         let lists = try raw.object(.ROOT, "lists")
         let row = try raw.object(lists, id)
         let ext = try raw.object(row, "ext")
-        let key = "apple.reminders.color"
-        if let name {
-            try raw.assign(ext, key, .String(name))
-        } else if try raw.get(obj: ext, key: key) != nil {
-            try raw.delete(obj: ext, key: key)
-        }
+        try raw.assign(ext, "apple.reminders.color", .String(name))
     }
 
     public func write(_ state: DocumentSnapshot) throws {

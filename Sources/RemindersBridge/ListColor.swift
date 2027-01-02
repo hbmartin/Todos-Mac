@@ -17,7 +17,8 @@ enum ListColor {
         }
     }
 
-    // Reminders presets in light, dark, increased contrast light and increased contrast dark.
+    // macOS 26.6.2 RemindersUICore list-color-* assets, in light, dark and both high-contrast variants.
+    // These differ from system colors, including high-contrast blue (0, 4, 221) and both standard greens.
     static func name(for rgb: Int) -> String? {
         switch rgb {
         case 0x007AFF, 0x0A84FF, 0x0004DD, 0x409CFF: "blue"
