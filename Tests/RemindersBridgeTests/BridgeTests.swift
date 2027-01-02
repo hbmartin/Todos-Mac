@@ -77,6 +77,8 @@ import TodoModel
 
     @Test(arguments: [
         (0x007AFF, "blue"),
+        (0x0004DD, "blue"),
+        (0x30D15B, "green"),
         (0x9D8563, "brown"),
         (0x5B6770, "gray"),
         (0x19C759, "green"),
@@ -119,9 +121,11 @@ import TodoModel
         fake.lists[0].color = CGColor(srgbRed: 217.0 / 255, green: 166.0 / 255, blue: 159.0 / 255, alpha: 1)
         try await bridge.pass()
         #expect(try document.raw.get(obj: ext, key: key) == .Scalar(.String("rose")))
+        let roseHeads = document.heads
         fake.lists[0].color = CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1)
         try await bridge.pass()
-        #expect(try document.raw.get(obj: ext, key: key) == nil)
+        #expect(document.heads == roseHeads)
+        #expect(try document.raw.get(obj: ext, key: key) == .Scalar(.String("rose")))
         #expect(try document.raw.get(obj: ext, key: "other") == .Scalar(.String("keep")))
     }
 
