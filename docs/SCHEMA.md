@@ -24,3 +24,11 @@ Timestamps use Automerge milliseconds since the Unix epoch. Due strings use Greg
 Set updatedAt on edits. Delete a todo by removing its map key. Delete a list and its member keys together. Move a todo by changing listId. Peers splice text in place so concurrent edits share a common text object.
 
 The bridge compares the last synced snapshot with EventKit and the document per field. A deletion wins over an edit. Concurrent title or notes changes fork from the shadow heads, apply the Apple edit and merge. Other conflicting todo values use the later of EventKit lastModifiedDate and updatedAt, with ties going to the document. EventKit calendars have no modification timestamp, so simultaneous list renames use the document name. The Mac journals pending creates before calling EventKit and checks newly appearing matching objects after interruption. Ambiguous reminder matches defer that create. Ambiguous list recovery pauses the pass.
+
+## Reminders list colors
+
+The Mac writes an optional Automerge scalar string at `lists[id].ext["apple.reminders.color"]`. The dots belong to one literal key. The stable names are `red`, `orange`, `yellow`, `green`, `light-blue`, `blue`, `indigo`, `purple`, `pink`, `rose`, `brown` and `gray`. Each device chooses the display shade locally.
+
+A successful read of a custom color clears the key. Missing access or an unavailable color preserves the previous value. Readers use their default presentation for absent, unknown or malformed values and preserve the extension on edits. This remains schema v1 and uses the existing Automerge sync and checkpoint paths.
+
+JVM clients decode exact tokens into a nullable `TodoList.color` in sync-core. Include color in snapshot equality so a color-only sync refreshes Android list controls and editor destinations. Keep the original Automerge extension through edits and reloads, including unrecognized values. The CLI keeps its existing output format.
